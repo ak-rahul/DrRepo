@@ -164,3 +164,22 @@ def test_queue_requires_start(tmp_path, report_dict):  # noqa: F811
     store = JsonFileStore(tmp_path / "h.json")
     with pytest.raises(RuntimeError, match="start"):
         JobQueue(FakeService(store, report_dict), store).submit({"repo_url": URL}, "local")
+
+
+def test_a_report_no_longer_kept_is_gone_not_pending(tmp_path, report_dict):  # noqa: F811
+    store = JsonFileStore(tmp_path / "history.json")
+    job = {**new_job({"repo_url": URL}, "local"), "status": DONE, "finished_at": "t"}
+    store.save_job(job)
+    api, _, _ = _client(tmp_path, report_dict, store=store)
+    with api:
+        response = api.get(f"/analyses/{job['id']}/report")
+        assert response.status_code == 410 and "no longer kept" in response.json()["detail"]
+
+
+def test_health_reports_on_the_apps_config_not_a_fresh_one(tmp_path, report_dict, monkeypatch):  # noqa: F811
+    from drrepo.interfaces import health
+
+    monkeypatch.setattr(health, "get_config", lambda: Config(groq_api_key=""))
+    api, _, _ = _client(tmp_path, report_dict, groq_api_key="from-env-file")
+    with api:
+        assert api.get("/health/ready").json() == {"ready": True}

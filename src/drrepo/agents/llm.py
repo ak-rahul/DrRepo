@@ -77,11 +77,12 @@ class TokenBudget:
         with self._lock:
             return max(0, self.max_tokens - self._used)
 
-    def affordable_count(self, cost_each: int) -> int:
-        """How many operations of `cost_each` tokens the remaining budget covers."""
+    def affordable_count(self, cost_each: int, reserve: int = 0) -> int:
+        """How many operations of `cost_each` tokens the remaining budget covers,
+        after setting `reserve` tokens aside for other calls."""
         if cost_each <= 0:
             return 0
-        return self.remaining() // cost_each
+        return max(0, self.remaining() - reserve) // cost_each
 
     def record(self, tokens: int, label: str = "other") -> None:
         """Add to the running total and to `label`'s line. Zero/negative values are ignored."""

@@ -32,6 +32,8 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+import time
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -66,58 +68,90 @@ MAX_MAINTENANCE_LOOKUPS = 30
 _MISSING = object()
 
 
+class _Entries:
+    """One kind of cached answer: expires after `ttl` seconds, oldest dropped past `cap`.
+    Not locked: `DependencyLookupCache` holds its lock around every call."""
+
+    def __init__(self, ttl: float | None, cap: int | None) -> None:
+        self._data: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        self._ttl, self._cap = ttl, cap
+
+    def get(self, key: Any) -> Any:
+        entry = self._data.get(key)
+        if entry is None:
+            return _MISSING
+        stored, value = entry
+        if self._ttl is not None and time.monotonic() - stored > self._ttl:
+            del self._data[key]
+            return _MISSING
+        return value
+
+    def set(self, key: Any, value: Any) -> None:
+        self._data[key] = (time.monotonic(), value)
+        self._data.move_to_end(key)
+        while self._cap is not None and len(self._data) > self._cap:
+            self._data.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
 class DependencyLookupCache:
     """Thread-safe in-memory cache for OSV and deps.dev lookups.
 
     Injected explicitly, never global: fresh per CLI run, or one long-lived
     instance owned by `AnalysisService` so a popular package looked up by one
-    analysis is a free hit for the next.
+    analysis is a free hit for the next. Answers expire after `ttl_seconds` (a
+    new advisory must reach a long-running service) and each kind keeps at most
+    `max_entries`; None means no limit. Only definite answers are stored: a
+    network error or a 5xx is looked up again next time.
     """
 
-    def __init__(self) -> None:
-        self._osv: dict[Package, list[str]] = {}
-        self._vuln: dict[str, dict[str, Any]] = {}
-        # deps.dev answers; None records a failed or empty lookup so it isn't repeated.
-        self._version: dict[Package, dict[str, Any] | None] = {}
-        self._package: dict[tuple[str, str], dict[str, Any] | None] = {}
+    def __init__(self, *, ttl_seconds: float | None = None, max_entries: int | None = None):
+        self._osv = _Entries(ttl_seconds, max_entries)
+        self._vuln = _Entries(ttl_seconds, max_entries)
+        # deps.dev answers; None records "not covered" (a 404) so it isn't repeated.
+        self._version = _Entries(ttl_seconds, max_entries)
+        self._package = _Entries(ttl_seconds, max_entries)
         self._lock = threading.Lock()
 
     def get_osv(self, key: Package) -> list[str] | None:
         """Cached vulnerability ids for `key`, or None on a miss."""
         with self._lock:
             ids = self._osv.get(key)
-            return list(ids) if ids is not None else None
+            return None if ids is _MISSING else list(ids)
 
     def set_osv(self, key: Package, vuln_ids: list[str]) -> None:
         with self._lock:
-            self._osv[key] = list(vuln_ids)
+            self._osv.set(key, list(vuln_ids))
 
     def get_vuln(self, vuln_id: str) -> dict[str, Any] | None:
         with self._lock:
-            return self._vuln.get(vuln_id)
+            record = self._vuln.get(vuln_id)
+            return None if record is _MISSING else record
 
     def set_vuln(self, vuln_id: str, record: dict[str, Any]) -> None:
         with self._lock:
-            self._vuln[vuln_id] = record
+            self._vuln.set(vuln_id, record)
 
     def get_version_meta(self, key: Package) -> tuple[bool, dict[str, Any] | None]:
-        """`(was_cached, metadata)`; a cached None (lookup failed) is distinct from a miss."""
+        """`(was_cached, metadata)`; a cached None (not covered) is distinct from a miss."""
         with self._lock:
-            value = self._version.get(key, _MISSING)
-            return (False, None) if value is _MISSING else (True, value)  # type: ignore[return-value]
+            value = self._version.get(key)
+            return (False, None) if value is _MISSING else (True, value)
 
     def set_version_meta(self, key: Package, meta: dict[str, Any] | None) -> None:
         with self._lock:
-            self._version[key] = meta
+            self._version.set(key, meta)
 
     def get_package_meta(self, key: tuple[str, str]) -> tuple[bool, dict[str, Any] | None]:
         with self._lock:
-            value = self._package.get(key, _MISSING)
-            return (False, None) if value is _MISSING else (True, value)  # type: ignore[return-value]
+            value = self._package.get(key)
+            return (False, None) if value is _MISSING else (True, value)
 
     def set_package_meta(self, key: tuple[str, str], meta: dict[str, Any] | None) -> None:
         with self._lock:
-            self._package[key] = meta
+            self._package.set(key, meta)
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -237,15 +271,21 @@ def build_vulnerabilities(
     return vulns
 
 
-def _deps_dev_get(client: httpx.Client, url: str, what: str) -> dict[str, Any] | None:
+def _deps_dev_get(client: httpx.Client, url: str, what: str) -> tuple[dict[str, Any] | None, bool]:
+    """`(body, definite)`: definite is False for a failure worth retrying later
+    (network error, rate limit, 5xx), so the cache doesn't keep it."""
     try:
         resp = client.get(url)
         if resp.status_code == 200:
             body = resp.json()
-            return body if isinstance(body, dict) else None
+            return (body if isinstance(body, dict) else None), True
+        if resp.status_code == 429 or resp.status_code >= 500:
+            logger.warning(f"deps.dev lookup failed for {what}: HTTP {resp.status_code}")
+            return None, False
+        return None, True  # 404 and friends: deps.dev doesn't know this package
     except (httpx.HTTPError, ValueError) as e:
         logger.warning(f"deps.dev lookup failed for {what}: {e}")
-    return None
+    return None, False
 
 
 def version_metadata(
@@ -260,7 +300,7 @@ def version_metadata(
     system = _DEPS_DEV_SYSTEM.get(ecosystem)
     if not system:
         return None
-    body = _deps_dev_get(
+    body, definite = _deps_dev_get(
         client,
         DEPS_DEV_URL.format(
             system=system, name=quote(name, safe=""), version=quote(version, safe="")
@@ -274,7 +314,7 @@ def version_metadata(
             "deprecated": bool(body.get("isDeprecated")),
             "deprecated_reason": one_line(body.get("deprecatedReason"), 300),
         }
-    if cache:
+    if cache and definite:
         cache.set_version_meta(pkg, meta)
     return meta
 
@@ -290,7 +330,7 @@ def package_metadata(
     system = _DEPS_DEV_SYSTEM.get(ecosystem)
     if not system:
         return None
-    body = _deps_dev_get(
+    body, definite = _deps_dev_get(
         client, DEPS_DEV_PACKAGE_URL.format(system=system, name=quote(name, safe="")), name
     )
     if body is not None:
@@ -301,7 +341,7 @@ def package_metadata(
             "last_release": max(published) if published else None,
             "latest_version": ((default or {}).get("versionKey") or {}).get("version"),
         }
-    if cache:
+    if cache and definite:
         cache.set_package_meta(key, meta)
     return meta
 
@@ -473,7 +513,9 @@ def collect_dependency_audit(
     # Without the shared cache, a run-local one still lets the license and
     # maintenance passes share deps.dev version lookups.
     lookup_cache = (
-        cache if config.enable_dependency_lookup_cache and cache else DependencyLookupCache()
+        cache
+        if config.enable_dependency_lookup_cache and cache
+        else DependencyLookupCache(max_entries=config.dependency_cache_max_entries)
     )
     client_cm = (
         contextlib.nullcontext(http_client)

@@ -7,6 +7,7 @@ import pytest
 from drrepo.agents.analysts import default_analysts
 from drrepo.agents.analysts.base import (
     MAX_AGENT_PENALTY,
+    MAX_SAMPLE_LOCATIONS,
     aggregate,
     decay_score,
     issue_penalty,
@@ -60,7 +61,7 @@ class TestScoringPrimitives:
     def test_aggregate_groups_by_rule_and_samples_locations(self):
         findings = [
             {"tool": "ruff", "rule": "F401", "message": "unused", "file": f"f{i}.py", "line": i}
-            for i in range(30)
+            for i in range(MAX_SAMPLE_LOCATIONS + 10)
         ]
         [issue] = aggregate(
             findings,
@@ -69,8 +70,9 @@ class TestScoringPrimitives:
             title_of=lambda f, n: f"{f['rule']} x{n}",
             recommendation_of=lambda _f: "fix",
         )
-        assert issue.occurrences == 30 and len(issue.locations) == 20
-        assert "30 occurrences across 30 file(s)" in issue.description
+        total = MAX_SAMPLE_LOCATIONS + 10
+        assert issue.occurrences == total and len(issue.locations) == MAX_SAMPLE_LOCATIONS
+        assert f"{total} occurrences across {total} file(s)" in issue.description
 
     def test_merge_dedupes(self):
         base = [_issue(title="A", file="a.py")]

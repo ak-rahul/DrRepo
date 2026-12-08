@@ -32,6 +32,7 @@ from drrepo.models import (
     Issue,
     Location,
     Severity,
+    occurrence_suffix,
 )
 from drrepo.untrusted import fence, sanitize
 
@@ -43,7 +44,9 @@ SEVERITY_WEIGHTS = {
     Severity.MEDIUM: 4.0,
     Severity.LOW: 1.0,
 }
-MAX_SAMPLE_LOCATIONS = 20
+# Locations kept per grouped issue. Path-scoped suppressions filter these, so the
+# cap is high enough that most groups keep every location and filter exactly.
+MAX_SAMPLE_LOCATIONS = 100
 # The most points agent-sourced issues can take off a category score, mirroring the
 # documentation rubric's MAX_ADJUSTMENT: an agent steered by a prompt injection in
 # the repository can only move a score so far. Deterministic findings are unbounded.
@@ -95,9 +98,9 @@ def aggregate(
     for (tool, rule, severity), items in groups.items():
         first = items[0]
         files = {f.get("file") for f in items if f.get("file")}
-        description = first.get("message") or "No message provided"
-        if len(items) > 1:
-            description += f" ({len(items)} occurrences across {len(files)} file(s))"
+        description = (first.get("message") or "No message provided") + occurrence_suffix(
+            len(items), len(files)
+        )
         issues.append(
             Issue(
                 severity=severity,

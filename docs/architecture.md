@@ -13,13 +13,15 @@ AnalysisService (one per process)
                      ▼  Workflow.run: clone (try/finally cleanup) ─► graph.invoke(state, context=ctx)
 
   START ─┬─ repo_layout ─────┐
-         ├─ github_metadata ─┴─► readme ─┐
-         ├─ static_analysis ─────────────┤
-         ├─ security ────────────────────┼─► planner ─┬─► documentation_review ──┐
-         └─ dependency_audit ────────────┘            ├─► code_quality_review ───┤
-                                                      ├─► security_review ───────┼─► synthesizer ─► END
-                                                      ├─► dependencies_review ───┤
-                                                      └─► maintainability_review ┘
+         ├─ github_metadata ─┴─► readme ─────────┐
+         ├─ security ──────────► secret_history ─┤
+         ├─ static_analysis ─────────────────────┤
+         ├─ dependency_audit ────────────────────┤
+         ├─ infrastructure ──────────────────────┼─► planner ─┬─► documentation_review ──┐
+         ├─ scorecard ───────────────────────────┤            ├─► code_quality_review ───┤
+         ├─ doc_checks ──────────────────────────┤            ├─► security_review ───────┼─► synthesizer ─► END
+         ├─ injection_scan ──────────────────────┤            ├─► dependencies_review ───┤
+         └─ complexity ──────────────────────────┘            └─► maintainability_review ┘
 ```
 
 ## Package layout
@@ -64,7 +66,7 @@ Each collector is a plain function returning `CollectorResult(name, status, data
 | clone | `recon/clone.py` + `recon/clone_cache.py` | temp dir; shallow (one commit, or N+1 with `--scan-history N`), size-capped, hardened (see Security model). With `CLONE_CACHE_TTL_SECONDS`, `git ls-remote` resolves the commit first and a cached clone of it is copied out instead |
 | `repo_layout` | `recon/files.py` | nested tests/CI/docs/license/policies, lockfile presence, lines per language, README fallback |
 | `github_metadata` | `recon/github.py` | stars, license SPDX id, activity, archived flag, README, root structure |
-| `readme` | `pipeline._readme` → `recon/readme.py` | heading-based sections, examples, badges, 0–100 score; reads the API README first, then the clone |
+| `readme` | `pipeline._readme` → `recon/readme.py` | heading-based sections, examples, badges, 0–100 score; reads the clone's README (the analyzed commit) first, then the GitHub API's (default branch) |
 | `static_analysis` | `recon/scanners.py` | `ruff --isolated --select E4,E7,E9,F,B,PLE`, tests excluded |
 | `security` | `recon/scanners.py` + `recon/secrets.py` | bandit (tests and asserts excluded), semgrep `p/security-audit` plus registry rulesets for the repository's main languages (up to 3 of `p/python`, `p/javascript`, `p/typescript`, `p/golang`, `p/java`, …; metrics off), secret scanner |
 | `scorecard` | `recon/scorecard.py` | OpenSSF Scorecard checks a shallow clone can't see (branch protection, code review, signed releases, binary artifacts, fuzzing, SAST). Checks that overlap DrRepo's own are skipped, and a scan of a different commit is noted |
@@ -89,7 +91,7 @@ Agent findings pass a deterministic grounding check (`agents/grounding.py`) befo
 
 `LeadInvestigator` makes one structured-output call. The output model uses `Literal`-typed fields so the model can't invent categories or depths (`shallow`, `lite`, `deep`). The prompt contains recon counts (`pipeline.recon_summary`), the user's context, and a budget in units: deep costs 2, lite 1.
 
-The budget is reserved before the fan-out. The planner node prices a unit at half of `RunContext.deep_estimate()` (measured from score history by `AnalysisService`, else `estimated_tokens_per_deep_investigation`), computes `N = budget.affordable_count(unit cost)`, and `enforce_budget` demotes picks that don't fit in this order: security > dependencies > code quality > maintainability > documentation. If the five parallel nodes checked the budget themselves, they would all see it full at once. Every LLM call records its tokens under a label (`planner`, `judgment`, `narrative`, `critic`, `investigation:<category>`), reported as `llm_usage.by_label`.
+The budget is reserved before the fan-out. The planner node first sets aside `ESTIMATED_TOKENS_PER_SUMMARY` for each call the run makes anyway (the planner, five summaries, the documentation rubric), prices a unit at half of `RunContext.deep_estimate()` (measured from score history by `AnalysisService`, else `estimated_tokens_per_deep_investigation`) plus one critic call, computes `N = budget.affordable_count(unit cost, reserve)`, and `enforce_budget` demotes picks that don't fit in this order: security > dependencies > code quality > maintainability > documentation. In diff mode, categories that didn't get worse are made shallow before the budget is enforced, so they can't spend it. If the five parallel nodes checked the budget themselves, they would all see it full at once. Every LLM call records its tokens under a label (`planner`, `judgment`, `narrative`, `critic`, `investigation:<category>`), reported as `llm_usage.by_label`.
 
 Planning never blocks a run. If deep mode is disabled, there is no clone, there is no LLM, or the call fails, the result is an all-shallow plan with the reason recorded in each rationale. Note that pydantic output class names must not start with `_`: Groq turns `_Foo` into `' _Foo'` and rejects the tool call.
 
@@ -97,22 +99,22 @@ Planning never blocks a run. If deep mode is disabled, there is no clone, there 
 
 The `Analyst` contract (`analysts/base.py`):
 
-- `assess(recon) -> Assessment` is pure code: issues (repeated findings for a rule grouped into one issue with `occurrences` and up to 20 sample `locations`), a score, a deterministic summary, and prompt-ready `narrative_facts`.
+- `assess(recon) -> Assessment` is pure code: issues (repeated findings for a rule grouped into one issue with `occurrences` and up to 100 `locations`, which path-scoped suppressions filter one by one), a score, a deterministic summary, and prompt-ready `narrative_facts`.
 - `narrate(assessment, llm) -> CategoryFinding` makes the only LLM call on the shallow path. On failure it keeps the deterministic summary and adds a note.
-- `rescore(recon, assessment, new_issues)` applies the investigator's new issues on top of the deterministic score.
+- `rescore(assessment, new_issues)` applies the investigator's new issues on top of the deterministic score, lowering it by at most `MAX_AGENT_PENALTY` (25) points, and says whether that bound applied.
 - `unassessed(reason)` is used when inputs are missing. The category is then excluded from the overall score instead of counting as a fake 50.
 
 `analyze_category` calls `assess` once, then `narrate`. If the plan says deep, it builds the tools for `analyst.tool_families` and calls `investigate(...)`, passing the known issues so the agent doesn't repeat them. It merges the agent's new issues and rescores. If an `InvestigationError` is raised, it returns the shallow finding plus a note. Recon findings are never discarded.
 
 **Investigator** (`agents/investigator.py`) is a ReAct loop on `langchain.agents.create_agent` (not the deprecated `langgraph.prebuilt.create_react_agent`). It has three bounds:
 
-- steps: `recursion_limit = max_tool_calls * 2 + 4`
-- wall clock: a daemon thread joined with a timeout (`ThreadPoolExecutor`'s atexit join would hang shutdown on a stuck call)
+- steps: `recursion_limit = max_tool_calls * 2 + 8` (two graph steps per tool round trip, plus room to read the "budget used up" answer and submit)
+- wall clock: a daemon thread joined with a timeout (`ThreadPoolExecutor`'s atexit join would hang shutdown on a stuck call). On a timeout a cancel signal stops the loop at its next model or tool call, the thread gets a few seconds to stop, and the tokens it spent still count against the budget
 - prompt size: `summarize_recon_data` trims strings to 1500 characters and lists to 15 items
 
 `extract_trace` rebuilds `(tool, input, observation)` triples and skips the synthetic `InvestigationOutput` call that `create_agent` uses to submit structured output.
 
-**Tools** (`agents/tools.py`) come in four families: `files` (`read_file`, `list_directory`, `find_files`, `search_code`), `scanners` (`run_scanner_on_path`), `dependencies` (`query_osv`), and `git_history` (`get_file_git_history`, via the GitHub API because a shallow clone has one commit). `build_tools` offers only the tools that can work for this run.
+**Tools** (`agents/tools.py`) come in five families: `files` (`read_file`, `list_directory`, `find_files`, `search_code`), `symbols` (definitions, references and outlines from the run's shared `SymbolIndex`), `scanners` (`run_scanner_on_path`, with the same semgrep language rulesets as recon), `dependencies` (`query_osv`), and `git_history` (`get_file_git_history`, via the GitHub API because a shallow clone has one commit, read as of the analyzed commit). `build_tools` offers only the tools that can work for this run.
 
 ## Stage 4: synthesis (`report/`)
 
@@ -127,17 +129,17 @@ LLMRuntime.complete / structured / guarded
          client.invoke))           SDK retries disabled (max_retries=0)
 ```
 
-The breaker wraps the retry loop. In half-open state it lets exactly one probe through. Calls already in flight when it opens can each fail once; every later call, including the whole next run, short-circuits.
+The breaker wraps the retry loop. Investigators follow the same layering per model call (`_model_retry_middleware`), so a tool error or a spent step budget never counts as a provider failure. In half-open state it lets exactly one probe through. Calls already in flight when it opens can each fail once; every later call, including the whole next run, short-circuits.
 
 ## LangGraph fan-in gotcha
 
-A node whose predecessors sit at different depths fires once per superstep in which any predecessor finishes, unless it has `defer=True`. `pipeline._needs_defer` decides this from `CollectorSpec.after` depths: `readme` (predecessors at depths 1 and 1) is not deferred, and `planner` (1, 1, 1, 2) is. Never defer a node that feeds another deferred node: both become pending together, the downstream node runs first, then runs again. That bug once ran every category twice; `test_every_node_runs_exactly_once` guards against it.
+A node whose predecessors sit at different depths fires once per superstep in which any predecessor finishes, unless it has `defer=True`. `pipeline._needs_defer` decides this from `CollectorSpec.after` depths: `readme` (predecessors at depths 1 and 1) and `secret_history` (1) are not deferred, and `planner` (seven collectors at depth 1, `readme` and `secret_history` at depth 2) is. Never defer a node that feeds another deferred node: both become pending together, the downstream node runs first, then runs again. That bug once ran every category twice; `test_every_node_runs_exactly_once` guards against it.
 
 ## Security model
 
 **CI, container and process findings are bounded.** In the security score, zizmor, hadolint, container and OpenSSF Scorecard findings count on a gentler curve and can remove at most 40% (`INFRA_MAX_IMPACT`), so hardening gaps never outweigh flaws in the code itself. zizmor keeps its own severity only for directly exploitable audits (template injection, dangerous triggers, known-vulnerable actions and the like). Hardening advice such as unpinned actions is scored one level lower.
 
-**The analyzed code is never executed.** Nothing from the clone is installed, built, imported or run. ruff, bandit and semgrep only parse source, and ruff runs `--isolated` so repository config can't disable rules. Manifests are parsed as text.
+**The analyzed code is never executed.** Nothing from the clone is installed, built, imported or run. ruff, bandit and semgrep only parse source, and ruff runs `--isolated` so repository config can't disable rules. Manifests are parsed as text. Scanners run in their own process group (`recon/limits.run_capped`), and a timeout kills the whole tree, so a child such as `semgrep-core` can't outlive it.
 
 **Hardened clone** (`recon/clone.py`):
 

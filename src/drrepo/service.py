@@ -80,7 +80,14 @@ class AnalysisService:
             if config.enable_llm_circuit_breaker
             else None
         )
-        self.cache = DependencyLookupCache() if config.enable_dependency_lookup_cache else None
+        self.cache = (
+            DependencyLookupCache(
+                ttl_seconds=config.dependency_cache_ttl_seconds,
+                max_entries=config.dependency_cache_max_entries,
+            )
+            if config.enable_dependency_lookup_cache
+            else None
+        )
         self._reports: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
 

@@ -32,9 +32,11 @@ from drrepo.report.history import (
     DEFAULT_HISTORY_PATH,
     compute_deltas,
     load_history,
+    normalize_repo_key,
     record_run,
     repo_key,
     run_record,
+    same_repo,
 )
 
 DEFAULT_SQLITE_PATH = Path("reports") / "drrepo.db"
@@ -60,14 +62,26 @@ class ReportStore(Protocol):
 
     def job(self, job_id: str) -> dict[str, Any] | None: ...
 
+    def claim_job(
+        self, job_id: str, *, from_status: str, to_status: str, started_at: str
+    ) -> dict[str, Any] | None:
+        """Atomically move a job from `from_status` to `to_status`; the updated job,
+        or None if it wasn't in `from_status` (another worker or process has it)."""
+
     def jobs(
         self, *, statuses: Iterable[str] | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
         """Jobs, newest first, optionally only those in `statuses`."""
 
 
+# The in-memory job list of the JSON store is bounded: the newest finished jobs
+# keep their full report, older ones only their summary, and the oldest go.
+JSON_STORE_JOB_REPORTS = 20
+JSON_STORE_MAX_JOBS = 500
+
+
 class JsonFileStore:
-    """Scores in a JSON file (`history.py`), jobs in memory."""
+    """Scores in a JSON file (`history.py`), jobs in memory (bounded)."""
 
     def __init__(self, path: Path = DEFAULT_HISTORY_PATH) -> None:
         self.path = Path(path)
@@ -79,7 +93,7 @@ class JsonFileStore:
 
     def runs(self, repo: str | None = None) -> list[dict[str, Any]]:
         history = load_history(self.path)
-        return history if repo is None else [r for r in history if r.get("repo_key") == repo]
+        return history if repo is None else [r for r in history if same_repo(r, repo)]
 
     def record(self, report: dict[str, Any]) -> None:
         record_run(report, self.path)
@@ -90,11 +104,34 @@ class JsonFileStore:
     def save_job(self, job: dict[str, Any]) -> None:
         with self._lock:
             self._jobs[job["id"]] = dict(job)
+            self._trim_jobs()
+
+    def _trim_jobs(self) -> None:
+        finished = sorted(
+            (j for j in self._jobs.values() if j.get("finished_at")),
+            key=lambda j: str(j["finished_at"]),
+        )
+        excess = len(self._jobs) - JSON_STORE_MAX_JOBS
+        for old in finished[: max(0, excess)]:
+            del self._jobs[old["id"]]
+        with_report = [j for j in finished if j["id"] in self._jobs and j.get("report")]
+        for old in with_report[: max(0, len(with_report) - JSON_STORE_JOB_REPORTS)]:
+            old["report"] = None
 
     def job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             found = self._jobs.get(job_id)
             return dict(found) if found else None
+
+    def claim_job(
+        self, job_id: str, *, from_status: str, to_status: str, started_at: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            found = self._jobs.get(job_id)
+            if found is None or found["status"] != from_status:
+                return None
+            found.update(status=to_status, started_at=started_at)
+            return dict(found)
 
     def jobs(
         self, *, statuses: Iterable[str] | None = None, limit: int = 50
@@ -187,7 +224,8 @@ class SQLiteStore:
                 rows = db.execute("SELECT id, record FROM runs ORDER BY id").fetchall()
             else:
                 rows = db.execute(
-                    "SELECT id, record FROM runs WHERE repo_key = ? ORDER BY id", (repo,)
+                    "SELECT id, record FROM runs WHERE lower(repo_key) = ? ORDER BY id",
+                    (normalize_repo_key(repo),),
                 ).fetchall()
         return [{**json.loads(row["record"]), "run_id": row["id"]} for row in rows]
 
@@ -207,17 +245,17 @@ class SQLiteStore:
                 ),
             )
             db.execute(
-                "DELETE FROM runs WHERE repo_key = ? AND id NOT IN ("
-                " SELECT id FROM runs WHERE repo_key = ? ORDER BY id DESC LIMIT ?)",
+                "DELETE FROM runs WHERE lower(repo_key) = ? AND id NOT IN ("
+                " SELECT id FROM runs WHERE lower(repo_key) = ? ORDER BY id DESC LIMIT ?)",
                 (entry["repo_key"], entry["repo_key"], self.max_runs_per_repo),
             )
 
     def latest_report(self, repo: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT report FROM runs WHERE repo_key = ? AND report IS NOT NULL"
+                "SELECT report FROM runs WHERE lower(repo_key) = ? AND report IS NOT NULL"
                 " ORDER BY id DESC LIMIT 1",
-                (repo,),
+                (normalize_repo_key(repo),),
             ).fetchone()
         return json.loads(row["report"]) if row else None
 
@@ -238,6 +276,16 @@ class SQLiteStore:
         with self._connect() as db:
             row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return _job_from_row(row) if row else None
+
+    def claim_job(
+        self, job_id: str, *, from_status: str, to_status: str, started_at: str
+    ) -> dict[str, Any] | None:
+        with self._connect() as db:
+            claimed = db.execute(
+                "UPDATE jobs SET status = ?, started_at = ? WHERE id = ? AND status = ?",
+                (to_status, started_at, job_id, from_status),
+            ).rowcount
+        return self.job(job_id) if claimed == 1 else None
 
     def jobs(
         self, *, statuses: Iterable[str] | None = None, limit: int = 50
@@ -283,8 +331,9 @@ def attach_history(report: dict[str, Any], store: ReportStore) -> dict[str, Any]
     except (OSError, sqlite3.Error) as e:
         logger.warning(f"Score history not read ({type(e).__name__}: {e})")
         previous = []
-    if previous:
-        report["score_history"] = compute_deltas(report, previous[-1])
+    deltas = compute_deltas(report, previous[-1]) if previous else None
+    if deltas is not None:
+        report["score_history"] = deltas
     try:
         store.record(report)
     except (OSError, sqlite3.Error) as e:

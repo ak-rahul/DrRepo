@@ -62,7 +62,12 @@
         "properties": {
           "issue": {"$ref": "#/$defs/issue"},
           "base_severity": {"$ref": "#/$defs/severity"},
-          "base_occurrences": {"type": "integer", "minimum": 1}
+          "base_occurrences": {"type": "integer", "minimum": 1},
+          "new_files": {
+            "type": "array",
+            "description": "Files the issue occurs in now and did not before.",
+            "items": {"type": "string"}
+          }
         }
       }
     },

@@ -48,7 +48,7 @@ drrepo diff https://github.com/owner/repo main <sha> \
     [--deep] [--fail-on-new high] [--max-score-drop 5] [--report-formats sarif,summary]
 ```
 
-`diff` analyzes both commits and reports what the change made better or worse: new, worsened (higher severity or more occurrences) and fixed issues, and score deltas per category. Line numbers don't affect identity, so code that only moved is unchanged, and README findings follow the README across a rename. Both runs are deterministic. With `--deep`, the head commit is analyzed again with tool-calling investigations, but only in the categories that got worse, so tokens go where the change matters. Neither run is recorded in score history.
+`diff` analyzes both commits and reports what the change made better or worse: new, worsened (higher severity, more occurrences, or found in a file it wasn't in before) and fixed issues, and score deltas per category. An issue's identity is its category, tool and rule, compared file by file: code that only moved is unchanged, a rule fixed in one of its files is not "new plus fixed", and README findings follow the README across a rename. If either commit can't be cloned, `diff` fails (exit 1) instead of reporting everything as fixed. Both runs are deterministic. With `--deep`, the head commit is analyzed again with tool-calling investigations, but only in the categories that got worse, so tokens go where the change matters. Neither run is recorded in score history.
 
 It writes `<owner>__<repo>_diff_<stamp>.json` and `.md` (`--format`), and with `--report-formats` the head commit's report too. The diff document's contract is `src/drrepo/report/diff.schema.json`. `--fail-on-new SEVERITY` exits 3 when a new or worsened issue is at that severity or above, `--max-score-drop N` when the overall score falls by more than N, and `--fail-under` when the head score is below the floor.
 
@@ -153,7 +153,7 @@ Accept a reviewed finding without disabling the check. In the web UI, each issue
 # .drrepo.toml
 [[suppress]]
 rule = "bandit/B605"                    # SARIF rule id "<source>/<rule_id>"; "<source>/*" matches a whole tool
-path = "src/app/pager.py"               # optional glob on the issue's file
+path = "src/app/pager.py"               # optional glob; covers only the matching locations
 reason = "Launches $PAGER by design"    # required
 expires = 2027-06-30                    # optional: the finding counts again after this date
 ```
@@ -164,6 +164,8 @@ drrepo audit https://github.com/owner/repo --suppressions .drrepo.toml
 ```
 
 Suppressed issues are excluded from scores, issue counts and quick wins. They are still listed under `suppressed` in the report, in a Markdown section, and in SARIF as native `suppressions`, which GitHub code scanning hides from its default view. An expired suppression stops applying, and the category notes say so.
+
+A `path` suppression covers only the locations it matches: when one issue groups a rule's findings across several files, the matching ones are suppressed and the rest still count. The web UI and `drrepo baseline` therefore write one entry per file (with `[`, `*` and `?` escaped), or a rule-wide entry when the report doesn't list every location.
 
 The documentation score is a README metric rather than an issue penalty, so suppressing a documentation issue hides the issue but doesn't change that score.
 

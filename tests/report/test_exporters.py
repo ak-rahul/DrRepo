@@ -39,7 +39,10 @@ class TestExporters:
         regions = [r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in shell]
         assert regions == [3, 1]  # missing line -> 1
         no_location = [r for r in run["results"] if r["message"]["text"].startswith("No usage")]
-        assert "locations" not in no_location[0]
+        uri = no_location[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        assert uri == "README.md"  # code scanning rejects a result without a location
+        assert no_location[0]["message"]["text"].endswith("(repository-wide finding)")
+        assert all(r.get("locations") for r in run["results"])
         security_rule = next(r for r in run["tool"]["driver"]["rules"] if r["id"] == "bandit/B1")
         assert security_rule["properties"]["security-severity"] == "7.5"
 

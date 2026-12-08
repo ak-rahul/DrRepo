@@ -31,7 +31,7 @@ from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.files import SKIP_DIRS, language_file_counts, relative_posix
-from drrepo.recon.limits import limited
+from drrepo.recon.limits import limited, run_capped
 from drrepo.recon.secrets import scan_secrets
 
 # Ruff runs `--isolated` (ignoring the analyzed repo's own config, which could
@@ -85,17 +85,8 @@ def _run(
     if exe is None:
         return None, f"{tool} not installed"
     try:
-        proc = subprocess.run(
-            limited([exe, *args], config or Config()),
-            check=False,  # scanners exit non-zero when they find something
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-        )
+        # Scanners exit non-zero when they find something; that is not an error.
+        proc = run_capped(limited([exe, *args], config or Config()), cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"{tool} timed out after {timeout}s"
     except OSError as e:

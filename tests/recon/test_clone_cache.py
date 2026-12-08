@@ -100,3 +100,14 @@ def test_clone_repo_uses_the_cache_when_enabled(tmp_path, monkeypatch):
     assert off is not None
     off.cleanup()
     assert not any("ls-remote" in cmd for cmd in runs[before:])  # off by default: no lookup
+
+
+def test_a_failing_cleanup_never_fails_a_checkout(tmp_path, monkeypatch):
+    cache = CloneCache(tmp_path / "cache", ttl_seconds=600, max_mb=100)
+    (tmp_path / "cache").mkdir()
+
+    def broken(*_a, **_k):
+        raise PermissionError("locked by another process")
+
+    monkeypatch.setattr(cache, "_evict", broken)
+    assert cache.checkout("octo/demo", SHA, 1, tmp_path / "run") is False

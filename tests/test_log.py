@@ -40,3 +40,31 @@ def test_json_log_lines():
     entry = json.loads(JsonFormatter().format(record))
     assert entry["level"] == "WARNING" and entry["message"] == "clone x failed"
     assert entry["logger"] == "drrepo" and entry["timestamp"].endswith("+00:00")
+
+
+def test_importing_drrepo_attaches_no_handler():
+    """Handlers attach only in configure_logging() (no import-time side effects)."""
+    import subprocess
+    import sys
+
+    probe = (
+        "import drrepo, drrepo.log, drrepo.pipeline, drrepo.version; "
+        "print(len(drrepo.log.logger.handlers), drrepo.version.__version__ != '')"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert out == ["0", "True"]
+
+
+def test_package_init_files_hold_only_a_docstring():
+    import ast
+    from pathlib import Path
+
+    import drrepo
+
+    root = Path(drrepo.__file__).parent
+    for init in root.rglob("__init__.py"):
+        body = ast.parse(init.read_text(encoding="utf-8")).body
+        extra = [n for n in body[1:] if not isinstance(n, ast.ImportFrom | ast.FunctionDef)]
+        assert isinstance(body[0], ast.Expr) and not extra, init

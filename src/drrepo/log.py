@@ -21,11 +21,10 @@ _FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 logger = logging.getLogger(LOGGER_NAME)
-# Without a handler, records below WARNING would be dropped by Python's
-# last-resort handler until an entrypoint configures logging. That's the right
-# behavior for library use, so just stop records reaching the root logger twice.
+# No handler until an entrypoint calls `configure_logging()`. Until then Python's
+# last-resort handler prints WARNING and above to stderr, which is what library
+# use wants; records never reach the root logger, so they aren't printed twice.
 logger.propagate = False
-logger.addHandler(logging.NullHandler())
 
 
 class JsonFormatter(logging.Formatter):

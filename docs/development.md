@@ -81,4 +81,4 @@ When to use it:
 
 ## Releasing
 
-Bump `version` in `pyproject.toml` (`drrepo.__version__` reads the installed metadata) and move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under the new version. Then run `uv lock`, run the checks above, and tag `vX.Y.Z`. The tag is also the action's version: users pin `ak-rahul/DrRepo@<commit SHA of the tag>`, and the action runs the DrRepo code at that commit.
+Bump `version` in `pyproject.toml` (`drrepo.version.__version__` reads the installed metadata) and move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under the new version. Then run `uv lock`, run the checks above, and tag `vX.Y.Z`. The tag is also the action's version: users pin `ak-rahul/DrRepo@<commit SHA of the tag>`, and the action runs the DrRepo code at that commit.

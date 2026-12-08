@@ -20,8 +20,27 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 - `drrepo diff` and `--fail-under` no longer pass when a commit couldn't be cloned. A failed clone used to make every finding of the other commit look fixed or new. `compare` now raises `CloneFailedError`, the CLI exits 1, and an `audit --fail-under` gate on an uncloned repository exits 1 instead of judging a partial score.
+- A suppression with a `path` hid every occurrence of a grouped issue when its first location matched. It now covers only the locations it matches: the rest stay in the report and the score, with the occurrence count reduced. Grouped issues keep up to 100 locations (was 20), so the split is exact for most. The web UI's **Mark as false positive** and `drrepo baseline` write one entry per file, with glob characters in file names escaped.
+- `drrepo diff` treated a grouped issue fixed in one file and still present in another as one new issue plus one fixed issue, so `--fail-on-new` failed on an improvement. Issues are now matched by rule and compared file by file; an issue that spreads to a new file is reported as worse, with `new_files`.
+- SARIF results for repository-wide issues had no location, which GitHub code scanning rejects. They now point at `README.md`, line 1.
+- A `.drrepo.toml` that isn't valid UTF-8 crashed the run and left the clone on disk. It is now reported as a suppression error, and the clone is always removed.
+- The circuit breaker counted a whole investigation as one provider call, so an agent that ran out of steps or hit a tool error could open it and stop every later LLM call. It now guards each model call of the agent loop.
+- A timed-out investigation kept running in the background and its tokens were never counted. It now stops at its next model or tool call, and what it spent counts against the run's budget.
+- With `--deep`, `drrepo diff` let categories that didn't change take budget from the ones that did. They are now made shallow before the budget is applied.
+- The token budget is now sized after setting aside the planner, the five summaries and the documentation rubric (`ESTIMATED_TOKENS_PER_SUMMARY`), and each deep investigation is priced with its critic call, so investigations no longer use up the budget the summaries need.
+- A scanner timeout killed only the scanner, so semgrep's `semgrep-core` child kept running and, on Windows, kept the clone locked. Scanners and `git log` now run in their own process group, and a timeout kills the whole tree.
+- The OSV and deps.dev cache kept a failed lookup (a network error or a 5xx) as "no data" for the life of the process, and never expired anything. Failed lookups are no longer cached, and entries expire after `DEPENDENCY_CACHE_TTL_SECONDS` (1 hour), with at most `DEPENDENCY_CACHE_MAX_ENTRIES` per kind.
+- A `git rev-parse` timeout after a successful clone, or an error while cleaning the clone cache, crashed the run. The commit is now recorded as unknown and the cache cleanup only logs a warning.
+- Score history was split when GitHub's casing of a repository URL differed from the one typed (`Octo/Demo` and `octo/demo`). Keys are now case-insensitive, and older records still match.
+- An unreadable `history.json` was silently replaced on the next run. It is now kept as `history.json.corrupt-<time>`. Records missing fields no longer break the score deltas.
+- Two API processes sharing a SQLite store could run the same queued job twice. Workers now claim a job atomically, and a job whose final state can't be saved is logged. The JSON store keeps at most 500 jobs in memory, with full reports for the newest 20; an older report answers 410 instead of 409.
+- `/health` and `/health/ready` checked a configuration read fresh from the environment instead of the API's own, which missed `--env-file` values.
+- An investigator's `get_file_git_history` read the default branch's history, not the analyzed commit's, and `run_scanner_on_path` with semgrep skipped the language rulesets the recon pass used.
+- `drrepo/__init__.py` now contains only its docstring (the version moved to `drrepo.version`), and importing DrRepo attaches no logging handler.
 
 ### Changed
+- Python API: import the version from `drrepo.version` (`from drrepo.version import __version__`); `drrepo.__version__` is gone.
+- New settings: `DEPENDENCY_CACHE_TTL_SECONDS`, `DEPENDENCY_CACHE_MAX_ENTRIES` and `ESTIMATED_TOKENS_PER_SUMMARY`. The diff document's worsened issues may carry `new_files`.
 - Every setting and its default now lives in one file, `src/drrepo/defaults.toml`, with a comment on each. Environment variables, `.env.local` and `.env` override it, as before; API keys stay environment-only. `.env.example` now lists only the keys and a few common overrides.
 - Groq runs with free-tier limits by default (`[providers.groq]`): investigations one at a time, 7,000 tokens per request, 240 seconds per investigation. This stops the bursts of 429 responses on the 8,000-tokens-per-minute free tier. On a paid tier, raise `LLM_MAX_PARALLEL_INVESTIGATIONS`, `INVESTIGATION_CONTEXT_TOKENS` and `INVESTIGATOR_TIMEOUT_SECONDS` in `.env.local`.
 

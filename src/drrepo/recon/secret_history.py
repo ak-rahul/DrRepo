@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import threading
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -29,7 +30,7 @@ from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.clone import git_env
-from drrepo.recon.limits import limited
+from drrepo.recon.limits import kill_tree, limited
 from drrepo.recon.secrets import is_fixture_path, is_scannable, match_secret, secret_severity
 
 NAME = "secret_history"
@@ -110,6 +111,11 @@ def scan_history(
 ) -> dict[str, Any]:
     """Secrets added in the last `commits` commits that the tree no longer has."""
     config = config or Config()
+    group: dict[str, Any] = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if sys.platform == "win32"
+        else {"start_new_session": True}
+    )
     process = subprocess.Popen(
         limited(git_log_command(root, commits), config),
         stdout=subprocess.PIPE,
@@ -119,12 +125,13 @@ def scan_history(
         encoding="utf-8",
         errors="replace",
         env=git_env(),
+        **group,
     )
     timed_out = threading.Event()
 
     def stop() -> None:
         timed_out.set()
-        process.kill()
+        kill_tree(process)
 
     timer = threading.Timer(timeout, stop)
     timer.start()

@@ -29,7 +29,7 @@ def fake_run(monkeypatch):
         return SimpleNamespace(stdout=outputs.get(tool, ""), stderr="", returncode=0)
 
     monkeypatch.setattr(scanners, "find_executable", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(scanners.subprocess, "run", run)
+    monkeypatch.setattr(scanners, "run_capped", run)
     return SimpleNamespace(calls=calls, outputs=outputs)
 
 
@@ -60,7 +60,6 @@ def test_ruff_isolated_and_relative_paths(tmp_path, fake_run):
     ]
     call = fake_run.calls[0]
     assert "--isolated" in call["argv"] and call["cwd"] == tmp_path
-    assert call["stdin"] is subprocess.DEVNULL
 
 
 def test_bandit_skips_asserts_and_excludes_tests(tmp_path, fake_run):
@@ -118,7 +117,7 @@ def test_missing_tool_and_timeout(tmp_path, monkeypatch):
     def timeout(*_a, **_k):
         raise subprocess.TimeoutExpired("x", 1)
 
-    monkeypatch.setattr(scanners.subprocess, "run", timeout)
+    monkeypatch.setattr(scanners, "run_capped", timeout)
     assert "timed out" in run_bandit(tmp_path, timeout=1).reason
 
 

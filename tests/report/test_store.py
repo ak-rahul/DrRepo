@@ -99,3 +99,58 @@ def test_open_store_follows_the_config(tmp_path):
     assert isinstance(chosen, SQLiteStore) and chosen.path == tmp_path / "x.db"
     with pytest.raises(ConfigurationError, match="STORE_BACKEND"):
         Config(store_backend="postgres")
+
+
+def test_history_keys_ignore_case_and_trailing_slash(store, report_dict):
+    upper = dict(
+        report_dict, repository={**report_dict["repository"], "url": "https://github.com/Octo/Demo"}
+    )
+    attach_history(_report(upper, 60.0), store)
+    second = attach_history(_report(report_dict, 70.0), store)
+    assert second["score_history"]["overall_score_delta"] == 10.0
+    assert len(store.runs("https://github.com/OCTO/demo/")) == 2
+
+
+def test_incomplete_previous_records_give_no_deltas(tmp_path, report_dict):
+    import json
+
+    path = tmp_path / "history.json"
+    odd = {"repo_key": repo_key(report_dict["repository"]), "category_scores": "?"}
+    path.write_text(json.dumps(["not a record", odd]), encoding="utf-8")
+    store = JsonFileStore(path)
+    report = attach_history(_report(report_dict, 70.0), store)
+    assert "score_history" not in report
+    assert len(store.runs()) == 2  # the odd record and the new run; the string is gone
+
+
+def test_a_job_is_claimed_once(store):
+    from drrepo.jobs import new_job
+
+    job = new_job({"repo_url": "u"}, "local")
+    store.save_job(job)
+    first = store.claim_job(job["id"], from_status="queued", to_status="running", started_at="t")
+    assert first["status"] == "running" and first["started_at"] == "t"
+    assert (
+        store.claim_job(job["id"], from_status="queued", to_status="running", started_at="t")
+        is None
+    )
+    assert (
+        store.claim_job("nope", from_status="queued", to_status="running", started_at="t") is None
+    )
+
+
+def test_json_store_bounds_jobs_in_memory(tmp_path, monkeypatch):
+    from drrepo.jobs import new_job
+    from drrepo.report import store as store_module
+
+    monkeypatch.setattr(store_module, "JSON_STORE_JOB_REPORTS", 2)
+    monkeypatch.setattr(store_module, "JSON_STORE_MAX_JOBS", 3)
+    store = JsonFileStore(tmp_path / "h.json")
+    ids = []
+    for n in range(4):
+        job = {**new_job({}, "local"), "status": "done", "finished_at": f"2026-01-0{n + 1}"}
+        store.save_job({**job, "report": {"n": n}})
+        ids.append(job["id"])
+    assert store.job(ids[0]) is None  # the oldest finished job is gone
+    assert store.job(ids[1])["report"] is None  # kept, but only its summary
+    assert [store.job(i)["report"] for i in ids[2:]] == [{"n": 2}, {"n": 3}]

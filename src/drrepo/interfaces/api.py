@@ -24,13 +24,13 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from drrepo import __version__
 from drrepo.config import Config
 from drrepo.jobs import DONE, FAILED, JobQueue, QueueFullError
 from drrepo.models import RepoRef
 from drrepo.recon.clone import validate_ref
 from drrepo.report.exporters import EXPORTERS, FORMATS
 from drrepo.service import AnalysisService
+from drrepo.version import __version__
 
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 _PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip")
@@ -110,6 +110,7 @@ def create_app(
     )
     from drrepo.interfaces.health import router as health_router
 
+    app.state.config = config  # the health checks report on this config, not a fresh one
     app.include_router(health_router)
 
     def job_or_404(job_id: str) -> dict[str, Any]:
@@ -172,8 +173,13 @@ def create_app(
         job = job_or_404(job_id)
         if job["status"] == FAILED:
             raise HTTPException(status_code=409, detail=f"the analysis failed: {job['error']}")
-        if job["status"] != DONE or not job.get("report"):
+        if job["status"] != DONE:
             raise HTTPException(status_code=409, detail=f"the analysis is {job['status']}")
+        if not job.get("report"):
+            raise HTTPException(
+                status_code=410,
+                detail="the report is no longer kept (STORE_BACKEND=sqlite keeps every report)",
+            )
         return Response(
             EXPORTERS[format](job["report"]),
             media_type=_MEDIA_TYPES[format],

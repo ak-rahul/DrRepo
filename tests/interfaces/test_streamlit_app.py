@@ -297,9 +297,8 @@ def test_mark_as_false_positive_writes_a_suppression(monkeypatch, tmp_path):
     submit.click().run()
     assert not at.exception
     assert any(".drrepo.toml" in s.value for s in at.success)
-    [entry] = load_file(tmp_path / ".drrepo.toml")
-    assert (entry.rule, entry.path, entry.reason) == (
-        "bandit/B602",
-        "a.py",
-        "Launches the pager by design",
-    )
+    entries = load_file(tmp_path / ".drrepo.toml")  # one per file the issue occurs in
+    assert [(e.rule, e.path, e.reason) for e in entries] == [
+        ("bandit/B602", "a.py", "Launches the pager by design"),
+        ("bandit/B602", "b.py", "Launches the pager by design"),
+    ]

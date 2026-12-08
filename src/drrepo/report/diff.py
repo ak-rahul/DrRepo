@@ -5,11 +5,14 @@ offline and works on any two saved reports. `AnalysisService.compare()` produces
 the two reports (base and head commits) and calls `diff_reports`.
 
 Issue identity across commits ignores line numbers, which shift with any edit
-above a finding: an issue is the same when its category, source, rule (or, for
-checks without a stable rule id, its title) and file match. README findings
-ignore the file too, because they describe whichever README the commit has
-(renaming README.rst to README.md fixes nothing). Grounding and critic marks are
-stripped first, so a re-verified agent finding is not "new".
+above a finding: an issue is the same when its category, source and rule (or,
+for checks without a stable rule id, its title) match. Files are compared per
+location instead: a grouped issue fixed in one file and still present in another
+is unchanged (fewer occurrences), not "new" plus "fixed", and one that spreads to
+a file it wasn't in before is worse. README findings ignore files, because they
+describe whichever README the commit has (renaming README.rst to README.md fixes
+nothing). Grounding and critic marks are stripped first, so a re-verified agent
+finding is not "new".
 
 The diff document has its own contract, `diff.schema.json` (draft 2020-12),
 validated in tests like the report schema.
@@ -36,12 +39,39 @@ _README_SOURCES = {"readme_analyzer", "doc_rubric"}
 
 
 def issue_identity(issue: dict[str, Any]) -> str:
-    """Stable identity of a finding across commits (no line number)."""
+    """Stable identity of a finding across commits (no file, no line number)."""
     rule = issue.get("rule_id")
     if rule in _GENERIC_RULE_IDS:
         rule = _COUNT_SUFFIX.sub("", _MARKS.sub("", issue["title"])).strip().lower()
-    where = "" if issue["source"] in _README_SOURCES else issue.get("file") or ""
-    return f"{issue['category']}|{issue['source']}|{rule}|{where}"
+    return f"{issue['category']}|{issue['source']}|{rule}"
+
+
+def issue_files(issue: dict[str, Any]) -> set[str] | None:
+    """Every file the issue occurs in, or None when only a sample of locations is stored."""
+    if issue["source"] in _README_SOURCES:
+        return set()
+    locations = issue.get("locations") or ([{"file": issue["file"]}] if issue.get("file") else [])
+    if int(issue.get("occurrences") or 1) > len(locations):
+        return None
+    return {str(loc["file"]) for loc in locations if loc.get("file")}
+
+
+def _by_identity(issues: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Issues keyed by identity; same-identity issues (one per severity) are combined."""
+    keyed: dict[str, dict[str, Any]] = {}
+    for issue in issues:
+        key = issue_identity(issue)
+        seen = keyed.get(key)
+        if seen is None:
+            keyed[key] = issue
+            continue
+        worst, other = sorted((seen, issue), key=lambda i: Severity(i["severity"]).rank)
+        keyed[key] = {
+            **worst,
+            "locations": [*(worst.get("locations") or []), *(other.get("locations") or [])],
+            "occurrences": int(worst.get("occurrences") or 1) + int(other.get("occurrences") or 1),
+        }
+    return keyed
 
 
 def _side(report: dict[str, Any]) -> dict[str, Any]:
@@ -61,8 +91,8 @@ def _score(cs: dict[str, Any] | None) -> float | None:
 
 def diff_reports(base: dict[str, Any], head: dict[str, Any]) -> dict[str, Any]:
     """New, fixed and worsened issues, plus score deltas, from `base` to `head`."""
-    base_issues = {issue_identity(i): i for i in base.get("issues", [])}
-    head_issues = {issue_identity(i): i for i in head.get("issues", [])}
+    base_issues = _by_identity(base.get("issues", []))
+    head_issues = _by_identity(head.get("issues", []))
     new = [i for key, i in head_issues.items() if key not in base_issues]
     fixed = [i for key, i in base_issues.items() if key not in head_issues]
     worsened = []
@@ -71,24 +101,36 @@ def diff_reports(base: dict[str, Any], head: dict[str, Any]) -> dict[str, Any]:
         if before is None:
             continue
         severity_rose = Severity(now["severity"]).rank < Severity(before["severity"]).rank
-        if severity_rose or now.get("occurrences", 1) > before.get("occurrences", 1):
-            worsened.append(
-                {
-                    "issue": now,
-                    "base_severity": before["severity"],
-                    "base_occurrences": before.get("occurrences", 1),
-                }
-            )
+        more = now.get("occurrences", 1) > before.get("occurrences", 1)
+        files_now, files_before = issue_files(now), issue_files(before)
+        spread = (
+            sorted(files_now - files_before)
+            if files_now is not None and files_before is not None
+            else []
+        )
+        if severity_rose or more or spread:
+            entry = {
+                "issue": now,
+                "base_severity": before["severity"],
+                "base_occurrences": before.get("occurrences", 1),
+            }
+            if spread:
+                entry["new_files"] = spread
+            worsened.append(entry)
 
     names = list(head.get("category_scores", {})) + [
         n for n in base.get("category_scores", {}) if n not in head.get("category_scores", {})
     ]
     categories = {}
     for name in names:
-        was = _score(base.get("category_scores", {}).get(name))
-        now = _score(head.get("category_scores", {}).get(name))
-        delta = round(now - was, 1) if was is not None and now is not None else None
-        categories[name] = {"base": was, "head": now, "delta": delta}
+        was_score = _score(base.get("category_scores", {}).get(name))
+        now_score = _score(head.get("category_scores", {}).get(name))
+        delta = (
+            round(now_score - was_score, 1)
+            if was_score is not None and now_score is not None
+            else None
+        )
+        categories[name] = {"base": was_score, "head": now_score, "delta": delta}
 
     base_overall, head_overall = base.get("overall_score"), head.get("overall_score")
     return {

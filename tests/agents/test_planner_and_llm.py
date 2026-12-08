@@ -79,6 +79,14 @@ class TestPlanner:
         usage = llm.budget.usage()
         assert usage["used_tokens"] > 0 and usage["by_label"] == {"planner": usage["used_tokens"]}
 
+    def test_excluded_categories_do_not_spend_the_budget(self):
+        # Diff mode allows only dependencies; the planner's security pick must not
+        # take the units first and leave dependencies downgraded.
+        llm = _llm_returning(_output(security="deep", dependencies="deep"))
+        plan = LeadInvestigator(llm).plan({}, max_units=2, allowed=frozenset({"dependencies"}))
+        assert _deep(plan) == [Category.DEPENDENCIES]
+        assert plan.depth_for(Category.DEPENDENCIES) == InvestigationDepth.DEEP
+
     def test_zero_budget_skips_llm(self):
         llm = _llm_returning(_output(security="deep"))
         plan = LeadInvestigator(llm).plan({}, max_units=0)

@@ -63,7 +63,7 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
                                // "[unverified]" (grounding) or "[disputed]" (critic)
   "rule_id": "B602",           // tool-specific check id (null for some deterministic checks)
   "file": "app/run.py", "line": 12,       // first location (repo-relative)
-  "locations": [{"file", "line"}],        // up to 20 samples
+  "locations": [{"file", "line"}],        // up to 100
   "occurrences": 3
 }
 ```
@@ -87,7 +87,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 ## SARIF 2.1.0
 
 - One `run` with driver `DrRepo`. Each distinct `source/rule_id` becomes a rule (e.g. `bandit/B602`, `osv.dev/GHSA-…`, `readme_analyzer`).
-- Each issue produces one result per sampled location, with `uriBaseId: %SRCROOT%`. Issues without a location produce one result with no location.
+- Each issue produces one result per location, with `uriBaseId: %SRCROOT%`. GitHub code scanning rejects a result without a location, so a repository-wide issue points at `README.md` line 1, and its message ends with "(repository-wide finding)".
 - `level`: critical/high → `error`, medium → `warning`, low → `note`. Rules carry `security-severity` (9.5/7.5/5.0/2.0) so GitHub can rank security alerts.
 
 ## Diff document
@@ -104,7 +104,8 @@ After a deep investigation, the investigator's *new* issues are applied on top o
   "category_deltas": {"security": {"base": 86.0, "head": 73.6, "delta": -12.4}},  // null if unassessed
   "new_issues": [Issue, …],              // in head only, most severe first
   "fixed_issues": [Issue, …],            // in base only
-  "worsened_issues": [{"issue": Issue, "base_severity": "medium", "base_occurrences": 1}],
+  "worsened_issues": [{"issue": Issue, "base_severity": "medium", "base_occurrences": 1,
+                      "new_files": ["src/new.py"]}],      // new_files: only when it spread
   "unchanged_issues": 10,
   "deep_categories": ["security"],       // investigated with tools on the head (--deep)
   "generated_at": "…", "drrepo_version": "…"

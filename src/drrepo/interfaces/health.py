@@ -21,11 +21,11 @@ from functools import lru_cache
 from typing import Any
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from drrepo import __version__
 from drrepo.config import Config
+from drrepo.version import __version__
 
 _TIMEOUT = 5.0
 _PROVIDER_MODELS_URL = {
@@ -180,15 +180,22 @@ def get_config() -> Config:
     return Config.from_env()
 
 
+def _config(request: Request) -> Config:
+    """The app's own config (`app.state.config`, set by `create_app`, which may carry
+    `--env-file` values and overrides), else the environment's."""
+    config = getattr(request.app.state, "config", None)
+    return config if isinstance(config, Config) else get_config()
+
+
 @router.get("/health/live", response_class=PlainTextResponse)
 def live() -> str:
     return "alive"
 
 
 @router.get("/health/ready")
-def ready() -> JSONResponse:
+def ready(request: Request) -> JSONResponse:
     try:
-        missing = get_config().validate_for_llm()
+        missing = _config(request).validate_for_llm()
     except Exception as e:  # invalid configuration is "not ready", not a 500
         return JSONResponse({"ready": False, "error": str(e)}, status_code=503)
     if missing:
@@ -197,9 +204,9 @@ def ready() -> JSONResponse:
 
 
 @router.get("/health")
-def health() -> JSONResponse:
+def health(request: Request) -> JSONResponse:
     try:
-        status = check_all(get_config())
+        status = check_all(_config(request))
     except Exception as e:
         return JSONResponse(
             {"status": "unhealthy", "error": f"{type(e).__name__}: {e}"}, status_code=503

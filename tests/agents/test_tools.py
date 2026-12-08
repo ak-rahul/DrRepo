@@ -119,6 +119,19 @@ class TestScanTool:
         assert out == "src/app.py:4: [-] S605: shell"
         assert calls[0][1] == (repo / "src").resolve()
 
+    def test_semgrep_uses_the_recon_language_rulesets(self, repo, monkeypatch):
+        seen = []
+
+        def fake(root, target, timeout, config, rulesets=()):
+            seen.append(list(rulesets))
+            return ScanResult("semgrep", True, [])
+
+        monkeypatch.setitem(tools_module.SCANNERS, "semgrep", fake)
+        monkeypatch.setattr(tools_module, "semgrep_rulesets", lambda _root: ["p/python"])
+        [tool] = make_scan_tools(str(repo), Config())
+        tool.invoke({"scanner": "semgrep", "path": "src"})
+        assert seen == [["p/python"]]
+
     def test_validation(self, repo):
         [tool] = make_scan_tools(str(repo), Config(enable_semgrep=False))
         assert "unknown scanner" in tool.invoke({"scanner": "eslint"})
@@ -168,6 +181,15 @@ class TestGitHistoryTool:
         client.get_repo.assert_called_once()
         repo.get_commits.assert_any_call(path="src/auth.py")
         assert tool.invoke({"path": "../x"}).startswith("ERROR")
+
+    def test_history_is_read_at_the_analyzed_commit(self, monkeypatch):
+        repo = MagicMock()
+        repo.get_commits.return_value = []
+        client = MagicMock(get_repo=MagicMock(return_value=repo))
+        monkeypatch.setattr(tools_module, "make_github_client", lambda _t: client)
+        [tool] = tools_module.make_git_history_tools("octo/demo", Config(), "c" * 40)
+        tool.invoke({"path": "src/auth.py"})
+        repo.get_commits.assert_called_once_with(sha="c" * 40, path="src/auth.py")
 
 
 class TestRegistry:

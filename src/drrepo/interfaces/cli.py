@@ -31,13 +31,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from drrepo import __version__
 from drrepo.config import Config
 from drrepo.errors import CloneFailedError, ConfigurationError
 from drrepo.log import configure_logging, logger
 from drrepo.report.exporters import FORMATS
 from drrepo.report.suppressions import SuppressionError
 from drrepo.untrusted import one_line
+from drrepo.version import __version__
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FAIL_UNDER = 0, 1, 2, 3
 SUBCOMMANDS = {

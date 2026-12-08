@@ -23,6 +23,7 @@ from drrepo.agents.investigator import (
 from drrepo.agents.llm import LLMRuntime, TokenBudget
 from drrepo.errors import CircuitOpenError
 from drrepo.models import Category, Issue, Severity
+from drrepo.resilience import CircuitBreaker
 
 
 def _messages():
@@ -128,7 +129,9 @@ def test_missing_structured_response():
         _run({"messages": []})
 
 
-def test_timeout():
+def test_timeout(monkeypatch):
+    monkeypatch.setattr("drrepo.agents.investigator.CANCEL_GRACE_SECONDS", 0.1)
+
     def slow(*_a, **_k):
         time.sleep(2)
 
@@ -138,11 +141,62 @@ def test_timeout():
     assert time.monotonic() - start < 1.5
 
 
-def test_runs_under_breaker():
+def test_timed_out_investigation_is_cancelled_and_its_tokens_recorded():
+    seen = {}
+
+    def loop(*_a, **_k):
+        model_mw, tool_mw = seen["middleware"][:2]
+        request = MagicMock(messages=[AIMessage(content="x" * 400)])
+        model_mw.wrap_model_call(request, lambda _r: AIMessage(content="ok"))
+        time.sleep(0.4)  # the caller times out here and sets the cancel signal
+        try:
+            tool_mw.wrap_tool_call(MagicMock(), lambda _r: "ran")
+        except Exception as e:
+            seen["stopped_by"] = type(e).__name__
+            raise
+
+    agent = MagicMock()
+    agent.invoke.side_effect = loop
+    llm = LLMRuntime(client=MagicMock(), budget=TokenBudget(100_000))
+
+    def create(**kwargs):
+        seen["middleware"] = kwargs["middleware"]
+        return agent
+
+    with (
+        patch("langchain.agents.create_agent", side_effect=create),
+        pytest.raises(InvestigationError, match="time budget"),
+    ):
+        investigate(
+            category=Category.SECURITY,
+            system_prompt="investigate",
+            tools=[],
+            llm=llm,
+            recon_data={},
+            known_issues=[],
+            max_tool_calls=3,
+            timeout_seconds=0.2,
+        )
+    assert seen["stopped_by"] == "_Cancelled"  # no tool ran after the timeout
+    assert llm.budget.usage()["used_tokens"] > 100  # the abandoned run's tokens count
+
+
+def test_each_model_call_runs_under_the_breaker():
     breaker = MagicMock()
     breaker.call.side_effect = CircuitOpenError("open")
+    middleware = _model_retry_middleware(None, LLMRuntime(client=MagicMock(), breaker=breaker))
+    with pytest.raises(CircuitOpenError):
+        middleware.wrap_model_call(MagicMock(), lambda _r: AIMessage(content="ok"))
     with pytest.raises(InvestigationError, match="circuit"):
-        _run({"messages": []}, llm=LLMRuntime(client=MagicMock(), breaker=breaker))
+        _run(side_effect=CircuitOpenError("open"))
+
+
+def test_agent_loop_failures_do_not_trip_the_breaker():
+    breaker = CircuitBreaker(failure_threshold=1)
+    llm = LLMRuntime(client=MagicMock(), breaker=breaker, budget=TokenBudget(100_000))
+    with pytest.raises(InvestigationError, match="budget"):
+        _run(side_effect=GraphRecursionError("steps"), llm=llm)
+    assert breaker.failure_count == 0
 
 
 def test_summarize_bounds_text_and_lists():

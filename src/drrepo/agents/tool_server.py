@@ -26,13 +26,13 @@ from langchain_core.tools import StructuredTool
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from drrepo import __version__
 from drrepo.agents.symbols import SymbolIndex
 from drrepo.agents.tools import build_tools
 from drrepo.config import Config
 from drrepo.errors import DrRepoError
 from drrepo.log import logger
 from drrepo.recon.dependencies import DependencyLookupCache
+from drrepo.version import __version__
 
 SERVER_NAME = "drrepo-investigation"
 CONNECT_TIMEOUT_SECONDS = 15.0
@@ -52,6 +52,7 @@ def build_tool_server(
     cache: DependencyLookupCache | None = None,
     repo_full_name: str | None = None,
     symbol_index: SymbolIndex | None = None,
+    commit_sha: str | None = None,
 ) -> MCPServer:
     """An MCP server exposing the investigation tools of `families` for one clone."""
     server = MCPServer(
@@ -70,6 +71,7 @@ def build_tool_server(
         cache=cache,
         repo_full_name=repo_full_name,
         symbol_index=symbol_index,
+        commit_sha=commit_sha,
     ):
         server.add_tool(
             tool.func,
@@ -184,6 +186,7 @@ def mcp_tools(
     cache: DependencyLookupCache | None = None,
     repo_full_name: str | None = None,
     symbol_index: SymbolIndex | None = None,
+    commit_sha: str | None = None,
 ) -> Iterator[list[StructuredTool]]:
     """LangChain tools backed by an in-memory MCP tool server for one investigation.
 
@@ -197,6 +200,7 @@ def mcp_tools(
         cache=cache,
         repo_full_name=repo_full_name,
         symbol_index=symbol_index,
+        commit_sha=commit_sha,
     )
     session = MCPToolSession(server, call_timeout_seconds=config.collector_timeout_seconds + 10)
     session.start()

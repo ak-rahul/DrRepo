@@ -221,6 +221,52 @@ class TestCache:
         cache.set_package_meta(("npm", "left-pad"), {"last_release": None})
         assert cache.get_package_meta(("npm", "left-pad")) == (True, {"last_release": None})
 
+    def test_entries_expire_after_the_ttl(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr("drrepo.recon.dependencies.time.monotonic", lambda: clock[0])
+        cache = DependencyLookupCache(ttl_seconds=60)
+        key = ("PyPI", "requests", "2.0.0")
+        cache.set_osv(key, ["GHSA-1"])
+        clock[0] += 59
+        assert cache.get_osv(key) == ["GHSA-1"]
+        clock[0] += 2
+        assert cache.get_osv(key) is None
+        assert cache.stats()["osv_entries"] == 0
+
+    def test_oldest_entries_are_dropped_past_the_cap(self):
+        cache = DependencyLookupCache(max_entries=2)
+        for n in range(3):
+            cache.set_vuln(f"GHSA-{n}", {"id": n})
+        assert cache.get_vuln("GHSA-0") is None
+        assert cache.get_vuln("GHSA-2") == {"id": 2}
+
+    def test_failed_deps_dev_lookups_are_not_cached(self):
+        from drrepo.recon.dependencies import version_metadata
+
+        calls = []
+
+        def flaky(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"licenses": ["MIT"]})
+
+        cache = DependencyLookupCache()
+        client = mock_http({"GET /versions/1.0.0": flaky})
+        key = ("npm", "left-pad", "1.0.0")
+        assert version_metadata(client, key, cache) is None  # 503: not cached
+        assert cache.get_version_meta(key) == (False, None)
+        assert version_metadata(client, key, cache)["license"] == "MIT"
+        assert cache.get_version_meta(key)[0] is True
+
+    def test_unknown_packages_are_cached_as_none(self):
+        from drrepo.recon.dependencies import version_metadata
+
+        cache = DependencyLookupCache()
+        key = ("npm", "nope", "1.0.0")
+        assert version_metadata(mock_http({}), key, cache) is None  # 404
+        assert cache.get_version_meta(key) == (True, None)
+
     def test_stats(self):
         cache = DependencyLookupCache()
         cache.set_vuln("GHSA-1", {"id": "GHSA-1"})

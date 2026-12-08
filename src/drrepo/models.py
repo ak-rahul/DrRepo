@@ -192,6 +192,14 @@ class Location:
         return {"file": self.file, "line": self.line}
 
 
+def occurrence_suffix(count: int, files: int) -> str:
+    """The description suffix of a grouped issue: " (N occurrences across M file(s))"."""
+    return f" ({count} occurrences across {files} file(s))" if count > 1 else ""
+
+
+OCCURRENCE_SUFFIX_RE = re.compile(r" \(\d+ occurrences across \d+ file\(s\)\)$")
+
+
 @dataclass
 class Issue:
     """One actionable finding. Repeated findings of the same rule are aggregated

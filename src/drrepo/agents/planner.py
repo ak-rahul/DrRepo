@@ -54,7 +54,11 @@ class LeadInvestigator:
         self._llm = llm
 
     def plan(
-        self, recon_summary: dict[str, Any], max_units: int, user_context: str = ""
+        self,
+        recon_summary: dict[str, Any],
+        max_units: int,
+        user_context: str = "",
+        allowed: frozenset[str] | None = None,
     ) -> InvestigationPlan:
         """Produce a plan costing at most `max_units` (deep 2, lite 1).
 
@@ -76,7 +80,10 @@ class LeadInvestigator:
             return InvestigationPlan.all_shallow(
                 f"planner unavailable ({type(e).__name__}); defaulted to shallow"
             )
-        return enforce_budget(plan_from_output(result), max_units)
+        plan = plan_from_output(result)
+        if allowed is not None:  # before the budget, so excluded picks don't spend it
+            plan = restrict_plan(plan, allowed)
+        return enforce_budget(plan, max_units)
 
 
 def plan_from_output(result: InvestigationPlanOutput) -> InvestigationPlan:

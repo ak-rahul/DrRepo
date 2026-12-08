@@ -94,7 +94,7 @@ class CloneCache:
         """Copy a fresh cached clone into `dest` (which must not exist). True on a hit."""
         entry = self._entry(full_name, sha, depth)
         with _lock:
-            self._evict()
+            self._evict_safely()
             if not entry.is_dir():
                 return False
             try:
@@ -122,7 +122,14 @@ class CloneCache:
                 logger.warning(f"Clone cache write failed for {entry.name}: {e}")
                 remove_tree(staging)
                 return
-            self._evict(keep=entry)
+            self._evict_safely(keep=entry)
+
+    def _evict_safely(self, keep: Path | None = None) -> None:
+        """`_evict`, but a cache that can't be cleaned never fails a run."""
+        try:
+            self._evict(keep)
+        except OSError as e:
+            logger.warning(f"Clone cache cleanup failed: {e}")
 
     def _evict(self, keep: Path | None = None) -> None:
         """Delete expired entries, then the oldest while the cache is over its size cap.

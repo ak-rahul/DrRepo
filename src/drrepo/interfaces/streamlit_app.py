@@ -29,7 +29,6 @@ from typing import Any
 
 import streamlit as st
 
-from drrepo import __version__
 from drrepo.config import Config
 from drrepo.interfaces import ui_data as ui
 from drrepo.interfaces.health import check_all
@@ -49,6 +48,7 @@ from drrepo.report.html import to_html
 from drrepo.report.suppressions import REPOSITORY_FILE, SuppressionError, append_suppression
 from drrepo.report.synthesis import grade
 from drrepo.service import AnalysisService
+from drrepo.version import __version__
 
 ISSUES_PER_PAGE = 50
 MODES = ("Audit a commit", "Compare two commits")

@@ -18,6 +18,7 @@ time (`core.symlinks=false`) and resolution follows any that remain.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import threading
 import time
 from pathlib import Path
@@ -34,7 +35,7 @@ from drrepo.recon.dependencies import DependencyLookupCache, build_vulnerabiliti
 from drrepo.recon.files import SKIP_DIRS, iter_repo_files, read_text_file, relative_posix
 from drrepo.recon.github import make_github_client
 from drrepo.recon.manifests import normalize_pypi_name
-from drrepo.recon.scanners import SCANNERS
+from drrepo.recon.scanners import SCANNERS, semgrep_rulesets
 
 # ---------------------------------------------------------------- files ---
 
@@ -245,6 +246,10 @@ MAX_FINDINGS_SHOWN = 40
 def make_scan_tools(clone_root: str, config: Config) -> list[Any]:
     root = Path(clone_root).resolve()
 
+    @functools.cache
+    def rulesets() -> list[str]:
+        return semgrep_rulesets(root)
+
     @tool
     def run_scanner_on_path(scanner: str, path: str = ".") -> str:
         """Re-run a static analysis tool on one file or directory for a closer look.
@@ -266,8 +271,11 @@ def make_scan_tools(clone_root: str, config: Config) -> list[Any]:
         if not target.exists():
             return f"ERROR: '{path}' does not exist"
 
+        extra: dict[str, Any] = {}
+        if scanner == "semgrep":  # the same language rulesets the recon pass used
+            extra["rulesets"] = rulesets()
         result = SCANNERS[scanner](
-            root, target, timeout=config.collector_timeout_seconds, config=config
+            root, target, timeout=config.collector_timeout_seconds, config=config, **extra
         )
         if not result.available:
             return f"{scanner} unavailable: {result.reason}"
@@ -352,7 +360,10 @@ def make_dependency_tools(config: Config, cache: DependencyLookupCache | None = 
 MAX_COMMITS = 10
 
 
-def make_git_history_tools(repo_full_name: str, config: Config) -> list[Any]:
+def make_git_history_tools(
+    repo_full_name: str, config: Config, commit_sha: str | None = None
+) -> list[Any]:
+    """History as of `commit_sha` (the analyzed commit) when known, else the default branch."""
     lock = threading.Lock()
     state: dict[str, Any] = {}
 
@@ -374,7 +385,12 @@ def make_git_history_tools(repo_full_name: str, config: Config) -> list[Any]:
             return "ERROR: give a repository-relative file path"
         try:
             lines = []
-            for commit in _repo().get_commits(path=clean)[:MAX_COMMITS]:
+            history = (
+                _repo().get_commits(sha=commit_sha, path=clean)
+                if commit_sha
+                else _repo().get_commits(path=clean)
+            )
+            for commit in history[:MAX_COMMITS]:
                 author = commit.commit.author
                 when = author.date.date().isoformat() if author and author.date else "?"
                 who = author.name if author else "unknown"
@@ -514,6 +530,7 @@ def build_tools(
     cache: DependencyLookupCache | None = None,
     repo_full_name: str | None = None,
     symbol_index: SymbolIndex | None = None,
+    commit_sha: str | None = None,
 ) -> list[Any]:
     """LangChain tools for the requested families.
 
@@ -533,7 +550,7 @@ def build_tools(
     if "dependencies" in families:
         tools += make_dependency_tools(config, cache)
     if "git_history" in families and repo_full_name:
-        tools += make_git_history_tools(repo_full_name, config)
+        tools += make_git_history_tools(repo_full_name, config, commit_sha)
     if "symbols" in families and clone_root:
         tools += make_symbol_tools(clone_root, symbol_index)
     return tools

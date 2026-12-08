@@ -179,3 +179,86 @@ def test_append_suppression_round_trips_and_refuses_an_empty_reason(tmp_path):
     assert first.reason == 'Uses "shell" on purpose' and second.path is None
     with pytest.raises(SuppressionError, match="reason"):
         append_suppression(path, issue, reason="  ", expires=None)
+
+
+def _grouped(files, occurrences=None):
+    locations = [Location(f, n) for n, f in enumerate(files, start=1)]
+    count = occurrences or len(locations)
+    return Issue(
+        Severity.HIGH,
+        Category.SECURITY,
+        "bandit B605",
+        f"shell ({count} occurrences across {len(set(files))} file(s))",
+        "r",
+        "bandit",
+        rule_id="B605",
+        locations=locations,
+        occurrences=count,
+    )
+
+
+def test_path_suppression_covers_only_matching_locations_of_a_grouped_issue():
+    issue = _grouped(["src/a.py", "src/b.py", "tests/t.py"])
+    result = apply([issue], [Suppression("bandit/B605", "r", path="tests/*")], TODAY)
+    [kept] = result.kept
+    [(covered, _)] = result.suppressed
+    assert [loc.file for loc in kept.locations] == ["src/a.py", "src/b.py"]
+    assert kept.occurrences == 2
+    assert kept.description == "shell (2 occurrences across 2 file(s))"
+    assert [loc.file for loc in covered.locations] == ["tests/t.py"]
+    assert covered.occurrences == 1 and covered.description == "shell"
+
+
+def test_path_suppression_matching_every_location_suppresses_the_whole_issue():
+    issue = _grouped(["tests/a.py", "tests/b.py"])
+    result = apply([issue], [Suppression("bandit/B605", "r", path="tests/*")], TODAY)
+    assert result.kept == [] and result.suppressed[0][0] is issue
+
+
+def test_occurrences_beyond_the_location_sample_are_kept():
+    issue = _grouped(["tests/a.py"], occurrences=5)
+    result = apply([issue], [Suppression("bandit/B605", "r", path="tests/*")], TODAY)
+    [kept] = result.kept
+    assert kept.occurrences == 4 and kept.locations == []
+
+
+def test_a_rest_can_be_covered_by_a_second_suppression():
+    issue = _grouped(["src/a.py", "tests/t.py"])
+    first = Suppression("bandit/B605", "tests", path="tests/*")
+    second = Suppression("bandit/B605", "src", path="src/*")
+    result = apply([issue], [first, second], TODAY)
+    assert result.kept == []
+    assert [s.reason for _, s in result.suppressed] == ["tests", "src"]
+
+
+def test_baseline_writes_one_literal_entry_per_file():
+    issue = _grouped(["src/a[1].py", "src/b.py"]).to_dict()
+    parsed = _parse(baseline_toml([issue], reason="b", expires=None))
+    assert [s.path for s in parsed] == ["src/a[[]1].py", "src/b.py"]
+    assert apply([_grouped(["src/a[1].py", "src/b.py"])], parsed, TODAY).kept == []
+    truncated = _grouped(["src/a.py"], occurrences=3).to_dict()
+    [rule_wide] = _parse(baseline_toml([truncated], reason="b", expires=None))
+    assert rule_wide.path is None
+
+
+def test_undecodable_repository_file_is_reported_not_fatal(pipeline):
+    (pipeline / ".drrepo.toml").write_bytes(b"\xff\xfe\x00bad")
+    report = _run(Config(trust_repo_suppressions=True))
+    status = report["collector_status"]["suppressions"]
+    assert status["status"] == "error" and "cannot read" in status["detail"]
+
+
+def test_clone_is_cleaned_up_when_loading_suppressions_fails(tmp_path):
+    from unittest.mock import MagicMock, patch
+
+    from drrepo.models import CollectorResult, CollectorStatus
+
+    cloned = MagicMock(path=tmp_path)
+    clone_ok = CollectorResult("repo_clone", CollectorStatus.OK, {})
+    with (
+        patch("drrepo.pipeline.clone_repo", return_value=(cloned, clone_ok)),
+        patch.object(Workflow, "_load_suppressions", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError),
+    ):
+        _run(Config())
+    cloned.cleanup.assert_called_once()

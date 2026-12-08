@@ -65,10 +65,53 @@ def test_identity_ignores_lines_marks_and_counts():
     assert issue_identity(counted) == issue_identity(
         dict(counted, title="bandit B603 (2 occurrences)")
     )
-    assert issue_identity(_issue("Shell")) != issue_identity(_issue("Shell", file="other.py"))
+    assert issue_identity(_issue("Shell")) != issue_identity(_issue("Shell", rule="B2"))
     readme = _issue("No usage", category="documentation", source="readme_analyzer", rule=None)
     renamed = dict(readme, file="README.md")
     assert issue_identity(dict(readme, file="README.rst")) == issue_identity(renamed)
+
+
+def _in(files, **kw):
+    locations = [{"file": f, "line": 1} for f in files]
+    return _issue(
+        "Unused import",
+        rule="F401",
+        source="ruff",
+        category="code_quality",
+        file=files[0],
+        locations=locations,
+        **{"occurrences": len(files), **kw},
+    )
+
+
+def test_fixing_one_file_of_a_grouped_issue_is_not_new_plus_fixed():
+    base = _report(SHA_A, [_in(["a.py", "b.py"])])
+    head = _report(SHA_B, [_in(["b.py"])])
+    diff = diff_reports(base, head)
+    assert not (diff["new_issues"] or diff["fixed_issues"] or diff["worsened_issues"])
+    assert gate(diff, "low") == []
+
+
+def test_spreading_to_another_file_is_worse():
+    base = _report(SHA_A, [_in(["a.py"])])
+    head = _report(SHA_B, [_in(["c.py"])])
+    [worse] = diff_reports(base, head)["worsened_issues"]
+    assert worse["new_files"] == ["c.py"]
+    validate_diff(diff_reports(base, head))
+    assert "now also in c.py" in diff_to_markdown(diff_reports(base, head))
+
+
+def test_unknown_files_beyond_the_sample_are_not_compared():
+    base = _report(SHA_A, [_in(["a.py"], occurrences=5)])
+    head = _report(SHA_B, [_in(["c.py"], occurrences=5)])
+    assert diff_reports(base, head)["worsened_issues"] == []
+
+
+def test_same_rule_at_two_severities_is_one_identity():
+    base = _report(SHA_A, [_in(["a.py"]), _in(["b.py"], severity="high")])
+    head = _report(SHA_B, [_in(["a.py", "b.py"], severity="high")])
+    diff = diff_reports(base, head)
+    assert not (diff["new_issues"] or diff["fixed_issues"] or diff["worsened_issues"])
 
 
 @pytest.fixture
@@ -148,4 +191,4 @@ def test_markdown_is_short_and_inert(pair):
     assert "2 new, 1 worse, 1 fixed, 1 unchanged" in text
     assert "| Security | 80 | 60 | -20.0 |" in text
     assert "(was medium, ×1)" in text
-    assert "@​octocat" in text and "<img" not in text
+    assert "@\u200boctocat" in text and "<img" not in text

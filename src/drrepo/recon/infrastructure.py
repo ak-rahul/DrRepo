@@ -34,7 +34,7 @@ from typing import Any
 from drrepo.config import Config
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
-from drrepo.recon.limits import limited
+from drrepo.recon.limits import limited, run_capped
 from drrepo.recon.scanners import find_executable
 
 NAME = "infrastructure"
@@ -78,17 +78,8 @@ def _run_json(
     """Run a linter that prints JSON; returns (parsed, error_reason). Non-zero exits are fine:
     both tools exit non-zero when they find something."""
     try:
-        proc = subprocess.run(
-            limited(argv, config or Config()),  # resource caps: recon/limits.py
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
+        # Resource caps and process-group kill on timeout: recon/limits.py.
+        proc = run_capped(limited(argv, config or Config()), cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s"
     except OSError as e:

@@ -3,7 +3,9 @@
 The REST API (`interfaces/api.py`) submits a job and returns at once; a worker
 runs `AnalysisService.analyze` and writes the job's progress, summary and
 report back to the store. With the SQLite store, jobs survive a restart:
-`start()` re-queues whatever was queued or running when the process stopped.
+`start()` re-queues whatever was queued or running when the process stopped
+(it assumes one API process per store, as `drrepo serve` runs). A worker claims
+a job atomically, so a job never runs twice even if two processes share a store.
 
 A job is a plain dict (see `new_job`) so every store can keep it as is:
     id, status ("queued" | "running" | "done" | "failed"), request, client,
@@ -13,6 +15,7 @@ A job is a plain dict (see `new_job`) so every store can keep it as is:
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -117,17 +120,21 @@ class JobQueue:
         return job
 
     def _run(self, job_id: str) -> None:
-        job = self.store.job(job_id)
-        if job is None or job["status"] != QUEUED:
+        job = self.store.claim_job(job_id, from_status=QUEUED, to_status=RUNNING, started_at=_now())
+        if job is None:  # gone, or already claimed by another worker
             return
-        job.update(status=RUNNING, started_at=_now())
-        self.store.save_job(job)
         save_lock = threading.Lock()
+
+        def save() -> None:
+            try:
+                self.store.save_job(job)
+            except (OSError, sqlite3.Error) as e:
+                logger.error(f"Job {job_id} could not be saved ({job['status']}): {e}")
 
         def progress(message: str) -> None:
             with save_lock:  # LangGraph reports from worker threads
                 job["progress"] = message
-                self.store.save_job(job)
+                save()
 
         request = job["request"]
         try:
@@ -142,7 +149,7 @@ class JobQueue:
             logger.warning(f"Job {job_id} failed: {type(e).__name__}: {e}")
             with save_lock:
                 job.update(status=FAILED, finished_at=_now(), error=f"{type(e).__name__}: {e}")
-                self.store.save_job(job)
+                save()
             return
         with save_lock:
             job.update(
@@ -152,7 +159,7 @@ class JobQueue:
                 report=report,
                 progress="Analysis complete",
             )
-            self.store.save_job(job)
+            save()
 
 
 def _created(job: dict[str, Any]) -> str:

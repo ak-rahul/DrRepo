@@ -234,9 +234,12 @@ class Config:
     estimated_tokens_per_deep_investigation: int = _default(
         "estimated_tokens_per_deep_investigation"
     )
+    estimated_tokens_per_summary: int = _default("estimated_tokens_per_summary")
 
     # [cache]
     enable_dependency_lookup_cache: bool = _default("enable_dependency_lookup_cache")
+    dependency_cache_ttl_seconds: int = _default("dependency_cache_ttl_seconds")
+    dependency_cache_max_entries: int = _default("dependency_cache_max_entries")
 
     # [suppressions]
     suppressions_file: str = _default("suppressions_file")
@@ -363,10 +366,13 @@ _MUST_BE_POSITIVE = frozenset(
         "investigator_timeout_seconds",
         "llm_circuit_breaker_threshold",
         "estimated_tokens_per_deep_investigation",
+        "estimated_tokens_per_summary",
         "investigation_context_tokens",
         "api_workers",
         "api_max_queued",
         "clone_cache_max_mb",
+        "dependency_cache_ttl_seconds",
+        "dependency_cache_max_entries",
     }
 )
 _MUST_BE_NON_NEGATIVE = frozenset(

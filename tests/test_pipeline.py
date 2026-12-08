@@ -252,22 +252,38 @@ def test_deep_failure_falls_back_to_shallow_with_note(collectors):
     assert "tool-call budget" in security["notes"][-1]
 
 
+BUDGETED = {
+    "groq_api_key": "k",
+    "estimated_tokens_per_deep_investigation": 12_000,
+    "estimated_tokens_per_summary": 1_000,
+    "enable_llm_judgment": True,
+    "enable_agent_critic": True,
+}
+
+
 def test_budget_caps_deep_count(collectors):
-    config = Config(groq_api_key="k", estimated_tokens_per_deep_investigation=12_000)
     with patch(f"{P}.LeadInvestigator") as lead:
         lead.return_value.plan.return_value = InvestigationPlan.all_shallow("x")
-        Workflow().run(REPO, _ctx(config, budget=TokenBudget(25_000)))
-    assert lead.return_value.plan.call_args.args[1] == 4  # units of half a deep run: 25k // 6k
+        Workflow().run(REPO, _ctx(Config(**BUDGETED), budget=TokenBudget(25_000)))
+    # 7k set aside (planner, five summaries, rubric); a unit is half of a deep run
+    # plus its critic call: (25k - 7k) // ((12k + 1k) / 2) = 2.
+    assert lead.return_value.plan.call_args.args[1] == 2
+
+
+def test_a_tight_budget_keeps_room_for_the_summaries(collectors):
+    with patch(f"{P}.LeadInvestigator") as lead:
+        lead.return_value.plan.return_value = InvestigationPlan.all_shallow("x")
+        Workflow().run(REPO, _ctx(Config(**BUDGETED), budget=TokenBudget(10_000)))
+    assert lead.return_value.plan.call_args.args[1] == 0  # 3k left after the reserve
 
 
 def test_measured_cost_sizes_the_budget(collectors):
-    config = Config(groq_api_key="k", estimated_tokens_per_deep_investigation=12_000)
-    ctx = _ctx(config, budget=TokenBudget(25_000))
+    ctx = _ctx(Config(**BUDGETED), budget=TokenBudget(25_000))
     ctx.deep_investigation_tokens = 5_000  # history says deep runs are cheap here
     with patch(f"{P}.LeadInvestigator") as lead:
         lead.return_value.plan.return_value = InvestigationPlan.all_shallow("x")
         report = Workflow().run(REPO, ctx)
-    assert lead.return_value.plan.call_args.args[1] == 10  # 25k // 2.5k, capped at 5 deep
+    assert lead.return_value.plan.call_args.args[1] == 6  # 18k // ((5k + 1k) / 2)
     assert report["llm_usage"]["deep_estimate"] == {"tokens": 5_000, "source": "history"}
 
 

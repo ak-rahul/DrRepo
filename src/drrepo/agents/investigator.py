@@ -53,6 +53,8 @@ _OMITTED_FIELDS = frozenset({"readme_content"})
 # and the investigation's deadline bounds the total wait anyway.
 MODEL_CALL_RETRIES = 5
 MAX_RETRY_WAIT_SECONDS = 60.0
+# How long a timed-out investigation gets to notice its cancel signal and stop.
+CANCEL_GRACE_SECONDS = 5.0
 
 
 # Public names on purpose -- see the naming gotcha in planner.py.
@@ -140,37 +142,72 @@ def retry_after_seconds(error: BaseException) -> float | None:
         return None
 
 
-def _model_retry_middleware(deadline: float | None) -> Any:
+class _Cancelled(Exception):
+    """Raised inside an abandoned (timed-out) investigation to stop its loop."""
+
+
+@dataclass
+class _Progress:
+    """Shared between an investigation's thread and its caller: the cancel signal,
+    and the latest conversation, so a timed-out run's tokens are still recorded."""
+
+    cancel: threading.Event = field(default_factory=threading.Event)
+    messages: list[Any] = field(default_factory=list)
+
+    def check(self) -> None:
+        if self.cancel.is_set():
+            raise _Cancelled
+
+
+def _model_retry_middleware(
+    deadline: float | None, llm: LLMRuntime | None = None, progress: _Progress | None = None
+) -> Any:
     """Retry each model call in the agent loop like every other LLM call: rate limits
     and 5xx back off, permanent errors fail at once. A provider's `retry-after`
-    is honored when it fits in the investigation's remaining time."""
+    is honored when it fits in the investigation's remaining time.
+
+    The circuit breaker wraps each model call with its retries (breaker outside the
+    retry loop, as for every other LLM call), so a tool error or a spent step
+    budget never counts as a provider failure. A cancelled investigation stops
+    before its next model call."""
     from langchain.agents.middleware import AgentMiddleware
     from langgraph.errors import GraphBubbleUp
 
+    def _with_retries(request: Any, handler: Any) -> Any:
+        for attempt in range(MODEL_CALL_RETRIES + 1):
+            if progress is not None:
+                progress.check()
+            try:
+                return handler(request)
+            except GraphBubbleUp:
+                raise
+            except Exception as error:
+                if attempt == MODEL_CALL_RETRIES or not is_retryable_llm_error(error):
+                    raise
+                hinted = retry_after_seconds(error)
+                if hinted is not None and hinted > MAX_RETRY_WAIT_SECONDS:
+                    raise  # the provider asks for a longer wait than is worth it
+                delay = min(
+                    MAX_RETRY_WAIT_SECONDS,
+                    hinted if hinted is not None else 2.0 * 2**attempt,
+                )
+                if deadline is not None and time.monotonic() + delay >= deadline:
+                    raise  # waiting would outlast the investigation's time budget
+                logger.info(f"model call failed ({type(error).__name__}); retrying in {delay:.0f}s")
+                if progress is None:
+                    time.sleep(delay)
+                elif progress.cancel.wait(delay):
+                    raise _Cancelled from error
+        raise AssertionError("unreachable")  # pragma: no cover
+
     class ProviderRetry(AgentMiddleware):
         def wrap_model_call(self, request: Any, handler: Any) -> Any:
-            for attempt in range(MODEL_CALL_RETRIES + 1):
-                try:
-                    return handler(request)
-                except GraphBubbleUp:
-                    raise
-                except Exception as error:
-                    if attempt == MODEL_CALL_RETRIES or not is_retryable_llm_error(error):
-                        raise
-                    hinted = retry_after_seconds(error)
-                    if hinted is not None and hinted > MAX_RETRY_WAIT_SECONDS:
-                        raise  # the provider asks for a longer wait than is worth it
-                    delay = min(
-                        MAX_RETRY_WAIT_SECONDS,
-                        hinted if hinted is not None else 2.0 * 2**attempt,
-                    )
-                    if deadline is not None and time.monotonic() + delay >= deadline:
-                        raise  # waiting would outlast the investigation's time budget
-                    logger.info(
-                        f"model call failed ({type(error).__name__}); retrying in {delay:.0f}s"
-                    )
-                    time.sleep(delay)
-            raise AssertionError("unreachable")  # pragma: no cover
+            if progress is not None:
+                progress.check()
+                progress.messages = list(getattr(request, "messages", None) or [])
+            if llm is None:
+                return _with_retries(request, handler)
+            return llm.guarded(_with_retries, request, handler)
 
     return ProviderRetry()
 
@@ -211,9 +248,10 @@ BUDGET_SPENT = (
 _WRAP_UP_STEPS = 4
 
 
-def _tool_budget_middleware(max_tool_calls: int) -> Any:
+def _tool_budget_middleware(max_tool_calls: int, progress: _Progress | None = None) -> Any:
     """Run at most `max_tool_calls` real tool calls; answer any further call with
-    BUDGET_SPENT, so the agent concludes with the evidence it has."""
+    BUDGET_SPENT, so the agent concludes with the evidence it has. A cancelled
+    investigation runs no further tool."""
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
 
@@ -224,6 +262,8 @@ def _tool_budget_middleware(max_tool_calls: int) -> Any:
             self._lock = threading.Lock()
 
         def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+            if progress is not None:
+                progress.check()
             with self._lock:
                 allowed = self._used < max_tool_calls
                 self._used += allowed
@@ -341,9 +381,10 @@ def investigate(
 
     deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
     prompt = build_prompt(recon_data, known_issues, user_context)
+    progress = _Progress()
     middleware: list[Any] = [
-        _model_retry_middleware(deadline),
-        _tool_budget_middleware(max_tool_calls),
+        _model_retry_middleware(deadline, llm, progress),
+        _tool_budget_middleware(max_tool_calls, progress),
         # Outside the output cap below, so a cut never removes the closing marker.
         _spotlight_middleware(),
     ]
@@ -373,8 +414,12 @@ def investigate(
         )
 
     try:
-        result = _run_with_timeout(lambda: llm.guarded(_invoke), timeout_seconds)
+        result = _run_with_timeout(_invoke, timeout_seconds, progress.cancel)
     except TimeoutError as e:
+        # The abandoned loop stops at its next model or tool call; what it spent
+        # so far still counts against the run's budget.
+        if llm.budget is not None:
+            llm.budget.record(estimate_run_tokens(prompt, progress.messages), llm.label)
         raise InvestigationError(
             f"stopped after exceeding its {timeout_seconds:.0f}s time budget"
         ) from e
@@ -430,8 +475,14 @@ def investigate(
     )
 
 
-def _run_with_timeout(func: Any, timeout_seconds: float | None) -> Any:
+def _run_with_timeout(
+    func: Any, timeout_seconds: float | None, cancel: threading.Event | None = None
+) -> Any:
     """Run `func` on a daemon thread, raising TimeoutError if it overruns.
+
+    On a timeout `cancel` is set, so the loop stops at its next model or tool call,
+    and the thread gets CANCEL_GRACE_SECONDS to do so before this returns: the
+    caller's investigation slot is then rarely released while the loop still runs.
 
     Deliberately not `ThreadPoolExecutor`: its workers are non-daemon and its
     atexit hook joins them, so a stuck call would hang interpreter shutdown.
@@ -451,6 +502,9 @@ def _run_with_timeout(func: Any, timeout_seconds: float | None) -> Any:
     thread.start()
     thread.join(timeout=timeout_seconds)
     if thread.is_alive():
+        if cancel is not None:
+            cancel.set()
+            thread.join(timeout=CANCEL_GRACE_SECONDS)
         raise TimeoutError(f"investigation exceeded {timeout_seconds}s")
     if "error" in outcome:
         raise outcome["error"]

@@ -84,7 +84,10 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `ENABLE_LLM_BUDGET_TRACKING` | `true` | |
 | `LLM_TOKEN_BUDGET_PER_RUN` | `60000` | reset at the start of every run |
 | `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION` | `12000` | expected cost of one deep investigation (a lite one costs half) until score history has measurements; measured estimates stay within ¼× and 4× of this |
+| `ESTIMATED_TOKENS_PER_SUMMARY` | `1500` | expected cost of one summary, rubric, planner or critic call; the planner sets these aside before sizing investigations, so a tight budget still leaves room for every category's summary |
 | `ENABLE_DEPENDENCY_LOOKUP_CACHE` | `true` | in-memory, per process |
+| `DEPENDENCY_CACHE_TTL_SECONDS` | `3600` | a cached OSV/deps.dev answer is looked up again after this; failed lookups are never cached |
+| `DEPENDENCY_CACHE_MAX_ENTRIES` | `20000` | per kind of lookup; the oldest entries are dropped first |
 | `ENABLE_SCORE_HISTORY` | `true` | records each run so the next one shows deltas |
 | `STORE_BACKEND` | `json` | `json`: scores in `reports/history.json` (20 runs per repository; API jobs in memory). `sqlite`: scores, full reports (200 runs per repository) and API jobs in `reports/drrepo.db`, safe for several processes |
 | `STORE_PATH` | backend default | another file for the store |

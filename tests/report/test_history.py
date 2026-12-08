@@ -61,6 +61,14 @@ class TestHistory:
         path.write_text("{not json", encoding="utf-8")
         assert history.load_history(path) == []
 
+    def test_corrupt_file_is_kept_aside_not_overwritten(self, tmp_path, report_dict):
+        path = tmp_path / "h.json"
+        path.write_text("{not json", encoding="utf-8")
+        history.record_run(report_dict, path)
+        [backup] = tmp_path.glob("h.json.corrupt-*")
+        assert backup.read_text(encoding="utf-8") == "{not json"
+        assert len(history.load_history(path)) == 1
+
 
 def test_history_records_and_compares_commits(tmp_path, report_dict):
     path = tmp_path / "h.json"

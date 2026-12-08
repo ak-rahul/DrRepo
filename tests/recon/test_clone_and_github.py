@@ -126,6 +126,19 @@ class TestClone:
         monkeypatch.setattr(clone.subprocess, "run", boom)
         assert "timed out" in clone_repo("https://github.com/a/b", config)[1].detail
 
+    def test_a_hung_rev_parse_leaves_the_commit_unknown(self, config, monkeypatch):
+        monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
+
+        def run(cmd, **_k):
+            if "rev-parse" in cmd:
+                raise subprocess.TimeoutExpired("git", 30)
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+        monkeypatch.setattr(clone.subprocess, "run", run)
+        cloned, result = clone_repo("https://github.com/a/b", config)
+        assert result.ok and result.data["commit_sha"] is None
+        cloned.cleanup()
+
     def test_size_cap(self, monkeypatch):
         monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
         monkeypatch.setattr(

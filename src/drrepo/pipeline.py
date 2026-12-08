@@ -40,7 +40,6 @@ from typing import Annotated, Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from drrepo import __version__
 from drrepo.agents.analysts import default_analysts
 from drrepo.agents.analysts.base import (
     MAX_AGENT_PENALTY,
@@ -53,7 +52,7 @@ from drrepo.agents.critic import review as critic_review
 from drrepo.agents.grounding import ground_issues
 from drrepo.agents.investigator import investigate
 from drrepo.agents.llm import LLMRuntime
-from drrepo.agents.planner import LeadInvestigator, restrict_plan
+from drrepo.agents.planner import LeadInvestigator
 from drrepo.agents.symbols import SymbolIndex
 from drrepo.agents.tool_server import ToolServerError, mcp_tools
 from drrepo.agents.tools import build_tools
@@ -92,6 +91,7 @@ from drrepo.report.suppressions import (
 from drrepo.report.suppressions import apply as apply_suppressions
 from drrepo.report.suppressions import load_file as load_suppression_file
 from drrepo.report.synthesis import dependency_inventory, synthesize_report
+from drrepo.version import __version__
 
 ProgressCallback = Callable[[str], None]
 
@@ -354,18 +354,26 @@ class Workflow:
         # category node would let all five see a full budget at the same
         # instant and all go deep. One unit is half a deep investigation
         # (a lite one), priced from measured history where available.
-        max_units = len(Category) * InvestigationDepth.DEEP.budget_units
+        candidates = len(ctx.deep_allowed) if ctx.deep_allowed is not None else len(Category)
+        max_units = candidates * InvestigationDepth.DEEP.budget_units
         if ctx.llm.budget is not None:
             estimate, _source = ctx.deep_estimate()
-            unit_cost = max(1, estimate // InvestigationDepth.DEEP.budget_units)
-            max_units = min(max_units, ctx.llm.budget.affordable_count(unit_cost))
+            summary = ctx.config.estimated_tokens_per_summary
+            # Set aside what the run spends anyway: the planner call, every
+            # category's summary and the documentation rubric. Each deep
+            # investigation also pays for one critic call.
+            reserve = summary * (1 + len(Category) + int(ctx.config.enable_llm_judgment))
+            deep_cost = estimate + (summary if ctx.config.enable_agent_critic else 0)
+            unit_cost = max(1, deep_cost // InvestigationDepth.DEEP.budget_units)
+            max_units = min(max_units, ctx.llm.budget.affordable_count(unit_cost, reserve))
 
         ctx.emit("Lead Investigator is planning the investigation")
         plan = LeadInvestigator(ctx.llm.for_role("planner")).plan(
-            recon_summary(state["collector_results"]), max_units, state["description"]
+            recon_summary(state["collector_results"]),
+            max_units,
+            state["description"],
+            allowed=ctx.deep_allowed,
         )
-        if ctx.deep_allowed is not None:
-            plan = restrict_plan(plan, ctx.deep_allowed)
         for name, p in plan.plans.items():
             logger.info(f"Plan for {name}: {p.depth.value} ({p.rationale})")
         return {"investigation_plan": plan}
@@ -425,6 +433,7 @@ class Workflow:
             "cache": ctx.cache,
             "repo_full_name": state["repo"].full_name,
             "symbol_index": ctx.symbol_index,
+            "commit_sha": (collector_data(recon, "repo_clone") or {}).get("commit_sha"),
         }
         tool_note = None
 
@@ -639,25 +648,25 @@ class Workflow:
         """
         ctx.emit(f"Cloning {repo.full_name}" + (f" at {ref}" if ref else ""))
         cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
-        if cloned:
-            ctx.symbol_index = SymbolIndex(Path(cloned.path))
-        suppressions, suppression_status = self._load_suppressions(
-            ctx, cloned.path if cloned else None
-        )
-        initial: State = {
-            "repo": repo,
-            "description": description,
-            "clone_path": str(cloned.path) if cloned else None,
-            "suppressions": suppressions,
-            "collector_results": {
-                "repo_clone": clone_result,
-                "suppressions": suppression_status,
-            },
-            "investigation_plan": InvestigationPlan.all_shallow("not planned yet"),
-            "category_findings": {},
-            "report": None,
-        }
         try:
+            if cloned:
+                ctx.symbol_index = SymbolIndex(Path(cloned.path))
+            suppressions, suppression_status = self._load_suppressions(
+                ctx, cloned.path if cloned else None
+            )
+            initial: State = {
+                "repo": repo,
+                "description": description,
+                "clone_path": str(cloned.path) if cloned else None,
+                "suppressions": suppressions,
+                "collector_results": {
+                    "repo_clone": clone_result,
+                    "suppressions": suppression_status,
+                },
+                "investigation_plan": InvestigationPlan.all_shallow("not planned yet"),
+                "category_findings": {},
+                "report": None,
+            }
             final = self.graph.invoke(initial, context=ctx)
         finally:
             if cloned:

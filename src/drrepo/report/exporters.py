@@ -272,7 +272,15 @@ def diff_to_markdown(diff: dict[str, Any], max_issues: int = 10) -> str:
     table(
         "Worse",
         [w["issue"] for w in worse],
-        [f"was {w['base_severity']}, ×{w['base_occurrences']}" for w in worse],
+        [
+            f"was {w['base_severity']}, ×{w['base_occurrences']}"
+            + (
+                f"; now also in {_inert(', '.join(w['new_files'][:3]))}"
+                if w.get("new_files")
+                else ""
+            )
+            for w in worse
+        ],
     )
     table("Fixed", diff["fixed_issues"])
     if diff.get("deep_categories"):
@@ -281,13 +289,27 @@ def diff_to_markdown(diff: dict[str, Any], max_issues: int = 10) -> str:
     return "\n".join(lines) + "\n"
 
 
+# GitHub code scanning rejects a result without a location, so a repository-wide
+# finding (a missing license, an unpinned workflow policy) points at the README.
+SARIF_REPOSITORY_FILE = "README.md"
+
+
+def _sarif_location(file: str, line: int | None) -> dict[str, Any]:
+    return {
+        "physicalLocation": {
+            "artifactLocation": {"uri": file, "uriBaseId": "%SRCROOT%"},
+            "region": {"startLine": max(1, int(line or 1))},
+        }
+    }
+
+
 def to_sarif(report: dict[str, Any]) -> str:
     """SARIF 2.1.0 for GitHub code scanning. One result per sampled location.
 
     Rule ids are `<source>/<rule_id>` (e.g. `bandit/B602`, `osv.dev/GHSA-...`),
     so unrelated checks from different tools never collide.
     """
-    from drrepo import __version__
+    from drrepo.version import __version__
 
     rules: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
@@ -307,28 +329,20 @@ def to_sarif(report: dict[str, Any]) -> str:
                     "security-severity": _SARIF_SECURITY_SEVERITY.get(issue["severity"], "5.0"),
                 },
             }
-        base = {
-            "ruleId": rule_id,
-            "level": _SARIF_LEVEL.get(issue["severity"], "warning"),
-            "message": {"text": f"{issue['title']}: {issue.get('description', '')}"},
-        }
+        text = f"{issue['title']}: {issue.get('description', '')}"
         locations = issue.get("locations") or (
             [{"file": issue["file"], "line": issue.get("line")}] if issue.get("file") else []
         )
         if not locations:
-            results.append(base)
+            text += " (repository-wide finding)"
+            locations = [{"file": SARIF_REPOSITORY_FILE, "line": 1}]
+        base = {
+            "ruleId": rule_id,
+            "level": _SARIF_LEVEL.get(issue["severity"], "warning"),
+            "message": {"text": text},
+        }
         results.extend(
-            {
-                **base,
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": loc["file"], "uriBaseId": "%SRCROOT%"},
-                            "region": {"startLine": max(1, int(loc.get("line") or 1))},
-                        }
-                    }
-                ],
-            }
+            {**base, "locations": [_sarif_location(loc["file"], loc.get("line"))]}
             for loc in locations
         )
 
@@ -359,15 +373,9 @@ def to_sarif(report: dict[str, Any]) -> str:
                 }
             ],
         }
-        if issue.get("file"):
-            result["locations"] = [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": issue["file"], "uriBaseId": "%SRCROOT%"},
-                        "region": {"startLine": max(1, int(issue.get("line") or 1))},
-                    }
-                }
-            ]
+        result["locations"] = [
+            _sarif_location(issue.get("file") or SARIF_REPOSITORY_FILE, issue.get("line"))
+        ]
         results.append(result)
 
     run: dict[str, Any] = {
@@ -450,7 +458,7 @@ def to_cyclonedx(report: dict[str, Any]) -> str:
     Built from `report["dependencies"]` (manifests and lockfiles, never an install),
     so it lists what the repository declares at the analyzed commit.
     """
-    from drrepo import __version__
+    from drrepo.version import __version__
 
     repo = report.get("repository", {})
     components = []

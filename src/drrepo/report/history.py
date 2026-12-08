@@ -21,6 +21,8 @@ from typing import Any
 
 from filelock import FileLock
 
+from drrepo.log import logger
+
 DEFAULT_HISTORY_PATH = Path("reports") / "history.json"
 _MAX_RUNS_PER_REPO = 20
 _ESTIMATE_SAMPLES_PER_REPO = 10
@@ -35,21 +37,52 @@ _LOCK_TIMEOUT_SECONDS = 10.0
 _history_lock = threading.Lock()
 
 
+def normalize_repo_key(key: str) -> str:
+    """A repository URL in one canonical form: GitHub names are case-insensitive, so
+    `github.com/Octo/Demo` and `github.com/octo/demo/` are the same history."""
+    return key.strip().rstrip("/").removesuffix(".git").lower()
+
+
 def repo_key(repository: dict[str, Any]) -> str:
     """The key runs of one repository share: its URL (`report["repository"]["url"]`)."""
-    return str(repository.get("url") or repository.get("name", "unknown"))
+    return normalize_repo_key(str(repository.get("url") or repository.get("name", "unknown")))
+
+
+def same_repo(run: dict[str, Any], key: str) -> bool:
+    """Whether a run record belongs to `key` (records written before keys were
+    normalized may differ in case)."""
+    return normalize_repo_key(str(run.get("repo_key", ""))) == normalize_repo_key(key)
 
 
 def load_history(history_path: Path = DEFAULT_HISTORY_PATH) -> list[dict[str, Any]]:
     """Load all recorded runs. Returns `[]` if the file is missing or corrupt --
-    a broken history file must never block an analysis from completing."""
+    a broken history file must never block an analysis from completing. Entries
+    that aren't run records (a hand edit, another tool's file) are skipped."""
     if not history_path.exists():
         return []
     try:
         data = json.loads(history_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return []
+    return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+
+
+def _load_for_update(history_path: Path) -> list[dict[str, Any]]:
+    """The history about to be rewritten. A file that exists but can't be parsed is
+    moved aside (`history.json.corrupt-<time>`) first, never silently replaced."""
+    if not history_path.exists():
+        return []
+    try:
+        data = json.loads(history_path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [r for r in data if isinstance(r, dict)]
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup = history_path.with_name(f"{history_path.name}.corrupt-{stamp}")
+    history_path.replace(backup)
+    logger.warning(f"Score history {history_path} was unreadable; kept it as {backup.name}")
+    return []
 
 
 def run_record(report: dict[str, Any]) -> dict[str, Any]:
@@ -91,7 +124,7 @@ def deep_investigation_estimate(
     first (cost grows with repository size), else recent runs of any repository.
     None when nothing has been measured yet."""
     key = repo_key(repository)
-    own = [t for r in history if r.get("repo_key") == key for t in r.get("deep_tokens", [])]
+    own = [t for r in history if same_repo(r, key) for t in r.get("deep_tokens", [])]
     sample = (
         own[-_ESTIMATE_SAMPLES_PER_REPO:]
         or [t for r in history for t in r.get("deep_tokens", [])][-_ESTIMATE_SAMPLES_OVERALL:]
@@ -99,20 +132,27 @@ def deep_investigation_estimate(
     return round(sum(sample) / len(sample)) if sample else None
 
 
-def compute_deltas(current_report: dict[str, Any], previous_run: dict[str, Any]) -> dict[str, Any]:
-    """Compute score deltas between the current report and a previous run record."""
+def compute_deltas(
+    current_report: dict[str, Any], previous_run: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Score deltas between the current report and a previous run record, or None
+    when the record lacks what a comparison needs (an older or hand-edited file)."""
+    previous_overall = previous_run.get("overall_score")
+    if not isinstance(previous_overall, int | float) or not previous_run.get("timestamp"):
+        return None
+    previous_scores = previous_run.get("category_scores")
+    if not isinstance(previous_scores, dict):
+        previous_scores = {}
     category_deltas = {}
     for name, cs in current_report["category_scores"].items():
-        prev_score = previous_run.get("category_scores", {}).get(name)
-        if prev_score is not None and cs.get("assessed", True):
+        prev_score = previous_scores.get(name)
+        if isinstance(prev_score, int | float) and cs.get("assessed", True):
             category_deltas[name] = round(cs["score"] - prev_score, 1)
 
     return {
         "previous_timestamp": previous_run["timestamp"],
         "previous_commit_sha": previous_run.get("commit_sha"),
-        "overall_score_delta": round(
-            current_report["overall_score"] - previous_run["overall_score"], 1
-        ),
+        "overall_score_delta": round(current_report["overall_score"] - previous_overall, 1),
         "category_score_deltas": category_deltas,
     }
 
@@ -126,12 +166,12 @@ def record_run(report: dict[str, Any], history_path: Path = DEFAULT_HISTORY_PATH
     history_path.parent.mkdir(parents=True, exist_ok=True)
     lock = FileLock(f"{history_path}.lock", timeout=_LOCK_TIMEOUT_SECONDS)
     with _history_lock, lock:
-        history = load_history(history_path)
+        history = _load_for_update(history_path)
         entry = run_record(report)
         key = entry["repo_key"]
         history.append(entry)
 
-        this_repo_runs = [r for r in history if r.get("repo_key") == key]
+        this_repo_runs = [r for r in history if same_repo(r, key)]
         if len(this_repo_runs) > _MAX_RUNS_PER_REPO:
             excess = this_repo_runs[: len(this_repo_runs) - _MAX_RUNS_PER_REPO]
             for stale in excess:

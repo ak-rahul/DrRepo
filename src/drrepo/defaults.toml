@@ -85,9 +85,12 @@ enable_llm_budget_tracking = true
 llm_token_budget_per_run = 60000
 # Expected cost of one deep investigation until score history has measurements.
 estimated_tokens_per_deep_investigation = 12000
+estimated_tokens_per_summary = 1500     # one narrative, rubric, planner or critic call; set aside before sizing investigations
 
 [cache]
 enable_dependency_lookup_cache = true   # OSV/deps.dev answers, in memory, per process
+dependency_cache_ttl_seconds = 3600     # a cached answer is looked up again after this
+dependency_cache_max_entries = 20000    # per kind of lookup; the oldest are dropped first
 
 [suppressions]
 suppressions_file = ""              # a .drrepo.toml-format file applied to every analysis

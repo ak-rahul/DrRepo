@@ -219,8 +219,12 @@ def clone_repo(
                 detail=f"git clone failed{hint}: {stderr[:300]}",
             )
 
-    head = _git(["-C", str(dest), "rev-parse", "HEAD"], cwd=None, timeout=30)
-    commit_sha = head.stdout.strip() if head.returncode == 0 else None
+    try:
+        head = _git(["-C", str(dest), "rev-parse", "HEAD"], cwd=None, timeout=30)
+        commit_sha = head.stdout.strip() if head.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning(f"Could not read the commit of {target}: {e}")
+        commit_sha = None
 
     size_mb = dir_size_mb(dest)
     if size_mb > config.clone_max_size_mb:
