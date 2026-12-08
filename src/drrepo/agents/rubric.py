@@ -19,6 +19,7 @@ The instructions live in `agents/instructions/documentation.md` under `## Rubric
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +29,7 @@ from pydantic import BaseModel, Field
 from drrepo.agents import prompts
 from drrepo.agents.llm import LLMRuntime
 from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
+from drrepo.untrusted import fence, sanitize
 
 CRITERIA: dict[str, str] = {
     "purpose": "states what the project does and who it is for",
@@ -43,6 +45,7 @@ CriterionName = Literal[
 Verdict = Literal["met", "partial", "missing", "not_applicable"]
 POINTS = {"met": 1.0, "partial": 0.5, "missing": 0.0}
 MAX_ADJUSTMENT = 25.0
+MAX_REASON_CHARS = 300
 MAX_README_CHARS_SENT = 12_000
 
 # Metric issues ("README has no 'X' section") that a "met" verdict shows to be a
@@ -122,10 +125,11 @@ def build_input(readme: str, build_config: dict[str, Any], structure: dict[str, 
     criteria = "\n".join(f"- {name}: {text}" for name, text in CRITERIA.items())
     return (
         f"Criteria:\n{criteria}\n\n"
-        f"Build configuration (ground truth, parsed from the repository):\n{build_config}\n\n"
-        f"Repository files present: { {k: v for k, v in structure.items() if v} }\n\n"
+        "Build configuration (ground truth, parsed from the repository):\n"
+        f"{fence('BUILD_CONFIG', json.dumps(build_config, default=str))}\n\n"
+        f"Repository files present: {sorted(k for k, v in structure.items() if v)}\n\n"
         f"README{' (truncated)' if truncated else ''}:\n"
-        f"<<<README\n{readme[:MAX_README_CHARS_SENT]}\nREADME>>>"
+        f"{fence('README', readme[:MAX_README_CHARS_SENT])}"
     )
 
 
@@ -144,7 +148,9 @@ def evaluate(
     )
     items: dict[str, RubricItem] = {}
     for item in output.items:
-        items.setdefault(item.criterion, item)  # first answer per criterion wins
+        # First answer per criterion wins. Reasons reach the report: model text, so sanitized.
+        clean = item.model_copy(update={"reason": sanitize(item.reason, MAX_REASON_CHARS)})
+        items.setdefault(item.criterion, clean)
     downgrades = spot_check(items, clone_root)
     return RubricResult(
         items=items, rubric_score=rubric_score(items), spot_check_downgrades=downgrades

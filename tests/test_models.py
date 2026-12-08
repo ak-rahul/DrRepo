@@ -142,3 +142,14 @@ def test_derived_urls():
     assert ref.full_name == "octo/demo"
     assert ref.html_url == "https://github.com/octo/demo"
     assert ref.clone_url == "https://github.com/octo/demo.git"
+
+
+def test_severity_lowered_moves_one_level_and_stops_at_low():
+    from drrepo.models import Severity
+
+    assert [s.lowered() for s in Severity] == [
+        Severity.HIGH,
+        Severity.MEDIUM,
+        Severity.LOW,
+        Severity.LOW,
+    ]

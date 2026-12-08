@@ -218,6 +218,7 @@ class Config:
     enable_agent_critic: bool = _default("enable_agent_critic")
     enable_mcp_tools: bool = _default("enable_mcp_tools")
     max_tool_calls_per_investigator: int = _default("max_tool_calls_per_investigator")
+    max_agent_issues_per_category: int = _default("max_agent_issues_per_category")
     investigator_timeout_seconds: int = _default("investigator_timeout_seconds")
     llm_max_parallel_investigations: int = _default("llm_max_parallel_investigations")
     investigation_context_tokens: int = _default("investigation_context_tokens")
@@ -358,6 +359,7 @@ _MUST_BE_POSITIVE = frozenset(
         "clone_max_size_mb",
         "collector_timeout_seconds",
         "max_tool_calls_per_investigator",
+        "max_agent_issues_per_category",
         "investigator_timeout_seconds",
         "llm_circuit_breaker_threshold",
         "estimated_tokens_per_deep_investigation",

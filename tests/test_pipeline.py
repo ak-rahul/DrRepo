@@ -422,7 +422,10 @@ def test_critic_can_be_turned_off(collectors):
         locations=[Location("b.py", 3)],
     )
     result = InvestigationResult(
-        summary="s", issues=[severe], trace=[ToolCallTrace("read_file", {"path": "b.py"}, "obs")]
+        summary="s",
+        issues=[severe],
+        trace=[ToolCallTrace("read_file", {"path": "b.py"}, "obs")],
+        evidence={0: "x = 1"},
     )
     config = Config(groq_api_key="k", enable_agent_critic=False)
     with (
@@ -508,7 +511,13 @@ def test_investigators_see_only_their_own_recon(collectors):
     ):
         lead.return_value.plan.return_value = _plan(Category.SECURITY)
         Workflow().run(REPO, _ctx(budget=TokenBudget(100_000)))
-    assert seen[Category.SECURITY] <= {"security", "infrastructure", "scorecard", "secret_history"}
+    assert seen[Category.SECURITY] <= {
+        "security",
+        "infrastructure",
+        "scorecard",
+        "secret_history",
+        "injection_scan",
+    }
     assert "security" in seen[Category.SECURITY]
 
 

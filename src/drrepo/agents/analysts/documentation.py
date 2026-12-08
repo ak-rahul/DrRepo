@@ -299,7 +299,9 @@ class DocumentationAnalyst(Analyst):
 
     @staticmethod
     def _reconcile(issue: Issue, result: rubric.RubricResult) -> Issue:
-        """A heading-based "missing section" the rubric found covered is downgraded, not removed."""
+        """A heading-based "missing section" the rubric found covered is lowered one
+        severity level, not removed: the verdict is LLM judgment over README text the
+        repository wrote, so it can move a deterministic finding only so far."""
         for name, sections in rubric.SECTIONS_BY_CRITERION.items():
             item = result.items.get(name)
             if (
@@ -309,7 +311,7 @@ class DocumentationAnalyst(Analyst):
             ):
                 return dataclasses.replace(
                     issue,
-                    severity=Severity.LOW,
+                    severity=issue.severity.lowered(),
                     description=f"{issue.description} The documentation rubric found it covered "
                     f"under another heading: {item.reason}",
                 )

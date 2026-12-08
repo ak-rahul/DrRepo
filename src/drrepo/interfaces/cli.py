@@ -33,10 +33,11 @@ from typing import Any
 
 from drrepo import __version__
 from drrepo.config import Config
-from drrepo.errors import ConfigurationError
+from drrepo.errors import CloneFailedError, ConfigurationError
 from drrepo.log import configure_logging, logger
 from drrepo.report.exporters import FORMATS
 from drrepo.report.suppressions import SuppressionError
+from drrepo.untrusted import one_line
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FAIL_UNDER = 0, 1, 2, 3
 SUBCOMMANDS = {
@@ -70,11 +71,11 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
     score = float(report.get("overall_score", 0))
     width = 78
     print("\n" + "=" * width)
-    print(f" DrRepo report: {repo.get('full_name') or repo.get('name', 'Unknown')}")
+    print(f" DrRepo report: {one_line(repo.get('full_name') or repo.get('name', 'Unknown'))}")
     print("=" * width)
-    print(f" URL:      {repo.get('url', 'n/a')}")
+    print(f" URL:      {one_line(repo.get('url', 'n/a'))}")
     if repo.get("commit_sha"):
-        at = f" ({repo['ref']})" if repo.get("ref") else ""
+        at = f" ({one_line(repo['ref'])})" if repo.get("ref") else ""
         print(f" Commit:   {repo['commit_sha'][:12]}{at}")
     print(f" Score:    {score:.1f}/100  (grade {grade(score)})")
     history = report.get("score_history")
@@ -94,7 +95,7 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
         depth = f" [{level}]" if level != "shallow" else ""
         print(f"   {name.replace('_', ' ').title():<18}{shown}{depth}")
         for note in cs.get("notes", []):
-            print(f"      note: {note}")
+            print(f"      note: {one_line(note)}")
 
     deep = {
         n: cs
@@ -106,19 +107,23 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
         for name, cs in deep.items():
             print(f"   {name.replace('_', ' ').title()}:")
             for call in cs["investigation_trace"]:
-                print(f"     -> {call['tool']}({json.dumps(call['tool_input'])[:90]})")
+                print(f"     -> {one_line(call['tool'])}({json.dumps(call['tool_input'])[:90]})")
 
     issues = report.get("issues", [])
     print(f"\n Top issues ({min(top, len(issues))} of {len(issues)})")
     for i, issue in enumerate(issues[:top], 1):
         where = (
-            f" ({issue['file']}" + (f":{issue['line']}" if issue.get("line") else "") + ")"
+            f" ({one_line(issue['file'])}"
+            + (f":{issue['line']}" if issue.get("line") else "")
+            + ")"
             if issue.get("file")
             else ""
         )
         times = f" x{issue['occurrences']}" if issue.get("occurrences", 1) > 1 else ""
-        print(f"  {i:>2}. [{issue['severity'].upper():<8}] {issue['title']}{times}{where}")
-        print(f"      -> {issue['recommendation']}")
+        print(
+            f"  {i:>2}. [{issue['severity'].upper():<8}] {one_line(issue['title'])}{times}{where}"
+        )
+        print(f"      -> {one_line(issue['recommendation'], 300)}")
     if not issues:
         print("   No issues found.")
     print("=" * width + "\n")
@@ -179,7 +184,7 @@ def _progress(args: argparse.Namespace) -> Any:
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
-    from drrepo.service import AnalysisService, save_report
+    from drrepo.service import AnalysisService, clone_failure, save_report
 
     config = _run_config(args)
     formats = _parse_formats(args.format, FORMATS)
@@ -204,6 +209,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         paths = save_report(report, Path(args.output_dir), formats)
         print("Reports written: " + ", ".join(str(p) for p in paths), file=sys.stderr)
 
+    if args.fail_under is not None and (reason := clone_failure(report)):
+        print(
+            f"error: the repository could not be cloned ({reason}); no score to gate on",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
     if args.fail_under is not None and report.get("overall_score", 0) < args.fail_under:
         print(
             f"Score {report.get('overall_score')} is below --fail-under {args.fail_under}",
@@ -221,7 +232,8 @@ def print_diff(diff: dict[str, Any], top: int = 10) -> None:
 
     delta = diff.get("overall_delta")
     print(
-        f"\n DrRepo diff: {diff['repository'].get('full_name')}  {sha(base)} -> {sha(head)}"
+        f"\n DrRepo diff: {one_line(diff['repository'].get('full_name'))}"
+        f"  {sha(base)} -> {sha(head)}"
         f"  overall {base.get('overall_score')} -> {head.get('overall_score')}"
         + (f" ({delta:+.1f})" if delta else "")
     )
@@ -237,8 +249,8 @@ def print_diff(diff: dict[str, Any], top: int = 10) -> None:
     ):
         print(f"\n {label.capitalize()}: {len(issues)}")
         for issue in issues[:top]:
-            where = f" ({issue['file']})" if issue.get("file") else ""
-            print(f"   [{issue['severity']}] {issue['title']}{where}")
+            where = f" ({one_line(issue['file'])})" if issue.get("file") else ""
+            print(f"   [{issue['severity']}] {one_line(issue['title'])}{where}")
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
@@ -262,6 +274,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
     except (ValueError, SuppressionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
+    except CloneFailedError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ERROR
 
     head_report = diff["head_report"]
     diff = {k: v for k, v in diff.items() if k != "head_report"}

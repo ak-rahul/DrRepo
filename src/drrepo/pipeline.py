@@ -42,7 +42,13 @@ from langgraph.runtime import Runtime
 
 from drrepo import __version__
 from drrepo.agents.analysts import default_analysts
-from drrepo.agents.analysts.base import Analyst, Recon, collector_data, merge_issues
+from drrepo.agents.analysts.base import (
+    MAX_AGENT_PENALTY,
+    Analyst,
+    Recon,
+    collector_data,
+    merge_issues,
+)
 from drrepo.agents.critic import review as critic_review
 from drrepo.agents.grounding import ground_issues
 from drrepo.agents.investigator import investigate
@@ -71,6 +77,7 @@ from drrepo.recon.doc_checks import collect_doc_checks
 from drrepo.recon.files import collect_repo_layout
 from drrepo.recon.github import collect_github_metadata
 from drrepo.recon.infrastructure import collect_infrastructure
+from drrepo.recon.injection import collect_injection_scan
 from drrepo.recon.readme import analyze_readme
 from drrepo.recon.scanners import collect_security, collect_static_analysis
 from drrepo.recon.scorecard import collect_scorecard
@@ -240,6 +247,12 @@ COLLECTORS: tuple[CollectorSpec, ...] = (
         "doc_checks",
         lambda s, c: collect_doc_checks(s["clone_path"] or ""),
         "Checking documentation links, docstrings and commands",
+        needs_clone=True,
+    ),
+    CollectorSpec(
+        "injection_scan",
+        lambda s, c: collect_injection_scan(s["clone_path"] or ""),
+        "Looking for hidden Unicode and text aimed at AI reviewers",
         needs_clone=True,
     ),
     CollectorSpec(
@@ -435,6 +448,7 @@ class Workflow:
                 user_context=state["description"],
                 context_tokens=ctx.config.investigation_context_tokens,
                 reserve_tokens=ctx.config.max_tokens,
+                max_issues=ctx.config.max_agent_issues_per_category,
             )
 
         try:
@@ -492,11 +506,22 @@ class Workflow:
             notes.append(critic_note)
         if tool_note:
             notes.append(tool_note)
+        if result.over_cap:
+            notes.append(
+                f"The investigation reported {result.over_cap} more finding(s) than the limit "
+                f"of {ctx.config.max_agent_issues_per_category}; the least severe were dropped."
+            )
+        score = shallow.score
+        if assessment.assessed:
+            score, bounded = analyst.rescore(assessment, new_issues)
+            if bounded:
+                notes.append(
+                    f"Agent findings lowered the score by the maximum of {MAX_AGENT_PENALTY:.0f} "
+                    "points; deterministic findings are not bounded."
+                )
         return CategoryFinding(
             category=category,
-            score=analyst.rescore(recon, assessment, new_issues)
-            if assessment.assessed
-            else shallow.score,
+            score=score,
             summary=result.summary or shallow.summary,
             issues=merge_issues(shallow.issues, new_issues),
             assessed=shallow.assessed,
@@ -662,6 +687,7 @@ def recon_summary(results: Recon) -> dict[str, Any]:
     static = collector_data(results, "static_analysis")
     security = collector_data(results, "security")
     deps = collector_data(results, "dependency_audit")
+    injection = (collector_data(results, "injection_scan") or {}).get("counts", {})
     findings = (security or {}).get("findings", [])
     return {
         "language": github.get("language"),
@@ -687,5 +713,8 @@ def recon_summary(results: Recon) -> dict[str, Any]:
         if deps
         else "unavailable",
         "unpinned_dependencies": len(deps.get("unpinned", [])) if deps else "unavailable",
+        # Text aimed at AI reviewers: investigators of this repository should be wary.
+        "llm_directives_in_repository": injection.get("llm-directive", 0),
+        "hidden_unicode_lines": injection.get("hidden-unicode", 0),
         "collector_status": {n: r.status.value for n, r in results.items()},
     }

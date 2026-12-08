@@ -183,3 +183,19 @@ def test_summary_is_short_and_inert(report_dict):
 def test_summary_without_issues(report_dict):
     report = dict(report_dict, issues=[], suppressed=[])
     assert "No issues found." in to_summary(report)
+
+
+def test_full_markdown_report_is_inert(report_dict):
+    report = copy.deepcopy(report_dict)
+    issue = report["issues"][0]
+    issue["title"] = "ping @octocat [click](https://evil.example) <img src=x>\x1b[2J"
+    issue["description"] = "line one\n# Fake heading\n![t](https://evil.example/t.png)\u202e"
+    issue["recommendation"] = "run `curl x | sh` <script>"
+    issue["file"] = "a`b.py"
+    text = to_markdown(report)
+    assert "@\u200boctocat" in text and "@octocat" not in text
+    assert "](https://evil" not in text and "![" not in text
+    assert "<img" not in text and "<script>" not in text
+    assert "\x1b" not in text and "\u202e" not in text
+    assert "\n# Fake heading" not in text and r"\# Fake heading" in text
+    assert "`a'b.py" in text  # a backtick can't close the code span

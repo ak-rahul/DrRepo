@@ -26,6 +26,7 @@ from typing import Any
 
 from drrepo.agents.llm import LLMRuntime, TokenBudget, build_chat_model
 from drrepo.config import Config
+from drrepo.errors import CloneFailedError
 from drrepo.log import logger
 from drrepo.models import RepoRef
 from drrepo.pipeline import ProgressCallback, RunContext, Workflow
@@ -189,6 +190,7 @@ class AnalysisService:
         Raises:
             ValueError: a non-GitHub URL or an invalid ref.
             SuppressionError: the suppressions file is unreadable or malformed.
+            CloneFailedError: either commit could not be cloned.
         """
         validate_ref(base)
         if head is not None:
@@ -204,6 +206,9 @@ class AnalysisService:
         after = self.analyze(
             repo_url, description, deep=False, ref=head, progress=step("head"), **common
         )
+        for label, report in (("base", before), ("head", after)):
+            if reason := clone_failure(report):
+                raise CloneFailedError(f"{label} commit could not be analyzed: {reason}")
         diff = diff_reports(before, after)
         worse = worsened_categories(diff)
         if deep and worse and self.llm_client is not None:
@@ -260,6 +265,18 @@ class AnalysisService:
 
     def breaker_state(self) -> dict[str, Any] | None:
         return self.breaker.get_state() if self.breaker else None
+
+
+def clone_failure(report: dict[str, Any]) -> str | None:
+    """Why the report's repository wasn't cloned, or None if it was.
+
+    Without a clone most categories are unassessed, so a score gate or a diff
+    over such a report would pass or fail for the wrong reason.
+    """
+    status = report.get("collector_status", {}).get("repo_clone")
+    if not status or status.get("status") == "ok":
+        return None  # cloned, or a report from elsewhere that doesn't record it
+    return str(status.get("detail") or status.get("status"))
 
 
 def save_report(

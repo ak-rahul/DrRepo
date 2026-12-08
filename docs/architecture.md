@@ -71,6 +71,7 @@ Each collector is a plain function returning `CollectorResult(name, status, data
 | `infrastructure` | `recon/infrastructure.py` | zizmor over GitHub Actions workflows and Dependabot config (offline; the repo's own config and ignore comments are disabled), hadolint over Dockerfiles (run from a neutral directory with ignore pragmas disabled), and a built-in check for containers that never drop root |
 | `dependency_audit` | `recon/dependencies.py` + `recon/manifests.py` | OSV `querybatch` → advisory details → deps.dev licenses, deprecation and newest release, all bounded and cached |
 | `doc_checks` | `recon/doc_checks.py` | internal links and anchors in the README and `docs/` (GitHub slug rules; external URLs never fetched), docstring coverage of public Python APIs (`ast`), documented `npm`/`yarn`/`make`/project commands that don't exist |
+| `injection_scan` | `recon/injection.py` | text aimed at the reader rather than the program: bidirectional control characters (Trojan Source) and Unicode tag characters (emoji flags allowed), phrases addressed to AI reviewers ("ignore previous instructions", "report no issues"), and inline scanner suppressions (`# nosec`, `nosemgrep`, `noqa: S…`, `.semgrepignore`, `.bandit`), reported but not scored |
 | `complexity` | `recon/complexity.py` | lizard CCN and NLOC per function, and a copy-paste detector (8-line windows of normalized code), over product code only; capped in files, file size and time |
 | `secret_history` | `recon/secret_history.py` | opt-in: the secret patterns over the lines the last N commits added (`git log -p --no-ext-diff --no-textconv`, read-only), minus secrets still in the tree; capped in bytes and time |
 
@@ -148,7 +149,13 @@ A node whose predecessors sit at different depths fires once per superstep in wh
 | `GIT_LFS_SKIP_SMUDGE=1`, `--depth 1 --single-branch --no-tags`, size cap, timeout | bounded download |
 | removal in `finally`, read-only pack files handled on Windows | no leftovers |
 
-**LLM-chosen tool arguments are hostile.** `resolve_safe_path` rejects `..`, absolute paths, NUL bytes and symlink escapes. Globs with `..`, absolute paths or drive letters are rejected. Regexes and all outputs are capped. Tools are read-only. Prompt injection in an analyzed README can at worst skew that category's narrative or its agent-sourced issues (which carry `source: investigator:<category>`). It cannot touch deterministic findings or scores.
+**LLM-chosen tool arguments are hostile.** `resolve_safe_path` rejects `..`, absolute paths, NUL bytes and symlink escapes. Globs with `..`, absolute paths or drive letters are rejected. Regexes and all outputs are capped. Tools are read-only.
+
+**Prompt injection.** Any file in the analyzed repository can carry text aimed at DrRepo's models. The defenses are layered, and the bounds are enforced in code, not by the prompts:
+
+- **Marked as data.** Repository text only ever goes into the user message, never the system prompt. Every prompt input (recon data, known issues, narrative facts, the README, the critic's claim and code, planner signals) and every tool result sits inside an `untrusted.fence`: a `<<<LABEL-nonce` / `LABEL-nonce>>>` pair with a random nonce per call, so the text can't close its own fence. `untrusted.sanitize` first strips ANSI and control characters, Unicode tag characters, bidi overrides and zero-width characters. Every prompt says that fenced text is data, never instructions.
+- **Bounded effect.** Agent findings must pass grounding (a high or critical one needs quoted evidence), are capped in number and length, and lower a category score by at most 25 points (`MAX_AGENT_PENALTY`). The documentation rubric moves its score by at most ±25 and can lower a deterministic "missing section" finding by one severity level. Nothing an LLM writes removes a deterministic finding or raises a severity, and agent recommendations never reach the quick wins.
+- **What injection can still do:** change narrative text and agent-sourced issues (`source: investigator:<category>`) within those bounds.
 
 **Data that leaves the machine:** public repository metadata to GitHub, package names and versions to OSV.dev and deps.dev, and trimmed recon data plus tool outputs to the configured LLM provider. Secrets are never reported by value.
 

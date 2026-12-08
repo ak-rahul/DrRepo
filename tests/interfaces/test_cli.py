@@ -319,3 +319,40 @@ def test_quick_and_audit_are_the_analysis_commands(monkeypatch):
     assert {a.repo_url for a in seen} == {"https://github.com/a/b"}
     with pytest.raises(SystemExit):
         cli.main(["quick", "https://github.com/a/b", "--shallow"])  # quick is always shallow
+
+
+def test_terminal_output_carries_no_escape_sequences(fake_service, capsys):
+    report = json.loads(json.dumps(REPORT))
+    report["issues"][0]["title"] = "Shell\x1b]8;;https://evil.example\x07click\x1b]8;;\x07\x1b[2J"
+    report["issues"][0]["file"] = "a\x1b[31m.py\u202e"
+    report["category_scores"]["security"]["notes"] = ["note\nwith newline\x07"]
+    fake_service.return_value.analyze.return_value = report
+    assert cli.main(["https://github.com/octo/demo", "--format", "", "--log-file", ""]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out and "\u202e" not in out
+    assert "Shellclick" in out and "(a.py)" in out and "note with newline" in out
+
+
+@pytest.mark.parametrize("gate", [["--fail-under", "10"], []])
+def test_a_failed_clone_never_passes_the_score_gate(fake_service, capsys, gate):
+    report = json.loads(json.dumps(REPORT))
+    report["overall_score"] = 90.0
+    report["collector_status"]["repo_clone"] = {"status": "error", "detail": "clone timed out"}
+    fake_service.return_value.analyze.return_value = report
+    code = cli.main(["https://github.com/octo/demo", "--format", "", "--log-file", "", *gate])
+    if gate:
+        assert code == cli.EXIT_ERROR
+        assert "could not be cloned (clone timed out)" in capsys.readouterr().err
+    else:
+        assert code == cli.EXIT_OK  # without a gate, the degraded report is still printed
+
+
+def test_diff_with_a_failed_clone_is_an_error(fake_service, capsys):
+    from drrepo.errors import CloneFailedError
+
+    fake_service.return_value.compare.side_effect = CloneFailedError(
+        "head commit could not be analyzed: clone failed"
+    )
+    code = cli.main(["diff", "https://github.com/octo/demo", "main", "--log-file", ""])
+    assert code == cli.EXIT_ERROR
+    assert "head commit could not be analyzed" in capsys.readouterr().err

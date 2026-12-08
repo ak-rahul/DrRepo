@@ -32,9 +32,25 @@ def _read(path):
 
 def test_verified_finding_passes_unchanged(root):
     issue = _issue("app/run.py", 5)
-    result = ground_issues([issue], clone_root=str(root), trace=[_read("app/run.py")])
+    result = ground_issues(
+        [issue], clone_root=str(root), trace=[_read("app/run.py")], evidence={0: "os.system(cmd)"}
+    )
     assert result.kept == [issue] and not result.downgraded and not result.dropped
     assert result.note() is None
+
+
+@pytest.mark.parametrize("severity", [Severity.CRITICAL, Severity.HIGH])
+def test_severe_finding_without_evidence_is_capped_at_medium(root, severity):
+    issue = _issue("app/run.py", 5, severity=severity)
+    [kept] = ground_issues([issue], clone_root=str(root), trace=[_read("app/run.py")]).kept
+    assert kept.severity is Severity.MEDIUM
+    assert kept.title.startswith(UNVERIFIED_MARK)
+    assert "quoted no code" in kept.description
+
+
+def test_medium_finding_needs_no_evidence(root):
+    issue = _issue("app/run.py", 5, severity=Severity.MEDIUM)
+    assert ground_issues([issue], clone_root=str(root), trace=[_read("app/run.py")]).kept == [issue]
 
 
 @pytest.mark.parametrize(
@@ -88,17 +104,42 @@ def test_quoted_evidence_must_be_in_the_file_near_the_line(root):
     )
 
 
-def test_search_results_and_scanner_runs_count_as_examined(root):
+def test_search_results_and_scanner_reports_count_as_examined(root):
     search = ToolCallTrace("search_code", {"pattern": "os.system"}, "app/run.py:5: os.system(cmd)")
-    scan_all = ToolCallTrace("run_scanner_on_path", {"scanner": "bandit", "path": "."}, "")
-    listing = ToolCallTrace("list_directory", {"path": "app"}, "file  app/run.py  (80 bytes)")
-    assert "app/run.py" in examined_paths([search]).files
-    assert (
-        ground_issues([_issue("app/run.py", 5)], clone_root=str(root), trace=[scan_all])
-        .kept[0]
-        .severity
-        is Severity.HIGH
+    scan_hit = ToolCallTrace(
+        "run_scanner_on_path",
+        {"scanner": "bandit", "path": "."},
+        "app/run.py:5: [HIGH] B605: Starting a process with a shell",
     )
-    # Listing a directory shows names, not contents: not enough to verify a claim.
-    listed = ground_issues([_issue("app/run.py", 5)], clone_root=str(root), trace=[listing])
-    assert listed.kept[0].severity is Severity.LOW
+    scan_file = ToolCallTrace(
+        "run_scanner_on_path", {"scanner": "bandit", "path": "app/run.py"}, "bandit found no issues"
+    )
+    assert "app/run.py" in examined_paths([search]).files
+    assert "app/run.py" in examined_paths([scan_hit]).files
+    assert "app/run.py" in examined_paths([scan_file], str(root)).files
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        # Listing a directory shows names, not contents: not enough to verify a claim.
+        ToolCallTrace("list_directory", {"path": "app"}, "file  app/run.py  (80 bytes)"),
+        ToolCallTrace("find_files", {"glob": "**"}, "app/run.py\ndocs/guide.md"),
+        # A scan of the whole repository examines only the files it reported on.
+        ToolCallTrace("run_scanner_on_path", {"scanner": "bandit", "path": "."}, ""),
+        ToolCallTrace("run_scanner_on_path", {"scanner": "bandit", "path": "app"}, "no issues"),
+    ],
+)
+def test_names_and_directory_scans_do_not_count_as_examined(root, step):
+    issue = _issue("app/run.py", 5)
+    result = ground_issues([issue], clone_root=str(root), trace=[step], evidence={0: "os.system"})
+    [kept] = result.kept
+    assert kept.severity is Severity.LOW
+    assert "never opened or searched" in kept.description
+
+
+def test_fenced_and_hostile_observations_are_parsed_safely():
+    out = "<<<TOOL_OUTPUT-0123abcd\napp/run.py:5: os.system(cmd)\nTOOL_OUTPUT-0123abcd>>>"
+    assert examined_paths([ToolCallTrace("search_code", {}, out)]).files == {"app/run.py"}
+    hostile = "\x1b[2Japp/x.py:1: hit\nERROR: nope\n... and 3 more\nnot a location"
+    assert examined_paths([ToolCallTrace("search_code", {}, hostile)]).files == {"app/x.py"}

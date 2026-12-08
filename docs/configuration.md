@@ -69,6 +69,7 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `ENABLE_MCP_TOOLS` | `true` | investigators call their tools through DrRepo's in-memory MCP tool server; `false` calls the same tools in-process |
 | `ENABLE_AGENT_CRITIC` | `true` | re-check grounded high/critical agent findings; the critic can lower a severity or mark a finding disputed, never raise or remove one |
 | `MAX_TOOL_CALLS_PER_INVESTIGATOR` | `8` | step budget per investigation |
+| `MAX_AGENT_ISSUES_PER_CATEGORY` | `10` | agent findings kept per investigation, most severe first |
 | `INVESTIGATOR_TIMEOUT_SECONDS` | `90` (`240` on Groq) | wall-clock budget per investigation |
 | `INVESTIGATION_CONTEXT_TOKENS` | `32000` (`7000` on Groq) | most tokens one investigator request may use (system prompt, tool schemas, conversation, plus `MAX_TOKENS` for the reply). Older tool results are cleared and long ones cut to stay under it |
 | `LLM_MAX_PARALLEL_INVESTIGATIONS` | `0` (`1` on Groq) | investigations allowed at once (`0` = unlimited); `1` runs them one after another |

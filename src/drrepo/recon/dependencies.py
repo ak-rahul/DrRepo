@@ -44,6 +44,7 @@ from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.files import iter_repo_files, read_text_file
 from drrepo.recon.manifests import Package, discover, normalize_pypi_name
+from drrepo.untrusted import one_line
 
 NAME = "dependency_audit"
 
@@ -227,7 +228,7 @@ def build_vulnerabilities(
                     "version": version,
                     "dev": (ecosystem, name, version) in (dev_packages or set()),
                     "vuln_id": vuln_id,
-                    "summary": (record or {}).get("summary") or "",
+                    "summary": one_line((record or {}).get("summary"), 300),
                     "severity": _severity_from_record(record) if record else None,
                     "aliases": (record or {}).get("aliases") or [],
                     "fixed_versions": _fixed_versions(record, ecosystem, name) if record else [],
@@ -271,7 +272,7 @@ def version_metadata(
         meta = {
             "license": licenses[0] if licenses else None,
             "deprecated": bool(body.get("isDeprecated")),
-            "deprecated_reason": str(body.get("deprecatedReason") or "")[:300],
+            "deprecated_reason": one_line(body.get("deprecatedReason"), 300),
         }
     if cache:
         cache.set_version_meta(pkg, meta)

@@ -36,10 +36,15 @@ from drrepo.errors import CircuitOpenError, InvestigationError
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
 from drrepo.resilience import is_retryable_llm_error
+from drrepo.untrusted import fence, one_line, sanitize, unfence
 
 MAX_LIST_ITEMS_IN_PROMPT = 15
 MAX_TEXT_FIELD_CHARS = 1500
 MAX_OBSERVATION_CHARS = 600
+# Caps on what an agent writes into the report.
+MAX_TITLE_CHARS = 160
+MAX_TEXT_CHARS = 1500  # description, recommendation
+MAX_SUMMARY_CHARS = 1200
 # Recon fields left out of the prompt: the agent reads these with its tools
 # when it needs them, so inlining them only spends tokens.
 _OMITTED_FIELDS = frozenset({"readme_content"})
@@ -60,7 +65,7 @@ class IssueOutput(BaseModel):
     line: int | None = None
     evidence: str | None = Field(
         default=None,
-        description="Optional exact excerpt (one or a few lines) copied from the file that shows the problem",
+        description="Exact excerpt (one or a few lines) copied from the file that shows the problem; required for high and critical issues",
     )
 
 
@@ -76,6 +81,7 @@ class InvestigationResult:
     trace: list[ToolCallTrace] = field(default_factory=list)
     # issue index -> code excerpt the agent quoted (checked by agents/grounding.py)
     evidence: dict[int, str] = field(default_factory=dict)
+    over_cap: int = 0  # findings dropped past the per-category limit
 
 
 def _summarize_value(value: Any) -> Any:
@@ -174,16 +180,19 @@ def build_prompt(
 ) -> str:
     known = (
         "\n".join(
-            f"- [{i.severity.value}] {i.title} ({i.file or 'n/a'})" for i in known_issues[:25]
+            f"- [{i.severity.value}] {one_line(i.title)} ({one_line(i.file) or 'n/a'})"
+            for i in known_issues[:25]
         )
         or "- none"
     )
-    # Compact JSON: indentation would cost about a quarter more tokens.
+    # Compact JSON: indentation would cost about a quarter more tokens. Its default
+    # ensure_ascii also escapes invisible characters, so they can't hide in it.
     recon = json.dumps(summarize_recon_data(recon_data), separators=(",", ":"), default=str)
     return (
         "Recon data already collected for this repository (trimmed):\n"
-        f"{recon}\n\n"
-        f"Issues already reported by automated tools (do not repeat these):\n{known}\n\n"
+        f"{fence('RECON', recon)}\n\n"
+        "Issues already reported by automated tools (do not repeat these):\n"
+        f"{fence('KNOWN_ISSUES', known)}\n\n"
         + (f"User context: {user_context.strip()}\n\n" if user_context.strip() else "")
         + "Investigate using the tools available. Only call tools that are useful, and stop once "
         "you have enough evidence. Report only NEW issues you verified with a tool; cite the file. "
@@ -226,6 +235,29 @@ def _tool_budget_middleware(max_tool_calls: int) -> Any:
             )
 
     return ToolBudget()
+
+
+def _spotlight_middleware() -> Any:
+    """Mark every tool result as data: sanitized, and inside a `TOOL_OUTPUT` fence
+    whose nonce the repository can't guess, so file contents can't pose as the
+    conversation. Errors stay bare (they are DrRepo's own text) but are sanitized,
+    since they can quote a path."""
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.messages import ToolMessage
+
+    class Spotlight(AgentMiddleware):
+        def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+            result = handler(request)
+            content = getattr(result, "content", None)
+            if isinstance(result, ToolMessage) and isinstance(content, str):
+                result.content = (
+                    sanitize(content)
+                    if content.startswith("ERROR")
+                    else fence("TOOL_OUTPUT", content)
+                )
+            return result
+
+    return Spotlight()
 
 
 def _fixed_tokens(system_prompt: str, tools: list[Any]) -> int:
@@ -292,8 +324,13 @@ def investigate(
     user_context: str = "",
     context_tokens: int | None = None,
     reserve_tokens: int = 0,
+    max_issues: int | None = None,
 ) -> InvestigationResult:
     """Run one bounded investigation. Raises `InvestigationError` on any failure.
+
+    At most `max_issues` findings are kept, most severe first; every text field the
+    agent wrote is sanitized and length-capped, since a prompt-injected agent writes
+    whatever the repository told it to.
 
     `context_tokens` caps one model request: the system prompt, tool schemas
     and conversation, plus `reserve_tokens` for the reply (MAX_TOKENS). Older
@@ -307,6 +344,8 @@ def investigate(
     middleware: list[Any] = [
         _model_retry_middleware(deadline),
         _tool_budget_middleware(max_tool_calls),
+        # Outside the output cap below, so a cut never removes the closing marker.
+        _spotlight_middleware(),
     ]
     if context_tokens:
         middleware += _context_middleware(
@@ -359,27 +398,35 @@ def investigate(
     if not isinstance(structured, InvestigationOutput):
         raise InvestigationError("finished without submitting structured findings")
 
-    reported = [item for item in structured.issues if item.title.strip()]
+    # Most severe first, so a cap keeps what matters; the sort is stable.
+    reported = sorted(
+        (item for item in structured.issues if sanitize(item.title).strip()),
+        key=lambda item: Severity.parse(item.severity).rank,
+    )
+    over_cap = max(0, len(reported) - max_issues) if max_issues is not None else 0
+    if over_cap:
+        reported = reported[:max_issues]
     issues = [
         Issue(
             severity=Severity.parse(item.severity),
             category=category,
-            title=item.title.strip()[:160],
-            description=item.description.strip(),
-            recommendation=item.recommendation.strip(),
+            title=one_line(item.title, MAX_TITLE_CHARS),
+            description=sanitize(item.description, MAX_TEXT_CHARS).strip(),
+            recommendation=sanitize(item.recommendation, MAX_TEXT_CHARS).strip(),
             source=f"investigator:{category.value}",
             rule_id="agent-finding",
-            locations=[Location(file=item.file.strip().removeprefix("./"), line=item.line)]
-            if item.file
+            locations=[Location(file=one_line(item.file).removeprefix("./"), line=item.line)]
+            if item.file and one_line(item.file)
             else [],
         )
         for item in reported
     ]
     return InvestigationResult(
-        summary=structured.summary.strip(),
+        summary=sanitize(structured.summary, MAX_SUMMARY_CHARS).strip(),
         issues=issues,
         trace=extract_trace(messages),
         evidence={i: item.evidence for i, item in enumerate(reported) if item.evidence},
+        over_cap=over_cap,
     )
 
 
@@ -443,7 +490,7 @@ def extract_trace(messages: list[Any]) -> list[ToolCallTrace]:
                 ToolCallTrace(
                     tool=tool,
                     tool_input=tool_input,
-                    observation=str(msg.content)[:MAX_OBSERVATION_CHARS],
+                    observation=unfence(str(msg.content))[:MAX_OBSERVATION_CHARS],
                 )
             )
     return trace

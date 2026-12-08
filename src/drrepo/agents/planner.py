@@ -22,6 +22,7 @@ from drrepo.agents import prompts
 from drrepo.agents.llm import LLMRuntime
 from drrepo.log import logger
 from drrepo.models import Category, CategoryPlan, InvestigationDepth, InvestigationPlan
+from drrepo.untrusted import fence, one_line
 
 CategoryName = Literal[
     "documentation", "code_quality", "security", "dependencies", "maintainability"
@@ -64,7 +65,7 @@ class LeadInvestigator:
             return InvestigationPlan.all_shallow("token budget allows no investigations this run")
 
         prompt = (
-            f"Recon signals:\n{json.dumps(recon_summary, indent=2, default=str)}\n\n"
+            f"Recon signals:\n{fence('SIGNALS', json.dumps(recon_summary, indent=2, default=str))}\n\n"
             + (f"User context: {user_context.strip()}\n\n" if user_context.strip() else "")
             + f"Budget: {max_units} units (deep costs 2, lite costs 1, shallow is free)."
         )
@@ -87,7 +88,9 @@ def plan_from_output(result: InvestigationPlanOutput) -> InvestigationPlan:
         except ValueError:
             logger.warning(f"Planner returned unrecognized category/depth: {item}")
             continue
-        plans.setdefault(category.value, CategoryPlan(category, depth, item.rationale))
+        plans.setdefault(
+            category.value, CategoryPlan(category, depth, one_line(item.rationale, 300))
+        )
 
     for category in Category:
         plans.setdefault(

@@ -171,6 +171,16 @@ _TEST_DIRS = {"tests", "test", "__tests__", "spec", "specs", "testing"}
 _TEST_FILE_RE = re.compile(
     r"(^test_.+\.py$|.+_test\.py$|.+_test\.go$|.+\.(test|spec)\.[cm]?[jt]sx?$|.+Tests?\.(java|kt|cs)$|.+_spec\.rb$)"
 )
+
+
+def is_test_path(rel: str) -> bool:
+    """True for a repo-relative POSIX path inside a test directory or named like a test."""
+    parts = rel.split("/")
+    return bool({p.lower() for p in parts[:-1]} & _TEST_DIRS) or bool(
+        _TEST_FILE_RE.match(parts[-1])
+    )
+
+
 _CI_PATHS = (
     ".github/workflows/",
     ".gitlab-ci.yml",
@@ -325,9 +335,8 @@ def collect_repo_layout(clone_path: str) -> CollectorResult:
         parts = rel.split("/")
         name = parts[-1]
         lower = name.lower()
-        dirs_lower = {p.lower() for p in parts[:-1]}
 
-        is_test = bool(dirs_lower & _TEST_DIRS) or bool(_TEST_FILE_RE.match(name))
+        is_test = is_test_path(rel)
         if is_test:
             fs["has_tests"] = True
             test_files += 1

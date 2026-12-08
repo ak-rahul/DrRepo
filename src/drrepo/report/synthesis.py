@@ -35,9 +35,18 @@ def weighted_overall(findings: dict[str, CategoryFinding]) -> float:
 
 
 def quick_wins(issues: list[Issue]) -> list[str]:
-    """Distinct recommendations for cheap-to-fix (low/medium) issues, highest impact first."""
+    """Distinct recommendations for cheap-to-fix (low/medium) issues, highest impact first.
+
+    Only deterministic findings feed it: an agent's recommendation is model text a
+    prompt injection could have written, and this is the report's "do this" list.
+    """
     candidates = sorted(
-        (i for i in issues if i.severity in (Severity.MEDIUM, Severity.LOW)),
+        (
+            i
+            for i in issues
+            if i.severity in (Severity.MEDIUM, Severity.LOW)
+            and not i.source.startswith("investigator:")
+        ),
         key=lambda i: (i.severity.rank, -i.occurrences),
     )
     wins: list[str] = []

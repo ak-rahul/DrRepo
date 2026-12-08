@@ -5,7 +5,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from drrepo.agents.analysts import default_analysts
-from drrepo.agents.analysts.base import aggregate, decay_score, issue_penalty, merge_issues
+from drrepo.agents.analysts.base import (
+    MAX_AGENT_PENALTY,
+    aggregate,
+    decay_score,
+    issue_penalty,
+    merge_issues,
+)
 from drrepo.agents.analysts.code_quality import (
     CodeQualityAnalyst,
     complexity_issues,
@@ -549,3 +555,16 @@ def test_ci_and_container_findings_have_bounded_impact_on_security():
     assert security_score(many) >= 100 * (1 - INFRA_MAX_IMPACT) - 0.1
     # The same findings from code scanners are not capped.
     assert security_score([issue("bandit", Severity.HIGH, occurrences=500)]) < 30
+
+
+def test_agent_issues_lower_a_score_by_at_most_the_bound():
+    analyst = SecurityAnalyst()
+    assessment = analyst.unassessed("x")
+    assessment.score, assessment.assessed = 90.0, True
+    agent = Issue(Severity.CRITICAL, Category.SECURITY, "t", "d", "r", "investigator:security")
+    medium = Issue(Severity.MEDIUM, Category.SECURITY, "m", "d", "r", "investigator:security")
+    one, bounded = analyst.rescore(assessment, [medium])
+    assert not bounded and 65.0 < one < 90.0
+    many, bounded = analyst.rescore(assessment, [agent] * 12)
+    assert bounded and many == 90.0 - MAX_AGENT_PENALTY
+    assert analyst.rescore(assessment, []) == (90.0, False)

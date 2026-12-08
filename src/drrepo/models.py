@@ -89,6 +89,11 @@ class Severity(StrEnum):
     def rank(self) -> int:
         return _SEVERITY_RANK[self]
 
+    def lowered(self) -> Severity:
+        """One level less urgent; `low` stays `low`."""
+        order = list(Severity)
+        return order[min(self.rank + 1, len(order) - 1)]
+
     @classmethod
     def parse(cls, raw: str | None, default: Severity | None = None) -> Severity:
         """Lenient parse for tool/LLM output ("ERROR", "Moderate", "urgent"...)."""

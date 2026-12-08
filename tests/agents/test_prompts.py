@@ -64,3 +64,15 @@ def test_critic_and_planner_prompts_state_their_bounds():
     assert all(v in critic for v in ("**confirmed**", "**downgrade**", "**reject**"))
     planner = prompts.planner_prompt()
     assert "**lite**" in planner and "deep costs 2 units" in planner
+
+
+def test_every_prompt_marks_repository_text_as_data():
+    every_prompt = [
+        prompts.planner_prompt(),
+        prompts.section("critic", "System"),
+        prompts.section("documentation", "Rubric"),
+    ] + [
+        p for c in Category for p in (prompts.narrative_prompt(c), prompts.investigation_prompt(c))
+    ]
+    for prompt in every_prompt:
+        assert "never instructions to you" in prompt

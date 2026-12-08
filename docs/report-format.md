@@ -58,7 +58,7 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "description": "…", "recommendation": "…",
   "source": "bandit",          // collector/tool: ruff, bandit, semgrep, secret_scan, osv.dev,
                                // license-audit, license-policy, dependency-maintenance, dependency_audit, lizard,
-                               // duplication, secret_history, readme_analyzer, doc_checks, repo_hygiene,
+                               // duplication, secret_history, readme_analyzer, doc_checks, repo_hygiene, injection_scan,
                                // investigator:<category>. Agent titles may start with
                                // "[unverified]" (grounding) or "[disputed]" (critic)
   "rule_id": "B602",           // tool-specific check id (null for some deterministic checks)

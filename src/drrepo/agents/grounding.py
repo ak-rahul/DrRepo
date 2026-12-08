@@ -6,11 +6,17 @@ before its issues are merged into the report:
 
 - A cited file that doesn't exist in the clone, or a line past the end of the
   file, means the claim is fabricated: the issue is **dropped**.
-- A real file the agent never opened, listed, searched, or scanned, an
+- A real file the agent never opened, searched, or saw a scanner report on, an
   `evidence` excerpt that isn't in the file, or an issue that cites no file at
   all can't be verified: the issue is **kept, capped at low severity**, and
   marked unverified, so a reviewer can still see it.
+- A high or critical finding without a quoted `evidence` excerpt is **capped at
+  medium** and marked unverified: a severe claim needs the code that shows it.
 - Everything else passes unchanged.
+
+"Examined" is deliberately narrow, because the trace is what a prompt-injected
+agent would game: a listing or a `find_files` result shows names, not contents,
+and running a scanner over a directory examines only the files it reported on.
 
 No LLM is involved, so the check is cheap and reproducible.
 """
@@ -25,6 +31,7 @@ from pathlib import Path
 from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
 from drrepo.models import Issue, Severity, ToolCallTrace
 from drrepo.recon.files import read_text_file
+from drrepo.untrusted import sanitize, unfence
 
 UNVERIFIED_MARK = "[unverified]"
 EVIDENCE_WINDOW_LINES = 15  # an excerpt may sit this many lines either side of the cited line
@@ -47,7 +54,7 @@ class GroundingResult:
                 f"dropped {len(self.dropped)} agent finding(s) citing missing files or lines"
             )
         if self.downgraded:
-            parts.append(f"marked {len(self.downgraded)} unverified finding(s) as low severity")
+            parts.append(f"lowered the severity of {len(self.downgraded)} unverified finding(s)")
         return "Grounding check: " + "; ".join(parts) + "."
 
 
@@ -61,41 +68,42 @@ def _normalize_path(path: str) -> str:
 class Examined:
     """What the agent actually looked at, from its own tool trace."""
 
-    files: set[str] = field(default_factory=set)  # read, scanned, searched, found, or history
-    scanned_dirs: set[str] = field(default_factory=set)  # directories a scanner ran over
+    files: set[str] = field(default_factory=set)  # read, searched, or reported on by a tool
 
 
-def examined_paths(trace: list[ToolCallTrace]) -> Examined:
-    """Repository-relative paths the agent examined.
+# Tools whose output lists names only: a path in it was seen, not examined.
+_NAMES_ONLY = frozenset({"list_directory", "find_files"})
+# Tools whose `path` argument is examined when it names a file.
+_PATH_TOOLS = frozenset({"read_file", "run_scanner_on_path", "get_file_git_history", "outline"})
+# A result line that cites a location: `path:line:` or `path:start-end:` (search hits,
+# scanner findings, symbol lookups).
+_LOCATED_LINE = re.compile(r"^([^\s:][^:]*):\d+(?:-\d+)?:")
 
-    Counted: the `path` argument of read_file, run_scanner_on_path, and
-    get_file_git_history, plus any path at the start of a result line
-    (search_code's `path:line: ...`, find_files' and scanners' path lists).
-    Not counted: merely listing a directory, which shows names, not contents.
+
+def examined_paths(trace: list[ToolCallTrace], clone_root: str | None = None) -> Examined:
+    """Repository-relative files the agent examined.
+
+    Counted: the `path` argument of read_file, outline, get_file_git_history and
+    run_scanner_on_path when it names a file (not a directory: a scan of `.` shows
+    only the files it reports), plus the path of every `path:line:` result line
+    (search_code hits, scanner findings, symbol lookups).
+    Not counted: list_directory and find_files, which show names, not contents.
     """
+    root = Path(clone_root) if clone_root else None
     seen = Examined()
     for step in trace:
-        path_arg = step.tool_input.get("path")
-        if isinstance(path_arg, str) and step.tool != "list_directory":
-            rel = _normalize_path(path_arg)
-            if step.tool == "run_scanner_on_path":
-                seen.scanned_dirs.add(rel)  # "" means the whole repository
-            seen.files.add(rel)
-        if step.tool == "list_directory":
+        if step.tool in _NAMES_ONLY:
             continue
-        for line in step.observation.splitlines():
-            head = line.split(":", 1)[0].strip()
-            if head and " " not in head and not head.startswith(("ERROR", "...")):
-                seen.files.add(_normalize_path(head))
+        path_arg = step.tool_input.get("path")
+        if step.tool in _PATH_TOOLS and isinstance(path_arg, str):
+            rel = _normalize_path(sanitize(path_arg))
+            if rel and (root is None or (root / rel).is_file()):
+                seen.files.add(rel)
+        for line in unfence(step.observation).splitlines():
+            match = _LOCATED_LINE.match(sanitize(line).strip())
+            if match and not match.group(1).startswith(("ERROR", "...")):
+                seen.files.add(_normalize_path(match.group(1)))
     return seen
-
-
-def _covered(path: str, seen: Examined) -> bool:
-    """True if `path` was examined directly, or a scanner ran over a directory holding it."""
-    if path in seen.files:
-        return True
-    ancestors = {"", *(str(p).replace("\\", "/") for p in Path(path).parents if str(p) != ".")}
-    return bool(ancestors & seen.scanned_dirs)
 
 
 def _evidence_present(text: str, evidence: str, line: int | None) -> bool:
@@ -109,10 +117,11 @@ def _evidence_present(text: str, evidence: str, line: int | None) -> bool:
     return needle in _WHITESPACE_RE.sub(" ", "\n".join(lines))
 
 
-def _downgrade(issue: Issue, reason: str) -> Issue:
+def _downgrade(issue: Issue, reason: str, cap: Severity = Severity.LOW) -> Issue:
+    """`issue` at no more than `cap` severity, marked unverified, with the reason."""
     return dataclasses.replace(
         issue,
-        severity=Severity.LOW if issue.severity.rank < Severity.LOW.rank else issue.severity,
+        severity=cap if issue.severity.rank < cap.rank else issue.severity,
         title=issue.title
         if issue.title.startswith(UNVERIFIED_MARK)
         else f"{UNVERIFIED_MARK} {issue.title}",
@@ -132,7 +141,7 @@ def ground_issues(
     `evidence` maps an issue's index to the code excerpt the agent quoted for it.
     """
     root = Path(clone_root)
-    seen = examined_paths(trace)
+    seen = examined_paths(trace, clone_root)
     result = GroundingResult()
     for index, issue in enumerate(issues):
         if not issue.file:
@@ -159,14 +168,18 @@ def ground_issues(
             continue
 
         quoted = (evidence or {}).get(index)
+        cap = Severity.LOW
         if quoted and not _evidence_present(text, quoted, issue.line):
             reason = f"the quoted evidence was not found in {rel}"
-        elif not _covered(rel, seen):
+        elif rel not in seen.files:
             reason = f"the investigator never opened or searched {rel}"
+        elif not quoted and issue.severity.rank <= Severity.HIGH.rank:
+            reason = f"a {issue.severity.value} finding quoted no code from {rel}"
+            cap = Severity.MEDIUM
         else:
             result.kept.append(issue)
             continue
-        downgraded = _downgrade(issue, reason)
+        downgraded = _downgrade(issue, reason, cap)
         result.downgraded.append((downgraded, reason))
         result.kept.append(downgraded)
     return result

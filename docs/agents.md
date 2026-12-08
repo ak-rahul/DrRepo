@@ -88,25 +88,32 @@ Before an investigator's issues are merged, `agents/grounding.py` verifies each 
 | Finding | Result |
 |---|---|
 | Cites a file that doesn't exist, a path outside the repository, or a line past the end of the file | **dropped**, and logged with the reason |
-| Cites a real file the agent never read, searched or scanned (listing a directory doesn't count) | kept, **capped at `low`**, title prefixed `[unverified]` |
+| Cites a real file the agent never read or searched, and no scanner or symbol lookup reported a line in it (a directory listing, a `find_files` result or a scan of a whole directory doesn't count) | kept, **capped at `low`**, title prefixed `[unverified]` |
 | Includes an `evidence` excerpt that isn't within 15 lines of the cited line | kept, capped at `low`, marked unverified |
 | Cites no file at all | kept, capped at `low`, marked unverified |
+| Is `high` or `critical` but quotes no `evidence` excerpt | kept, **capped at `medium`**, marked unverified |
 | Everything else | unchanged |
 
 The category's notes record how many findings were dropped or downgraded, so the effect is visible in every report. Agents are told these rules in `shared.md`.
 
+"Examined" is narrow on purpose: the trace is what an agent steered by a prompt injection in the repository would game. Before grounding, an investigation keeps at most `MAX_AGENT_ISSUES_PER_CATEGORY` findings (10, most severe first), and every text field the agent wrote is stripped of control and invisible characters and length-capped.
+
 ### Critic
 
-A high or critical agent finding moves scores, so it gets a second, independent look before it is merged (`agents/critic.py`, instructions in `critic.md`). After grounding, the grounded high and critical findings of one investigation (at most 6) go to the critic in one structured call, with no tools. It sees each claim and the cited code with line numbers, fenced as data, and answers per finding:
+A high or critical agent finding moves scores, so it gets a second, independent look before it is merged (`agents/critic.py`, instructions in `critic.md`). After grounding, the grounded high and critical findings of one investigation (at most 6) go to the critic in one structured call, with no tools. Any beyond those 6 are lowered to `medium`. It sees each claim and the cited code with line numbers, fenced as data, and answers per finding:
 
 | Verdict | Applied in code |
 |---|---|
 | `confirmed` | unchanged |
 | `downgrade` | one severity level lower, with the reason appended |
 | `reject` | `low`, title prefixed `[disputed]`, reason appended; the finding stays in the report |
-| no answer | unchanged |
+| no answer | lowered to `medium`, reason appended |
 
 The critic can never raise a severity, remove a finding, or touch a scanner finding, and a failed call changes nothing, so the worst a prompt injection in the analyzed code can achieve is a visible "disputed" agent finding. The category's notes record the verdict counts. `drrepo eval` measures the critic against human labels: how many disputed findings were labeled false positives, and how many labeled false positives it caught. Turn it off with `ENABLE_AGENT_CRITIC=false`.
+
+### Score bound
+
+Agent findings lower a category score by at most 25 points (`MAX_AGENT_PENALTY`, the mirror of the documentation rubric's ±25). Deterministic findings are not bounded. When the bound applies, the category notes say so. Agent recommendations never enter the report's quick wins.
 
 Any failure raises `InvestigationError` inside the loop. The category then falls back to its shallow result, and the report notes why. The trace of every tool call (tool, input, truncated output) is kept in the report, so a reader can check that each claim came from real evidence.
 

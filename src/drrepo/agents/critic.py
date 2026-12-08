@@ -15,6 +15,10 @@ changes nothing, so the worst a prompt injection in the analyzed code can do
 is turn an agent finding into a visible "disputed" one. Deterministic scanner
 findings are never sent: only agent findings that already passed grounding.
 
+A severe finding the critic did not judge (past the per-call limit, or left
+unanswered) is lowered to medium: severity above that needs a second opinion.
+The claim and the code reach the critic inside `untrusted.fence` markers.
+
 The instructions live in `agents/instructions/critic.md`; the critic has its
 own model role (`MODEL_NAME_CRITIC`) and budget line (`critic`).
 """
@@ -35,6 +39,7 @@ from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
 from drrepo.log import logger
 from drrepo.models import Issue, Severity
 from drrepo.recon.files import read_text_file
+from drrepo.untrusted import fence, sanitize
 
 DISPUTED_MARK = "[disputed]"
 SEVERE = (Severity.CRITICAL, Severity.HIGH)
@@ -42,12 +47,6 @@ MAX_FINDINGS_PER_CATEGORY = 6
 SNIPPET_CONTEXT_LINES = 12  # either side of the cited line
 SNIPPET_HEAD_LINES = 40  # when no line is cited
 MAX_SNIPPET_CHARS = 3000
-ONE_LEVEL_LOWER = {
-    Severity.CRITICAL: Severity.HIGH,
-    Severity.HIGH: Severity.MEDIUM,
-    Severity.MEDIUM: Severity.LOW,
-    Severity.LOW: Severity.LOW,
-}
 
 
 # Public names on purpose: Groq rejects tool names starting with "_" (see planner.py).
@@ -68,8 +67,8 @@ class CriticResult:
     confirmed: int = 0
     downgraded: list[tuple[str, str]] = field(default_factory=list)  # (title, reason)
     disputed: list[tuple[str, str]] = field(default_factory=list)
-    unanswered: int = 0
-    not_reviewed: int = 0  # past MAX_FINDINGS_PER_CATEGORY
+    unanswered: int = 0  # lowered to medium
+    not_reviewed: int = 0  # past MAX_FINDINGS_PER_CATEGORY, lowered to medium
     error: str | None = None
 
     def note(self) -> str | None:
@@ -85,11 +84,12 @@ class CriticResult:
         if self.disputed:
             outcome.append(f"{len(self.disputed)} disputed")
         if self.unanswered:
-            outcome.append(f"{self.unanswered} unanswered (left as reported)")
+            outcome.append(f"{self.unanswered} unanswered (lowered to medium)")
         text = f"{parts[0]}: {', '.join(outcome)}"
         if self.not_reviewed:
             text += (
-                f"; {self.not_reviewed} more were not reviewed (limit {MAX_FINDINGS_PER_CATEGORY})"
+                f"; {self.not_reviewed} more were not reviewed (limit "
+                f"{MAX_FINDINGS_PER_CATEGORY}) and were lowered to medium"
             )
         return text + "."
 
@@ -133,16 +133,29 @@ def build_input(issues: list[Issue], indexes: list[int], clone_root: str) -> str
     for number, index in enumerate(indexes, start=1):
         issue = issues[index]
         where = f"{issue.file}:{issue.line}" if issue.line else str(issue.file)
+        claim = fence("CLAIM", f"{issue.title}\n{issue.description}")
         blocks.append(
-            f"Finding {number} [{issue.severity.value}] {issue.title}\n"
-            f"Claim: {issue.description}\n"
-            f"Cited: {where}\n"
-            f"<<<CODE\n{snippet(clone_root, issue)}\nCODE>>>"
+            f"Finding {number} [{issue.severity.value}]\n"
+            f"Claim:\n{claim}\n"
+            f"Cited: {sanitize(where)}\n"
+            f"Code:\n{fence('CODE', snippet(clone_root, issue))}"
         )
     return "\n\n".join(blocks)
 
 
+def _unjudged(issue: Issue, why: str) -> Issue:
+    """A severe finding without a critic verdict, lowered to medium."""
+    if issue.severity.rank >= Severity.MEDIUM.rank:
+        return issue
+    return dataclasses.replace(
+        issue,
+        severity=Severity.MEDIUM,
+        description=f"{issue.description}\n\n(Critic: {why}; lowered to medium.)",
+    )
+
+
 def _annotate(issue: Issue, severity: Severity, reason: str, *, disputed: bool) -> Issue:
+    reason = sanitize(reason, 300)
     title = issue.title
     if disputed and not title.startswith(DISPUTED_MARK):
         title = f"{DISPUTED_MARK} {title}"
@@ -179,15 +192,18 @@ def review(llm: LLMRuntime, issues: list[Issue], clone_root: str) -> CriticResul
             verdicts.setdefault(verdict.finding, verdict)  # first answer per finding wins
 
     result = CriticResult(issues=list(issues), reviewed=len(reviewed), not_reviewed=len(skipped))
+    for index in skipped:
+        result.issues[index] = _unjudged(issues[index], "not reviewed, past the per-call limit")
     for number, index in enumerate(reviewed, start=1):
         issue = issues[index]
         answer = verdicts.get(number)
         if answer is None:
             result.unanswered += 1
+            result.issues[index] = _unjudged(issue, "the reviewer gave no verdict")
         elif answer.verdict == "confirmed":
             result.confirmed += 1
         elif answer.verdict == "downgrade":
-            lowered = ONE_LEVEL_LOWER[issue.severity]
+            lowered = issue.severity.lowered()
             result.issues[index] = _annotate(issue, lowered, answer.reason, disputed=False)
             result.downgraded.append((issue.title, answer.reason))
         else:

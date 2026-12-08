@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from drrepo.config import Config
+from drrepo.errors import CloneFailedError
 from drrepo.report.store import JsonFileStore
 from drrepo.service import AnalysisService, save_report
 from tests.interfaces.test_cli import REPORT
@@ -137,6 +138,21 @@ def test_compare_skips_the_deep_run_when_nothing_got_worse(tmp_path):
     assert workflow.run.call_count == 2 and diff["deep_categories"] == []
     with pytest.raises(ValueError, match="not a valid"):
         service.compare("https://github.com/octo/demo", "--upload-pack=x")
+
+
+@pytest.mark.parametrize("failed_side", ["base", "head"])
+def test_compare_refuses_to_diff_a_commit_that_was_not_cloned(tmp_path, failed_side):
+    """Otherwise every finding of the other side reads as fixed or new, and gates lie."""
+    failed = dict(
+        _scored(30),
+        collector_status={"repo_clone": {"status": "error", "detail": "clone timed out"}},
+    )
+    reports = [failed, _scored(80)] if failed_side == "base" else [_scored(80), failed]
+    workflow = MagicMock()
+    workflow.run.side_effect = reports
+    service = AnalysisService(Config(), workflow=workflow, store=JsonFileStore(tmp_path / "h.json"))
+    with pytest.raises(CloneFailedError, match=f"{failed_side} commit .*clone timed out"):
+        service.compare("https://github.com/octo/demo", "main", "b" * 40)
 
 
 def test_save_diff_leaves_out_the_head_report(tmp_path):

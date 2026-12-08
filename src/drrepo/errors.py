@@ -26,3 +26,8 @@ class InvestigationError(DrRepoError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class CloneFailedError(DrRepoError):
+    """A commit could not be cloned, so a comparison or a score gate over it would
+    be meaningless (every finding of the other side would look fixed or new)."""

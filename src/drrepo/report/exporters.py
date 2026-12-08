@@ -15,6 +15,7 @@ from urllib.parse import quote
 from drrepo.models import rule_key
 from drrepo.report.html import to_html
 from drrepo.report.synthesis import grade
+from drrepo.untrusted import one_line, sanitize
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
 _SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
@@ -31,10 +32,16 @@ def _cell(text: str) -> str:
     return (text or "").replace("\n", " ").replace("|", "\\|").strip()
 
 
+def _code(text: Any) -> str:
+    """`text` as one inline code span: sanitized, on one line, no backtick to close it early."""
+    return "`" + one_line(text).replace("`", "'") + "`"
+
+
 def _location(issue: dict[str, Any]) -> str:
     if not issue.get("file"):
         return ""
-    return f"`{issue['file']}:{issue['line']}`" if issue.get("line") else f"`{issue['file']}`"
+    where = f"{issue['file']}:{issue['line']}" if issue.get("line") else issue["file"]
+    return _code(where)
 
 
 def _count(issue: dict[str, Any]) -> str:
@@ -48,14 +55,14 @@ def to_markdown(report: dict[str, Any]) -> str:
     score = float(report.get("overall_score", 0))
     counts = report.get("issue_counts", {})
     lines = [
-        f"# DrRepo report: {repo.get('full_name') or repo.get('name', 'Unknown')}",
+        f"# DrRepo report: {_inert(repo.get('full_name') or repo.get('name', 'Unknown'))}",
         "",
         f"**Overall score:** {score:.0f}/100 (grade {grade(score)})  ",
-        f"**Repository:** {repo.get('url', '')}  ",
+        f"**Repository:** {_inert(repo.get('url', ''))}  ",
         *(
             [
                 f"**Commit:** `{repo['commit_sha'][:12]}`"
-                + (f" ({repo['ref']})" if repo.get("ref") else "")
+                + (f" ({_inert(repo['ref'])})" if repo.get("ref") else "")
                 + "  "
             ]
             if repo.get("commit_sha")
@@ -72,7 +79,7 @@ def to_markdown(report: dict[str, Any]) -> str:
     for name, cs in report.get("category_scores", {}).items():
         shown = f"{cs['score']:.0f}/100" if cs.get("assessed", True) else "n/a"
         lines.append(
-            f"| {name.replace('_', ' ').title()} | {shown} | {cs.get('investigation_depth', 'shallow')} | {_cell(cs.get('summary', ''))} |"
+            f"| {name.replace('_', ' ').title()} | {shown} | {cs.get('investigation_depth', 'shallow')} | {_inert(cs.get('summary', ''))} |"
         )
 
     lines += ["", "## Issues", ""]
@@ -82,25 +89,25 @@ def to_markdown(report: dict[str, Any]) -> str:
     for issue in issues:
         sev = issue["severity"]
         lines.append(
-            f"### {_SEVERITY_ICON.get(sev, '')} [{sev.upper()}] {issue['title']}{_count(issue)}"
+            f"### {_SEVERITY_ICON.get(sev, '')} [{sev.upper()}] {_inert(issue['title'])}{_count(issue)}"
         )
         lines.append("")
-        meta = [f"category: {issue['category']}", f"source: {issue.get('source')}"]
+        meta = [f"category: {issue['category']}", f"source: {_inert(issue.get('source'))}"]
         if issue.get("rule_id"):
-            meta.append(f"rule: `{issue['rule_id']}`")
+            meta.append(f"rule: {_code(issue['rule_id'])}")
         if issue.get("file"):
             meta.append(f"at {_location(issue)}")
         lines += [
             " · ".join(meta),
             "",
-            issue.get("description", ""),
+            _inert_block(issue.get("description", "")),
             "",
-            f"**Fix:** {issue.get('recommendation', '')}",
+            f"**Fix:** {_inert(issue.get('recommendation', ''))}",
             "",
         ]
 
     if report.get("quick_wins"):
-        lines += ["## Quick wins", ""] + [f"- {w}" for w in report["quick_wins"]] + [""]
+        lines += ["## Quick wins", ""] + [f"- {_inert(w)}" for w in report["quick_wins"]] + [""]
 
     deep = {
         n: cs
@@ -114,7 +121,7 @@ def to_markdown(report: dict[str, Any]) -> str:
                 f"**{name.replace('_', ' ').title()}** ({len(cs['investigation_trace'])} tool calls)"
             )
             lines += [
-                f"1. `{t['tool']}({json.dumps(t['tool_input'])[:120]})`"
+                "1. " + _code(f"{t['tool']}({json.dumps(t['tool_input'])[:120]})")
                 for t in cs["investigation_trace"]
             ]
             lines.append("")
@@ -122,12 +129,14 @@ def to_markdown(report: dict[str, Any]) -> str:
     plan = report.get("investigation_plan") or {}
     if plan:
         lines += ["## Investigation plan", ""]
-        lines += [f"- **{n}**: {p.get('depth')} — {p.get('rationale')}" for n, p in plan.items()]
+        lines += [
+            f"- **{n}**: {p.get('depth')} — {_inert(p.get('rationale'))}" for n, p in plan.items()
+        ]
         lines.append("")
 
     lines += ["## Collector status", "", "| Collector | Status | Detail |", "|---|---|---|"]
     for name, status in report.get("collector_status", {}).items():
-        lines.append(f"| {name} | {status.get('status')} | {_cell(status.get('detail') or '')} |")
+        lines.append(f"| {name} | {status.get('status')} | {_inert(status.get('detail') or '')} |")
     suppressed = report.get("suppressed", [])
     if suppressed:
         lines += [
@@ -142,21 +151,35 @@ def to_markdown(report: dict[str, Any]) -> str:
         for entry in suppressed:
             issue, s = entry["issue"], entry["suppression"]
             lines.append(
-                f"| {_cell(issue['title'])} | {_location(issue) or '-'} | {_cell(s['reason'])} "
+                f"| {_inert(issue['title'])} | {_location(issue) or '-'} | {_inert(s['reason'])} "
                 f"| {s['origin']} | {s.get('expires') or '-'} |"
             )
     return "\n".join(lines) + "\n"
 
 
-# Text in a summary comes from the analyzed repository (scanner messages, file names,
-# agent output). Where it is posted as a PR comment, it must not ping people or load
-# remote content: mentions get a zero-width space, and HTML and images are inert.
+# Text in a report comes from the analyzed repository (scanner messages, file names,
+# agent output). Rendered as Markdown, for example posted as a PR comment, it must not
+# ping people, load remote content or offer links: mentions get a zero-width space, and
+# HTML, images and link syntax are inert. Escape sequences and invisible characters go.
 _MENTION = re.compile(r"(?<![A-Za-z0-9_.`-])@(?=[A-Za-z0-9])")
 
 
-def _inert(text: str) -> str:
-    text = _cell(text).replace("<", "&lt;").replace(">", "&gt;").replace("![", "!\\[")
+def _inert_text(text: Any) -> str:
+    text = sanitize(text).replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("![", "!\\[").replace("](", "]\\(")
     return _MENTION.sub("@\u200b", text)
+
+
+def _inert(text: Any) -> str:
+    """Repository text for one table cell or line of Markdown."""
+    return _inert_text(_cell(sanitize(text)))
+
+
+def _inert_block(text: Any) -> str:
+    """Repository text for a Markdown paragraph: line breaks kept, nothing else live.
+    A leading `#`, `>`, `-` or `=` can't start a heading, quote, list or rule."""
+    lines = _inert_text(text).splitlines()
+    return "\n".join(re.sub(r"^(\s*)([#>=+*-])", r"\1\\\2", line) for line in lines)
 
 
 def to_summary(report: dict[str, Any], max_issues: int = 10) -> str:

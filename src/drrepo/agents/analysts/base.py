@@ -33,6 +33,7 @@ from drrepo.models import (
     Location,
     Severity,
 )
+from drrepo.untrusted import fence, sanitize
 
 Recon = dict[str, CollectorResult]  # collector name -> result
 
@@ -43,6 +44,10 @@ SEVERITY_WEIGHTS = {
     Severity.LOW: 1.0,
 }
 MAX_SAMPLE_LOCATIONS = 20
+# The most points agent-sourced issues can take off a category score, mirroring the
+# documentation rubric's MAX_ADJUSTMENT: an agent steered by a prompt injection in
+# the repository can only move a score so far. Deterministic findings are unbounded.
+MAX_AGENT_PENALTY = 25.0
 
 
 def collector_data(recon: Recon, name: str) -> dict[str, Any] | None:
@@ -199,9 +204,15 @@ class Analyst(ABC):
         """
         return decay_score(issue_penalty(issues), self.rescore_scale)
 
-    def rescore(self, recon: Recon, assessment: Assessment, extra_issues: list[Issue]) -> float:
-        """Score after a deep investigation added `extra_issues` (already deduplicated)."""
-        return decay_score(issue_penalty(extra_issues), self.rescore_scale, base=assessment.score)
+    def rescore(self, assessment: Assessment, extra_issues: list[Issue]) -> tuple[float, bool]:
+        """Score after a deep investigation added `extra_issues` (already deduplicated),
+        and whether the bound applied: agent issues lower the score by at most
+        MAX_AGENT_PENALTY points."""
+        decayed = decay_score(
+            issue_penalty(extra_issues), self.rescore_scale, base=assessment.score
+        )
+        floor = round(max(0.0, assessment.score - MAX_AGENT_PENALTY), 1)
+        return max(decayed, floor), decayed < floor
 
     def unassessed(self, reason: str) -> Assessment:
         return Assessment(issues=[], score=0.0, summary=reason, assessed=False)
@@ -216,7 +227,8 @@ class Analyst(ABC):
         notes = list(assessment.notes)
         if assessment.narrative_facts and llm is not None and llm.available:
             try:
-                summary = llm.complete(self.narrative_prompt, assessment.narrative_facts) or summary
+                facts = fence("FACTS", assessment.narrative_facts)
+                summary = sanitize(llm.complete(self.narrative_prompt, facts), 1200) or summary
             except Exception as e:
                 logger.warning(
                     f"{self.category.value}: narrative LLM call failed ({e}); using automated summary"

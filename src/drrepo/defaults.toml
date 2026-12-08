@@ -64,6 +64,7 @@ enable_llm_judgment = true          # bounded LLM score adjustment (documentatio
 enable_agent_critic = true          # re-check high/critical agent findings
 enable_mcp_tools = true             # tools via DrRepo's in-memory MCP server; false = in-process
 max_tool_calls_per_investigator = 8
+max_agent_issues_per_category = 10  # agent findings kept per investigation, most severe first
 investigator_timeout_seconds = 90   # wall-clock budget per investigation
 llm_max_parallel_investigations = 0 # investigations at once (0 = unlimited)
 # Most tokens one investigator request may use: system prompt, tool schemas,
