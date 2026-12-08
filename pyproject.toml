@@ -1,6 +1,6 @@
 [project]
 name = "drrepo"
-version = "4.0.0"
+version = "4.1.0"
 description = "Agentic multi-agent AI system that clones and audits public GitHub repositories"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -95,6 +95,7 @@ include = [
     "/tests",
     "/docs",
     "/examples",
+    "/scripts",
     "/README.md",
     "/LICENSE.md",
     "/CHANGELOG.md",
@@ -115,10 +116,10 @@ default-groups = ["dev"]
 test = { cmd = "pytest", help = "unit tests (hermetic)" }
 integration = { cmd = "pytest -m integration", help = "live tests (network, API keys)" }
 cov = { cmd = "pytest --cov", help = "unit tests with coverage" }
-lint = { cmd = "ruff check src tests examples", help = "lint" }
-fmt = { cmd = "ruff format src tests examples", help = "format" }
-types = { cmd = "mypy src examples", help = "type-check (strict)" }
-fix = { sequence = ["fmt", { cmd = "ruff check --fix src tests examples" }], help = "format and auto-fix" }
+lint = { cmd = "ruff check src tests examples scripts", help = "lint" }
+fmt = { cmd = "ruff format src tests examples scripts", help = "format" }
+types = { cmd = "mypy src examples scripts", help = "type-check (strict)" }
+fix = { sequence = ["fmt", { cmd = "ruff check --fix src tests examples scripts" }], help = "format and auto-fix" }
 check = { cmd = "pre-commit run --all-files", help = "everything CI's lint job runs" }
 
 [tool.ruff]

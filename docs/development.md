@@ -22,9 +22,9 @@ uv run pytest tests/test_pipeline.py::test_every_node_runs_exactly_once
 uv run pytest -k dependencies                   # by keyword
 uv run pytest -m integration -v                 # live: network, git, API keys (skip themselves if missing)
 uv run pytest --cov                             # coverage (path-based; see pyproject)
-uv run ruff check src tests examples            # lint
-uv run ruff format src tests examples           # format
-uv run mypy src examples                        # types
+uv run ruff check src tests examples scripts    # lint
+uv run ruff format src tests examples scripts   # format
+uv run mypy src examples scripts                # types
 ```
 
 Before pushing, run `uv run pre-commit run --all-files` (ruff, strict mypy, uv.lock sync, zizmor/actionlint for workflows, hadolint for the Dockerfile, schema checks for workflows, Dependabot and compose) and `uv run pytest`. That is what CI's lint and test jobs run. CI also builds the wheel and sdist, checks them with `twine`, installs the wheel into a clean venv, and builds and smoke-tests the Docker image.
@@ -79,4 +79,10 @@ When to use it:
 
 ## Releasing
 
-Bump `version` in `pyproject.toml` (`drrepo.version.__version__` reads the installed metadata) and move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under the new version. Then run `uv lock`, run the checks above, and tag `vX.Y.Z`. The tag is also the action's version: users pin `ak-rahul/DrRepo@<commit SHA of the tag>`, and the action runs the DrRepo code at that commit.
+Releases are automatic; don't tag or create a GitHub Release by hand. On the branch you will merge:
+
+1. Bump `version` in `pyproject.toml` (`drrepo.version.__version__` reads the installed metadata) and run `uv lock`.
+2. Move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under `## [X.Y.Z] - YYYY-MM-DD`.
+3. Run the checks above and merge to `main`.
+
+When a push to `main` changes the version in `pyproject.toml`, [release.yml](../.github/workflows/release.yml) checks that no `vX.Y.Z` tag exists and that the version is higher than the latest tag, and that the CHANGELOG section is dated and not empty. It then runs the tests, builds the sdist and wheel, and creates the `vX.Y.Z` tag and a GitHub Release with that CHANGELOG section as its notes and the built files attached. A push that doesn't change the version releases nothing. The checks live in `scripts/release.py`, tested by `tests/test_release_script.py`; `uv run python scripts/release.py notes` previews the notes.

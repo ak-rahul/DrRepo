@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-09
+
 ### Security
 - Agent findings are harder to fabricate and can move a score only so far. This matters when a file in the analyzed repository carries a prompt injection.
   - Grounding counts a file as examined only when the agent read it, searched it, or a scanner or symbol lookup reported a line in it. A directory listing, a `find_files` result or a scan of a whole directory no longer counts.
@@ -21,6 +23,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Opt-in container isolation for scanners: `SCANNER_ISOLATION=container` runs ruff, bandit, semgrep, zizmor, hadolint and the history scan's `git log` in a throwaway container (`SCANNER_IMAGE`, default `drrepo:latest`) with no network (except `SCANNER_NETWORK_TOOLS`, default semgrep), the clone mounted read-only, a read-only root file system, a size-capped `/tmp`, user `nobody`, no capabilities, a process limit and no host environment. It fails closed: without the runtime or image, those scanners are skipped, never run on the host. `drrepo doctor` checks the runtime and image and runs an offline smoke test.
 
 ### Added
+- Automatic releases: merging a version bump to `main` tags the commit and creates a GitHub Release with the version's CHANGELOG section as notes and the sdist and wheel attached (`.github/workflows/release.yml`, `scripts/release.py`).
 - Web UI: **Compare two repositories** audits two repositories (or reuses each one's latest report) and shows their scores side by side, issue counts, the rules that fire in both, shared dependencies, both score histories on one chart and each full report.
 - Web UI: the score-over-time chart has a **Per category** toggle.
 - Recent analyses survive a restart. The JSON store keeps the latest full report of the 20 most recently analyzed repositories in `reports/latest/`; the UI's recent list and `GET /repos/{owner}/{name}/report` read them (SQLite already kept every report).
