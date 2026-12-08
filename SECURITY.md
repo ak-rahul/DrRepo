@@ -4,7 +4,7 @@
 
 Please report vulnerabilities privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a public issue.
 
-Include the DrRepo version (`uv run drrepo --version`), the interface involved (CLI, web UI, GitHub Action, local API), and steps to reproduce. If a specific repository triggers the problem, link it. You should get a first response within 7 days.
+Include the DrRepo version (`uv run drrepo --version`), the interface involved (CLI, web UI, local API), and steps to reproduce. If a specific repository triggers the problem, link it. You should get a first response within 7 days.
 
 ## Supported versions
 

@@ -3,8 +3,8 @@
 Opens in any browser, offline, and can be archived or sent as is. Everything
 from the analyzed repository is untrusted, so the template is rendered with
 Jinja2 autoescaping on, and the only links built from report data are the
-repository's GitHub URL and OSV advisory pages, each checked against a strict
-pattern first. Collapsible sections use `<details>`, so no JavaScript is needed.
+repository's GitHub URL, permalinks to cited lines, rule documentation and OSV
+advisory pages, each checked against a strict pattern first (`report/links.py`). Collapsible sections use `<details>`, so no JavaScript is needed.
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ from urllib.parse import quote
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 
+from drrepo.report.links import GITHUB_REPO_URL, help_url, permalink
 from drrepo.report.synthesis import grade
 
 SEVERITIES = ("critical", "high", "medium", "low")
-_GITHUB_URL = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _ADVISORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,80}$")
 
 # Default `Undefined`: optional report fields (description, ref, history) render empty.
@@ -73,7 +73,7 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "repo": repo,
-        "repo_url": repo.get("url") if _GITHUB_URL.match(str(repo.get("url") or "")) else None,
+        "repo_url": repo.get("url") if GITHUB_REPO_URL.match(str(repo.get("url") or "")) else None,
         "score": score,
         "grade": grade(score),
         "report": report,
@@ -93,6 +93,8 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
         "label": _label,
         "location": _location,
         "advisory_url": _advisory_url,
+        "permalink": lambda file, line=None: permalink(repo, file, line),
+        "help_url": help_url,
     }
 
 

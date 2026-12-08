@@ -20,6 +20,7 @@ semgrep is installed as a separate uv tool rather than a project dependency beca
 ```bash
 drrepo quick https://github.com/owner/repo            # fast, deterministic: no LLM investigations
 drrepo https://github.com/owner/repo                  # shorthand for `audit`
+drrepo quick owner/repo                               # `owner/repo` works wherever a URL does
 drrepo audit https://github.com/owner/repo \
     --description "We're adopting this; focus on auth" \
     --format json,md,sarif -o reports/ --top 15
@@ -34,12 +35,14 @@ drrepo audit https://github.com/owner/repo \
 | `-o, --output-dir` | default `reports/`. Files are named `<owner>__<repo>_<UTC timestamp>.<ext>`, e.g. `psf__requests_20261127-091500Z.json` |
 | `--json` | print the full JSON report to stdout (progress stays on stderr) |
 | `--fail-under N` | exit code 3 if the overall score is below N |
+| `--fail-on SEVERITY` | exit code 3 if any unsuppressed issue is at that severity or above (`critical`, `high`, `medium`, `low`) |
+| `--open` | also write the HTML report and open it in the browser |
 | `--no-history` | don't compare with or record into `reports/history.json` |
 | `--scan-history N` | also scan the lines the last N commits added for secrets that the current tree no longer has (clones N+1 commits) |
 | `-q` / `-v` | quiet / debug logs on the console |
 | `--env-file`, `--log-file` | alternative `.env` / log path (`''` disables) |
 
-Exit codes: `0` ok, `1` runtime error, `2` usage or configuration error, `3` a failed gate (`--fail-under`, or `--fail-on-new`/`--max-score-drop` for `diff`), `130` interrupted.
+Exit codes (also in `drrepo --help`): `0` ok, `1` runtime error (including a clone that failed under a gate, and `org` when any repository failed), `2` usage or configuration error, `3` a failed gate (`--fail-under` or `--fail-on`, or `--fail-on-new`/`--max-score-drop` for `diff`), `130` interrupted.
 
 ### Comparing two commits
 
@@ -55,19 +58,25 @@ It writes `<owner>__<repo>_diff_<stamp>.json` and `.md` (`--format`), and with `
 Other commands:
 
 ```bash
-uv run drrepo ui [--port 8501] [--headless]         # Streamlit UI
+uv run drrepo ui [--port 8501] [--headless] [--env-file F]   # Streamlit UI
 uv run drrepo health [--json]                       # LLM provider / GitHub / OSV connectivity
-uv run drrepo doctor [--offline]                    # full local diagnostics
-uv run drrepo serve [--port 8000]                   # REST API (see Local API below); `health-api` still works
+uv run drrepo doctor [--offline]                    # local diagnostics: scanners where runs use them, store, connectivity
+uv run drrepo serve [--port 8000]                   # REST API (see Local API below)
+uv run drrepo history owner/repo [--json]           # recorded scores, overall and per category
+uv run drrepo config [--json]                       # every setting, its value and where it came from (secrets masked)
 ```
+
+`doctor` creates nothing: it reports whether `reports/` and `logs/` exist or can be created. With `SCANNER_ISOLATION=container` it checks the container runtime and image and runs `ruff --version` in an offline container. `health-api`, the old name of `serve`, still works and prints a deprecation warning.
 
 ## Web UI
 
-`uv run drrepo ui` opens http://localhost:8501. Choose **Audit a commit** (a URL and an optional branch, tag or SHA) or **Compare two commits** (a base and a head, like `drrepo diff`). Add optional context, and toggle tool-calling investigations in the sidebar. While the analysis runs you see live progress. **Recent analyses** in the sidebar reopens any report this server produced, including after a page refresh.
+`uv run drrepo ui` opens http://localhost:8501. Choose **Audit a commit** (a URL and an optional branch, tag or SHA), **Compare two commits** (a base and a head, like `drrepo diff`) or **Compare two repositories**. Add optional context, and toggle tool-calling investigations in the sidebar. While the analysis runs you see live progress. **Recent analyses** in the sidebar reopens a report: this server's, and the latest report of each recently analyzed repository from the store, so the list survives a restart.
+
+**Compare two repositories** audits two repositories one after the other (or reuses each one's latest report, the default) and shows their overall and per-category scores side by side with the difference, issue counts by severity, the rules that fire in both, the dependencies they share (with versions and advisories), both score histories on one chart, and each full report in a tab.
 
 An audit's results page has:
 
-- the overall score and grade, with deltas against the previous analysis of the same repository, and a score-over-time chart once there are two or more recorded runs
+- the overall score and grade, with deltas against the previous analysis of the same repository, and a score-over-time chart once there are two or more recorded runs (with a **Per category** toggle)
 - per-category scores (🕵️ deep and 🔎 lite investigations; `n/a` marks unassessable categories)
 - tabs:
   - **Summary**: narratives, notes, quick wins;
@@ -76,7 +85,7 @@ An audit's results page has:
   - **Dependencies**: every package with scope, license and advisories, plus runtime license counts;
   - **How it investigated**: the planner's plan, every tool call with its input and output, and token usage per step with the budget estimate;
   - **Details**: the model per role, scanner versions, collector status, instruction hashes and the raw JSON;
-- JSON, Markdown, SARIF, CycloneDX SBOM and summary downloads.
+- JSON, Markdown, SARIF, CycloneDX SBOM, summary and HTML downloads.
 
 A comparison shows the head score and its change, new, worse and fixed issue counts, per-category deltas, the issues in each group, diff JSON and Markdown downloads, and the full head-commit report below.
 
@@ -129,7 +138,7 @@ curl "localhost:8000/analyses/<id>/report?format=html" > report.html
 | `GET /analyses`, `GET /analyses/{id}` | jobs: `queued`, `running` (with the latest progress message), `done` (with a score summary) or `failed` (with the error) |
 | `GET /analyses/{id}/report?format=` | the finished report as `json`, `md`, `sarif`, `cdx`, `summary` or `html` |
 | `GET /repos/{owner}/{name}/history` | recorded runs of a repository |
-| `GET /repos/{owner}/{name}/report` | its newest stored report (`STORE_BACKEND=sqlite` only) |
+| `GET /repos/{owner}/{name}/report` | its newest stored report (with the JSON store, for the 20 most recently analyzed repositories) |
 | `GET /health`, `/health/live`, `/health/ready` | dependency checks, liveness, readiness |
 
 It serves this machine only: a request from another host, or one carrying proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`), gets 403. At most `API_WORKERS` analyses run at once and `API_MAX_QUEUED` wait. With `STORE_BACKEND=sqlite`, jobs live in the database with the runs and full reports, so a restart re-queues whatever was queued or running; with the default JSON store, jobs are kept in memory.
@@ -143,7 +152,7 @@ drrepo org pallets --limit 20            # newest-pushed public repositories, fo
 drrepo org my-org --deep --workers 1     # with LLM investigations (costs tokens)
 ```
 
-It writes `<owner>_leaderboard.md` and `.json` (score, change since the previous run, critical and high counts, and every category score) and `<owner>.sarif` with one run per repository. A repository that fails is a row with its error, never a failed batch. Run it on a schedule for a weekly view; score history supplies the change column.
+It writes `<owner>_leaderboard.md` and `.json` (score, change since the previous run, critical and high counts, and every category score) and `<owner>.sarif` with one run per repository. `--report-formats json,html` also writes each repository's report under `<output-dir>/<owner>/`, and `--suppressions FILE` applies one suppression file to every repository (checked once before the batch starts). A repository that fails is a row with its error and never stops the batch, but the command then exits 1 and lists the failures on stderr. Run it on a schedule for a weekly view; score history supplies the change column.
 
 ## Suppressions and baselines
 
@@ -171,47 +180,9 @@ The documentation score is a README metric rather than an issue penalty, so supp
 
 **Trust.** A file you pass with `--suppressions` (or `SUPPRESSIONS_FILE`) always applies. A `.drrepo.toml` committed inside the analyzed repository applies only with `--trust-repo-suppressions` (or `TRUST_REPO_SUPPRESSIONS=true`), because otherwise any repository could hide its own findings. Use it in CI for your own repository. Collector status records which suppressions applied and why a repository file was ignored.
 
-## In CI: the GitHub Action
+## In CI
 
-```yaml
-permissions:
-  contents: read
-  security-events: write   # SARIF upload
-  pull-requests: write     # only for `comment: true`
-steps:
-  - uses: ak-rahul/DrRepo@<release commit SHA>
-    with:
-      mode: ${{ github.event_name == 'pull_request' && 'diff' || 'full' }}
-      fail-on-new: high
-      fail-under: "60"
-      comment: ${{ github.event_name == 'pull_request' }}
-```
-
-The action analyzes the pushed commit, or the pull request head, with the DrRepo code at the ref you pinned. It writes the reports to `drrepo-report/`, uploads SARIF to code scanning, adds a summary to the job page and, with `comment: true`, keeps one summary comment up to date on the pull request. In `mode: diff` it compares the head with the pull request base (`drrepo diff`): the comment and job summary show new, worse and fixed issues, and `fail-on-new` gates on them; the SARIF and other reports are still the head commit's. The step fails when a gate fails or the analysis fails. A complete workflow is in [examples/github-workflow.yml](../examples/github-workflow.yml).
-
-| Input | Default | |
-|---|---|---|
-| `repository` | the workflow's repository | `owner/name`; must be public |
-| `ref` | PR head SHA, else `github.sha` | branch, tag, or full SHA |
-| `mode` | `full` | `full` audits `ref`; `diff` compares it with `base` |
-| `base` | PR base SHA | diff mode: branch, tag, or full SHA to compare against |
-| `fail-on-new` | empty | diff mode: fail on a new or worsened issue at this severity or above |
-| `deep` | `false` | allow tool-calling investigations, in diff mode only where things got worse (needs an LLM key in the step's `env`) |
-| `fail-under` | empty | fail below this score |
-| `formats` | `md,sarif` | any of `json,md,sarif,cdx,summary,html`; `summary` is always written |
-| `output-dir` | `drrepo-report` | |
-| `upload-sarif` | `true` | needs `security-events: write` |
-| `comment` | `false` | needs `pull-requests: write`; pull requests from forks get a read-only token, so the step warns and carries on |
-| `suppressions` | empty | suppression file to apply |
-| `trust-repo-suppressions` | `false` | honor the repository's `.drrepo.toml`; a fork's pull request controls that file |
-| `semgrep-version` | empty | install and run this semgrep version |
-| `github-token` | `github.token` | GitHub API calls and the comment |
-
-Outputs: `score`, `grade`, `report` (the JSON report's path) and `sarif`.
-
-Text in the summary comes from the analyzed repository, so the summary format neutralizes it: `@mentions` can't notify anyone, and HTML and images don't render.
-
-**Without the action.** Any CI system can run the CLI:
+Any CI system can run the CLI and gate on its exit code:
 
 ```bash
 uvx --from git+https://github.com/ak-rahul/DrRepo drrepo audit "https://github.com/owner/repo" \

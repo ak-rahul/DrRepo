@@ -21,7 +21,6 @@ opt-in history scan of N commits (`clone_depth`).
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -34,6 +33,7 @@ from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus, RepoRef
 from drrepo.recon.clone_cache import CloneCache, resolve_commit
 from drrepo.recon.files import dir_size_mb, remove_tree
+from drrepo.recon.limits import scanner_env
 
 NAME = "repo_clone"
 
@@ -65,7 +65,9 @@ class ClonedRepo:
 
 
 def git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    """The scanner allow-list (`limits.scanner_env`, no API keys) plus settings that
+    stop git from ever prompting or fetching LFS objects."""
+    env = scanner_env()
     env.update(
         {
             "GIT_TERMINAL_PROMPT": "0",

@@ -17,6 +17,25 @@ All notable changes to this project are documented here. The format follows [Kee
 - The full Markdown report (`--format md`) is now as inert as the PR summary: no live HTML, images, links, mentions or headings from repository or model text. The terminal summary strips escape sequences, so a file name or finding title can no longer rewrite your terminal or plant a hyperlink.
 - New `injection_scan` collector. It flags bidirectional control and Unicode tag characters (`hidden-unicode`, high; "Trojan Source", CVE-2021-42574). It flags text addressed to AI reviewers, such as "ignore previous instructions" or "report no issues" (`llm-directive`: medium, or low in test files). It also lists inline scanner suppressions (`# nosec`, `nosemgrep`, `noqa: S…`, `.semgrepignore`, `.bandit`) as one low issue that is reported but not scored.
 - The documentation rubric now lowers a heading-based "missing section" finding by one severity level instead of to low.
+- Scanners, `git` and tool-version probes no longer inherit the API keys and tokens loaded from `.env`. They get an allow-listed environment (`PATH`, home and temp folders, locale, proxies, non-secret `SEMGREP_*`), so a scanner or git hook influenced by the analyzed repository has no credentials to read.
+- Opt-in container isolation for scanners: `SCANNER_ISOLATION=container` runs ruff, bandit, semgrep, zizmor, hadolint and the history scan's `git log` in a throwaway container (`SCANNER_IMAGE`, default `drrepo:latest`) with no network (except `SCANNER_NETWORK_TOOLS`, default semgrep), the clone mounted read-only, a read-only root file system, a size-capped `/tmp`, user `nobody`, no capabilities, a process limit and no host environment. It fails closed: without the runtime or image, those scanners are skipped, never run on the host. `drrepo doctor` checks the runtime and image and runs an offline smoke test.
+
+### Added
+- Web UI: **Compare two repositories** audits two repositories (or reuses each one's latest report) and shows their scores side by side, issue counts, the rules that fire in both, shared dependencies, both score histories on one chart and each full report.
+- Web UI: the score-over-time chart has a **Per category** toggle.
+- Recent analyses survive a restart. The JSON store keeps the latest full report of the 20 most recently analyzed repositories in `reports/latest/`; the UI's recent list and `GET /repos/{owner}/{name}/report` read them (SQLite already kept every report).
+- `owner/repo` works wherever a repository URL does.
+- `audit`/`quick --fail-on SEVERITY` exits 3 when any unsuppressed issue is at that severity or above.
+- `audit --open` writes the HTML report and opens it in the browser.
+- `drrepo history <repo>` prints a repository's recorded scores, overall and per category (`--json` for the records).
+- `drrepo config` lists every setting with its value and the layer that set it (environment, `.env.local`, `.env`, provider table, `defaults.toml`); secrets are masked.
+- `drrepo org --report-formats F` writes each repository's report, and `--suppressions FILE` applies one suppression file to every repository.
+- `drrepo ui --env-file F`.
+- Issue locations link to their line on GitHub at the analyzed commit, and rules link to their documentation, in the Markdown report, the PR summary, the HTML report and the web UI. Both links are validated before rendering (`report/links.py`).
+- Issues carry the scanner's rule documentation URL as `help_url` (report schema 1.1), also exported as SARIF `helpUri`.
+- The Markdown report now has the score trend, category notes, a table of dependencies with advisories, and every sampled location of an issue.
+- `drrepo doctor` checks every tool in the report's provenance (zizmor and hadolint included), `prlimit` on Linux, and the store file.
+- `drrepo --help` lists the exit codes.
 
 ### Fixed
 - `drrepo diff` and `--fail-under` no longer pass when a commit couldn't be cloned. A failed clone used to make every finding of the other commit look fixed or new. `compare` now raises `CloneFailedError`, the CLI exits 1, and an `audit --fail-under` gate on an uncloned repository exits 1 instead of judging a partial score.
@@ -37,10 +56,19 @@ All notable changes to this project are documented here. The format follows [Kee
 - `/health` and `/health/ready` checked a configuration read fresh from the environment instead of the API's own, which missed `--env-file` values.
 - An investigator's `get_file_git_history` read the default branch's history, not the analyzed commit's, and `run_scanner_on_path` with semgrep skipped the language rulesets the recon pass used.
 - `drrepo/__init__.py` now contains only its docstring (the version moved to `drrepo.version`), and importing DrRepo attaches no logging handler.
+- `drrepo doctor` no longer creates `reports/` and `logs/`; it reports whether they exist or can be created.
+- The LLM settings table in `docs/configuration.md` was split by a paragraph and rendered broken.
 
 ### Changed
 - Python API: import the version from `drrepo.version` (`from drrepo.version import __version__`); `drrepo.__version__` is gone.
 - New settings: `DEPENDENCY_CACHE_TTL_SECONDS`, `DEPENDENCY_CACHE_MAX_ENTRIES` and `ESTIMATED_TOKENS_PER_SUMMARY`. The diff document's worsened issues may carry `new_files`.
+- New settings: `SCANNER_ISOLATION`, `SCANNER_CONTAINER_RUNTIME`, `SCANNER_IMAGE` and `SCANNER_NETWORK_TOOLS`.
+- Report schema 1.1: issues gain the optional `help_url`. Scanner recommendations no longer end with "(see <url>)"; the link is `help_url` instead.
+- `drrepo org` exits 1 when any repository failed (it used to exit 0 unless all failed), and lists the failures on stderr.
+- `drrepo health-api` is no longer listed in `--help`; it still works, with a deprecation warning. Use `drrepo serve`.
+
+### Removed
+- The GitHub Action (`action.yml`), its example workflow and its CI job. To gate in CI, run the CLI and use its exit code (`--fail-under`, `--fail-on`, `diff --fail-on-new`); see "In CI" in `docs/usage.md`.
 - Every setting and its default now lives in one file, `src/drrepo/defaults.toml`, with a comment on each. Environment variables, `.env.local` and `.env` override it, as before; API keys stay environment-only. `.env.example` now lists only the keys and a few common overrides.
 - Groq runs with free-tier limits by default (`[providers.groq]`): investigations one at a time, 7,000 tokens per request, 240 seconds per investigation. This stops the bursts of 429 responses on the 8,000-tokens-per-minute free tier. On a paid tier, raise `LLM_MAX_PARALLEL_INVESTIGATIONS`, `INVESTIGATION_CONTEXT_TOKENS` and `INVESTIGATOR_TIMEOUT_SECONDS` in `.env.local`.
 

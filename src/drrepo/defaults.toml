@@ -41,6 +41,12 @@ enable_scanner_limits = true        # Linux: run scanners and git log under prli
 scanner_file_size_mb = 512          # largest file a scanner process may write
 scanner_memory_mb = 0               # address-space cap per scanner process (0 = off)
 collector_timeout_seconds = 120     # per scanner subprocess and HTTP client
+# process: scanners run on this machine (prlimit caps on Linux) | container: each
+# scanner runs in a throwaway container (no network, read-only clone, no host env)
+scanner_isolation = "process"
+scanner_container_runtime = "docker" # docker or podman, found on PATH
+scanner_image = "drrepo:latest"      # an image with the scanners on PATH (build: docker build -t drrepo .)
+scanner_network_tools = ["semgrep"]  # container mode: tools that may reach the network (rule downloads)
 
 [collectors]
 enable_semgrep = true               # the slowest scanner; runs only if installed

@@ -184,7 +184,8 @@
         "file": {"type": ["string", "null"]},
         "line": {"type": ["integer", "null"]},
         "locations": {"type": "array", "items": {"$ref": "#/$defs/location"}},
-        "occurrences": {"type": "integer", "minimum": 1}
+        "occurrences": {"type": "integer", "minimum": 1},
+        "help_url": {"type": ["string", "null"], "description": "Since 1.1: the rule's documentation URL, as the scanner reported it"}
       }
     },
     "suppressedIssue": {

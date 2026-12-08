@@ -102,7 +102,6 @@ include = [
     "/CONTRIBUTING.md",
     "/pyproject.toml",
     "/uv.lock",
-    "/action.yml",
 ]
 exclude = ["__pycache__"]
 

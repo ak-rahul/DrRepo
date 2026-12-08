@@ -143,6 +143,14 @@ def test_history_and_diff_rows():
         {"run": "2026-11-01 10:00", "overall": 70.0},
         {"run": "2026-11-02 10:00", "overall": 72.5},
     ]
+    per_category = [
+        {**runs[0], "category_scores": {"security": 60.0}},
+        {**runs[2], "category_scores": {"security": 65.0, "code_quality": 80.0}},
+    ]
+    assert ui.history_points(per_category) == [
+        {"run": "2026-11-01 10:00", "overall": 70.0, "Security": 60.0, "Code Quality": None},
+        {"run": "2026-11-02 10:00", "overall": 72.5, "Security": 65.0, "Code Quality": 80.0},
+    ]
     diff = {"category_deltas": {"code_quality": {"base": 90.0, "head": 80.0, "delta": -10.0}}}
     assert ui.category_delta_rows(diff) == [
         {"category": "Code Quality", "base": 90.0, "head": 80.0, "change": -10.0}
@@ -160,3 +168,115 @@ def test_evidence_steps_are_the_calls_that_touched_the_cited_file():
     assert [s["tool"] for s in ui.evidence_steps(agent, report)] == ["list_directory", "read_file"]
     assert ui.evidence_steps({**agent, "source": "bandit"}, report) == []  # scanners need no trace
     assert ui.evidence_steps({**agent, "file": None}, report) == []
+
+
+def _repo(name, overall, categories, issues=(), deps=(), counts=None):
+    return {
+        "repository": {"full_name": name},
+        "overall_score": overall,
+        "issue_counts": counts or {},
+        "category_scores": {
+            c: {"score": score, "assessed": score is not None} for c, score in categories.items()
+        },
+        "issues": list(issues),
+        "dependencies": list(deps),
+    }
+
+
+def _rule_issue(source, rule, severity, occurrences=1):
+    return {"source": source, "rule_id": rule, "severity": severity, "occurrences": occurrences}
+
+
+def _dep(name, version, advisories=0):
+    return {
+        "ecosystem": "PyPI",
+        "name": name,
+        "version": version,
+        "vulnerabilities": [f"GHSA-{n}" for n in range(advisories)],
+    }
+
+
+def test_repo_compare_rows_line_up_categories_and_skip_unassessed():
+    a = _repo("o/a", 70.0, {"security": 60.0, "documentation": None})
+    b = _repo("o/b", 80.5, {"security": 75.0, "code_quality": 90.0})
+    rows = {r["category"]: r for r in ui.repo_compare_rows(a, b)}
+    assert rows["Overall"] == {
+        "category": "Overall",
+        "o/a": 70.0,
+        "o/b": 80.5,
+        "difference (B − A)": 10.5,
+    }
+    assert rows["Security"]["difference (B − A)"] == 15.0
+    assert (
+        rows["Documentation"]["o/a"] is None and rows["Documentation"]["difference (B − A)"] is None
+    )
+    assert rows["Code Quality"]["o/a"] is None
+
+
+def test_same_named_repositories_get_distinct_columns():
+    a, b = _repo("o/x", 1.0, {}), _repo("o/x", 2.0, {})
+    assert ui.repo_names(a, b) == ("o/x (A)", "o/x (B)")
+
+
+def test_issue_counts_side_by_side():
+    a = _repo("o/a", 1.0, {}, counts={"high": 2})
+    b = _repo("o/b", 1.0, {}, counts={"high": 1, "low": 4})
+    assert ui.issue_count_rows(a, b)[1] == {"severity": "high", "o/a": 2, "o/b": 1}
+    assert ui.issue_count_rows(a, b)[3] == {"severity": "low", "o/a": 0, "o/b": 4}
+
+
+def test_dependency_overlap():
+    a = _repo("o/a", 1.0, {}, deps=[_dep("requests", "2.0", 1), _dep("rich", "13")])
+    b = _repo(
+        "o/b", 1.0, {}, deps=[_dep("requests", "2.31"), _dep("httpx", "0.27"), _dep("x", "1")]
+    )
+    overlap = ui.dependency_overlap(a, b)
+    assert overlap["only_a"] == 1 and overlap["only_b"] == 2
+    assert overlap["shared"] == [
+        {
+            "ecosystem": "PyPI",
+            "package": "requests",
+            "o/a version": "2.0",
+            "o/b version": "2.31",
+            "advisories": 1,
+        }
+    ]
+
+
+def test_rule_overlap_lists_shared_rules_worst_first():
+    a = _repo(
+        "o/a",
+        1.0,
+        {},
+        issues=[
+            _rule_issue("bandit", "B602", "high", 2),
+            _rule_issue("ruff", "F401", "low"),
+            _rule_issue("layout", None, "low"),
+        ],
+    )
+    b = _repo(
+        "o/b",
+        1.0,
+        {},
+        issues=[
+            _rule_issue("ruff", "F401", "low", 5),
+            _rule_issue("bandit", "B602", "medium"),
+            _rule_issue("bandit", "B602", "medium"),
+        ],
+    )
+    assert ui.rule_overlap(a, b) == [
+        {"rule": "bandit/B602", "severity": "high", "o/a": 2, "o/b": 2},
+        {"rule": "ruff/F401", "severity": "low", "o/a": 1, "o/b": 5},
+    ]
+
+
+def test_history_overlay_puts_both_on_one_axis():
+    runs_a = [{"timestamp": "2026-11-01T10:00:00", "overall_score": 70.0}]
+    runs_b = [
+        {"timestamp": "2026-11-01T10:00:00", "overall_score": 50.0},
+        {"timestamp": "2026-11-03T10:00:00", "overall_score": 55.0},
+    ]
+    assert ui.history_overlay(runs_a, runs_b, ("A", "B")) == [
+        {"run": "2026-11-01 10:00", "A": 70.0, "B": 50.0},
+        {"run": "2026-11-03 10:00", "A": None, "B": 55.0},
+    ]

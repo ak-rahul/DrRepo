@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from drrepo.models import rule_key
 from drrepo.report.html import to_html
+from drrepo.report.links import help_url, issue_permalink, permalink
 from drrepo.report.synthesis import grade
 from drrepo.untrusted import one_line, sanitize
 
@@ -44,6 +45,15 @@ def _location(issue: dict[str, Any]) -> str:
     return _code(where)
 
 
+def _linked(code: str, url: str | None) -> str:
+    """An inline code span, as a link when `url` (a checked `report.links` URL) exists."""
+    return f"[{code}]({url})" if code and url else code
+
+
+def _issue_location(report: dict[str, Any], issue: dict[str, Any]) -> str:
+    return _linked(_location(issue), issue_permalink(report, issue))
+
+
 def _count(issue: dict[str, Any]) -> str:
     """` ×N` for an aggregated issue, unless its title already states the count."""
     n = issue.get("occurrences", 1)
@@ -70,6 +80,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         ),
         f"**Generated:** {report.get('generated_at', '')} by DrRepo {report.get('drrepo_version', '')}  ",
         "**Issues:** " + ", ".join(f"{n} {sev}" for sev, n in counts.items()) if counts else "",
+        *_history_lines(report.get("score_history")),
         "",
         "## Category scores",
         "",
@@ -81,6 +92,14 @@ def to_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| {name.replace('_', ' ').title()} | {shown} | {cs.get('investigation_depth', 'shallow')} | {_inert(cs.get('summary', ''))} |"
         )
+    noted = {
+        n: cs["notes"] for n, cs in report.get("category_scores", {}).items() if cs.get("notes")
+    }
+    if noted:
+        lines += ["", "**Notes**", ""]
+        for name, notes in noted.items():
+            title = name.replace("_", " ").title()
+            lines += [f"- {title}: {_inert(note)}" for note in notes]
 
     lines += ["", "## Issues", ""]
     issues = report.get("issues", [])
@@ -94,9 +113,10 @@ def to_markdown(report: dict[str, Any]) -> str:
         lines.append("")
         meta = [f"category: {issue['category']}", f"source: {_inert(issue.get('source'))}"]
         if issue.get("rule_id"):
-            meta.append(f"rule: {_code(issue['rule_id'])}")
+            rule = _code(issue["rule_id"])
+            meta.append(f"rule: {_linked(rule, help_url(issue.get('help_url')))}")
         if issue.get("file"):
-            meta.append(f"at {_location(issue)}")
+            meta.append(f"at {_issue_location(report, issue)}")
         lines += [
             " · ".join(meta),
             "",
@@ -105,9 +125,37 @@ def to_markdown(report: dict[str, Any]) -> str:
             f"**Fix:** {_inert(issue.get('recommendation', ''))}",
             "",
         ]
+        others = (issue.get("locations") or [])[1:]
+        if others:
+            repo_info = report.get("repository") or {}
+            places = [
+                _linked(_location(loc), permalink(repo_info, loc.get("file"), loc.get("line")))
+                for loc in others
+            ]
+            more = issue.get("occurrences", 1) - len(others) - 1
+            lines += [
+                "Also at: " + ", ".join(places) + (f" and {more} more" if more > 0 else ""),
+                "",
+            ]
 
     if report.get("quick_wins"):
         lines += ["## Quick wins", ""] + [f"- {_inert(w)}" for w in report["quick_wins"]] + [""]
+
+    vulnerable = [d for d in report.get("dependencies", []) if d.get("vulnerabilities")]
+    if vulnerable:
+        lines += [
+            f"## Dependencies with advisories ({len(vulnerable)})",
+            "",
+            "| Package | Version | Scope | Advisories |",
+            "|---|---|---|---|",
+        ]
+        for dep in vulnerable:
+            advisories = ", ".join(_code(a) for a in dep["vulnerabilities"][:10])
+            lines.append(
+                f"| {_inert(dep.get('ecosystem'))}/{_inert(dep.get('name'))} "
+                f"| {_inert(dep.get('version'))} | {_inert(dep.get('scope'))} | {advisories} |"
+            )
+        lines.append("")
 
     deep = {
         n: cs
@@ -155,6 +203,18 @@ def to_markdown(report: dict[str, Any]) -> str:
                 f"| {s['origin']} | {s.get('expires') or '-'} |"
             )
     return "\n".join(lines) + "\n"
+
+
+def _history_lines(history: dict[str, Any] | None) -> list[str]:
+    if not history:
+        return []
+    since = str(history.get("previous_timestamp") or "")[:10]
+    line = f"**Trend:** {history['overall_score_delta']:+.1f} since {since}"
+    deltas = history.get("category_score_deltas") or {}
+    changed = [
+        f"{name.replace('_', ' ').title()} {delta:+.1f}" for name, delta in deltas.items() if delta
+    ]
+    return [line + (f" ({', '.join(changed)})" if changed else "") + "  "]
 
 
 # Text in a report comes from the analyzed repository (scanner messages, file names,
@@ -212,7 +272,7 @@ def to_summary(report: dict[str, Any], max_issues: int = 10) -> str:
             sev = issue["severity"]
             lines.append(
                 f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{_count(issue)} "
-                f"| {_inert(_location(issue)) or '-'} |"
+                f"| {_cell(_issue_location(report, issue)) or '-'} |"
             )
         if len(issues) > max_issues:
             lines += ["", f"…and {len(issues) - max_issues} more in the full report."]
@@ -321,6 +381,7 @@ def to_sarif(report: dict[str, Any]) -> str:
                 "name": rule_id.replace("/", "_").replace(":", "_"),
                 "shortDescription": {"text": issue["title"][:120]},
                 "help": {"text": issue.get("recommendation", "")},
+                **({"helpUri": docs} if (docs := help_url(issue.get("help_url"))) else {}),
                 "properties": {
                     "category": issue["category"],
                     "tags": [issue["category"], "security"]

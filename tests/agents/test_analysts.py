@@ -74,6 +74,25 @@ class TestScoringPrimitives:
         assert issue.occurrences == total and len(issue.locations) == MAX_SAMPLE_LOCATIONS
         assert f"{total} occurrences across {total} file(s)" in issue.description
 
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://docs.astral.sh/ruff/rules/f401", "https://docs.astral.sh/ruff/rules/f401"),
+            ("javascript:alert(1)", None),
+            (None, None),
+        ],
+    )
+    def test_aggregate_keeps_a_safe_rule_doc_url(self, url, expected):
+        finding = {"tool": "ruff", "rule": "F401", "message": "m", "file": "a.py", "url": url}
+        [issue] = aggregate(
+            [finding],
+            category=Category.CODE_QUALITY,
+            severity_of=lambda _f: Severity.LOW,
+            title_of=lambda f, n: f["rule"],
+            recommendation_of=lambda _f: "fix",
+        )
+        assert issue.help_url == expected and issue.to_dict()["help_url"] == expected
+
     def test_merge_dedupes(self):
         base = [_issue(title="A", file="a.py")]
         merged = merge_issues(

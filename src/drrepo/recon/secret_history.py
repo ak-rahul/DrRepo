@@ -30,7 +30,7 @@ from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.clone import git_env
-from drrepo.recon.limits import kill_tree, limited
+from drrepo.recon.limits import SandboxUnavailable, kill_tree, sandboxed
 from drrepo.recon.secrets import is_fixture_path, is_scannable, match_secret, secret_severity
 
 NAME = "secret_history"
@@ -50,6 +50,9 @@ def git_log_command(root: Path, commits: int) -> list[str]:
         "credential.helper=",
         "-c",
         "core.quotepath=off",
+        # Container mode runs git as another user than the clone's owner.
+        "-c",
+        "safe.directory=*",
         "-C",
         str(root),
         "log",
@@ -116,15 +119,16 @@ def scan_history(
         if sys.platform == "win32"
         else {"start_new_session": True}
     )
+    command = sandboxed(git_log_command(root, commits), config, root=root, cwd=root)
     process = subprocess.Popen(
-        limited(git_log_command(root, commits), config),
+        command.argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=git_env(),
+        env=git_env() if command.container is None else command.env,
         **group,
     )
     timed_out = threading.Event()
@@ -149,6 +153,7 @@ def scan_history(
         process.kill()
         process.wait()
         timer.cancel()
+        command.cleanup()  # a container outlives its killed CLI
     truncated = truncated or timed_out.is_set()
     findings = []
     for (path, rule), found in sorted(oldest.items()):
@@ -190,6 +195,8 @@ def collect_secret_history(
             timeout=float(config.collector_timeout_seconds),
             config=config,
         )
+    except SandboxUnavailable as e:
+        return CollectorResult.skipped(NAME, str(e))
     except OSError as e:
         logger.warning(f"git log failed: {e}")
         return CollectorResult(

@@ -252,15 +252,23 @@ class AnalysisService:
         return max(default // 4, min(default * 4, measured))
 
     def latest_report(self, repo: str) -> dict[str, Any] | None:
-        """Most recent report from this process for `repo` (URL or `owner/name`)."""
-        url = repo if ("://" in repo or "github.com" in repo) else f"https://github.com/{repo}"
-        key = RepoRef.parse(url).full_name.lower()
+        """Most recent report for `repo` (URL or `owner/name`): from this process,
+        else from the store, so a restart keeps it (see `ReportStore.latest_report`)."""
+        ref = RepoRef.parse(repo)
         with self._lock:
-            return self._reports.get(key)
+            report = self._reports.get(ref.full_name.lower())
+        if report is not None:
+            return report
+        try:
+            return self.store.latest_report(ref.html_url)
+        except (OSError, sqlite3.Error) as e:
+            logger.warning(f"Stored report not read ({type(e).__name__}: {e})")
+            return None
 
     def list_reports(self) -> list[dict[str, Any]]:
+        """Reports to reopen, newest first: this process's, then the store's."""
         with self._lock:
-            return [
+            listed = [
                 {
                     "repository": name,
                     "overall_score": r.get("overall_score"),
@@ -269,6 +277,17 @@ class AnalysisService:
                 }
                 for name, r in reversed(self._reports.items())
             ]
+        try:
+            stored = self.store.recent_reports(MAX_REPORTS_IN_MEMORY)
+        except (OSError, sqlite3.Error) as e:
+            logger.warning(f"Stored reports not listed ({type(e).__name__}: {e})")
+            stored = []
+        seen = {str(entry["repository"]).lower() for entry in listed}
+        for entry in stored:
+            if entry["repository"].lower() not in seen:
+                seen.add(entry["repository"].lower())
+                listed.append({**entry, "issue_counts": None})
+        return listed
 
     def breaker_state(self) -> dict[str, Any] | None:
         return self.breaker.get_state() if self.breaker else None

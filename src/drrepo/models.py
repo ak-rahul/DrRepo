@@ -16,11 +16,13 @@ from urllib.parse import urlparse
 
 # Version of the `Report.to_dict()` contract (report/report.schema.json).
 # Minor bump: a new optional field. Major bump: a removed, renamed, or retyped field.
-REPORT_SCHEMA_VERSION = "1.0"
+REPORT_SCHEMA_VERSION = "1.1"
 
 # ---------------------------------------------------------- repository ---
 
 _GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
+# `owner/repo` with no host: GitHub owners never contain a dot, hosts always do.
+_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,7 @@ class RepoRef:
     """A validated public GitHub repository reference.
 
     `parse()` accepts what people paste -- `https://github.com/o/r`, `.../o/r.git`,
-    `.../o/r/tree/main/sub`, `github.com/o/r` -- and rejects everything else. Only
+    `.../o/r/tree/main/sub`, `github.com/o/r`, `o/r` -- and rejects everything else. Only
     the normalized `clone_url` ever reaches `git`.
     """
 
@@ -53,6 +55,8 @@ class RepoRef:
         raw = (url or "").strip()
         if not raw:
             raise ValueError("Repository URL cannot be empty")
+        if _SHORTHAND_RE.match(raw):
+            raw = "github.com/" + raw
         if "://" not in raw:
             raw = "https://" + raw
         parsed = urlparse(raw)
@@ -214,6 +218,7 @@ class Issue:
     rule_id: str | None = None  # tool-specific check code, e.g. "B602" or "F821"
     locations: list[Location] = field(default_factory=list)
     occurrences: int = 1
+    help_url: str | None = None  # the rule's documentation, as the scanner reported it
 
     @property
     def file(self) -> str | None:
@@ -239,6 +244,7 @@ class Issue:
             "line": self.line,
             "locations": [loc.to_dict() for loc in self.locations],
             "occurrences": self.occurrences,
+            "help_url": self.help_url,
         }
 
 

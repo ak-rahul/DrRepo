@@ -15,6 +15,8 @@ import json
 import re
 from typing import Any
 
+from drrepo.report.links import help_url, issue_permalink
+
 SEVERITIES = ("critical", "high", "medium", "low")
 SEVERITY_ICON = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}
 DEPTH_ICON = {"deep": "🕵️", "lite": "🔎", "shallow": ""}
@@ -179,9 +181,16 @@ def provenance_rows(report: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
 
 
 def history_points(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Chart rows (one per recorded run) from score-history records, oldest first."""
+    """Chart rows (one per recorded run) from score-history records, oldest first:
+    the overall score and each category's (labelled; None where a run did not
+    assess it)."""
+    categories = list(dict.fromkeys(c for r in runs for c in r.get("category_scores") or {}))
     return [
-        {"run": r["timestamp"][:16].replace("T", " "), "overall": r["overall_score"]}
+        {
+            "run": r["timestamp"][:16].replace("T", " "),
+            "overall": r["overall_score"],
+            **{label(c): (r.get("category_scores") or {}).get(c) for c in categories},
+        }
         for r in runs
         if r.get("timestamp") and r.get("overall_score") is not None
     ]
@@ -192,6 +201,17 @@ def category_delta_rows(diff: dict[str, Any]) -> list[dict[str, Any]]:
         {"category": label(name), "base": c["base"], "head": c["head"], "change": c["delta"]}
         for name, c in diff.get("category_deltas", {}).items()
     ]
+
+
+def issue_links(issue: dict[str, Any], report: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """(label, checked URL) pairs for an issue: its line on GitHub at the analyzed
+    commit, and the rule's documentation."""
+    links = []
+    if report is not None and (url := issue_permalink(report, issue)):
+        links.append(("View on GitHub", url))
+    if docs := help_url(issue.get("help_url")):
+        links.append(("Rule docs", docs))
+    return links
 
 
 def is_agent_finding(issue: dict[str, Any]) -> bool:
@@ -213,3 +233,139 @@ def evidence_steps(issue: dict[str, Any], report: dict[str, Any]) -> list[dict[s
         if cited in json.dumps(step.get("tool_input", {}))
         or cited in str(step.get("observation", ""))
     ]
+
+
+# ------------------------------------------------------ comparing repositories ---
+
+
+def repo_names(a: dict[str, Any], b: dict[str, Any]) -> tuple[str, str]:
+    """Column names for two reports: their `owner/name`, kept distinct."""
+    first, second = (
+        str((r.get("repository") or {}).get("full_name") or (r.get("repository") or {}).get("name"))
+        for r in (a, b)
+    )
+    return (f"{first} (A)", f"{second} (B)") if first == second else (first, second)
+
+
+def _category_score(report: dict[str, Any], name: str) -> float | None:
+    cs = (report.get("category_scores") or {}).get(name)
+    if not cs or not cs.get("assessed", True):
+        return None
+    score = cs.get("score")
+    return float(score) if isinstance(score, int | float) else None
+
+
+def _difference(first: float | None, second: float | None) -> float | None:
+    return None if first is None or second is None else round(second - first, 1)
+
+
+def repo_compare_rows(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]:
+    """Overall and per-category scores side by side, with B minus A. A category one
+    report could not assess is None there, and so is its difference."""
+    name_a, name_b = repo_names(a, b)
+    rows = [
+        {
+            "category": "Overall",
+            name_a: a.get("overall_score"),
+            name_b: b.get("overall_score"),
+            "difference (B − A)": _difference(a.get("overall_score"), b.get("overall_score")),
+        }
+    ]
+    names = list(
+        dict.fromkeys([*(a.get("category_scores") or {}), *(b.get("category_scores") or {})])
+    )
+    for name in names:
+        first, second = _category_score(a, name), _category_score(b, name)
+        rows.append(
+            {
+                "category": label(name),
+                name_a: first,
+                name_b: second,
+                "difference (B − A)": _difference(first, second),
+            }
+        )
+    return rows
+
+
+def issue_count_rows(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]:
+    name_a, name_b = repo_names(a, b)
+    counts_a, counts_b = a.get("issue_counts") or {}, b.get("issue_counts") or {}
+    return [
+        {"severity": s, name_a: counts_a.get(s, 0), name_b: counts_b.get(s, 0)} for s in SEVERITIES
+    ]
+
+
+def _packages(report: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    return {(d["ecosystem"], d["name"]): d for d in report.get("dependencies", [])}
+
+
+def dependency_overlap(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Packages both repositories depend on (with each side's version and advisory
+    count), and how many each has alone."""
+    name_a, name_b = repo_names(a, b)
+    packages_a, packages_b = _packages(a), _packages(b)
+    shared = sorted(packages_a.keys() & packages_b.keys())
+    rows = [
+        {
+            "ecosystem": ecosystem,
+            "package": name,
+            f"{name_a} version": packages_a[(ecosystem, name)]["version"],
+            f"{name_b} version": packages_b[(ecosystem, name)]["version"],
+            "advisories": max(
+                len(packages_a[(ecosystem, name)].get("vulnerabilities", [])),
+                len(packages_b[(ecosystem, name)].get("vulnerabilities", [])),
+            ),
+        }
+        for ecosystem, name in shared
+    ]
+    rows.sort(key=lambda r: (-r["advisories"], r["ecosystem"], r["package"]))
+    return {
+        "shared": rows,
+        "only_a": len(packages_a.keys() - packages_b.keys()),
+        "only_b": len(packages_b.keys() - packages_a.keys()),
+    }
+
+
+def _rules(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Issues by `source/rule_id` (the SARIF rule id): count and worst severity."""
+    found: dict[str, dict[str, Any]] = {}
+    for issue in report.get("issues", []):
+        if not issue.get("rule_id"):
+            continue
+        rule = f"{issue.get('source', '')}/{issue['rule_id']}"
+        entry = found.setdefault(rule, {"occurrences": 0, "severity": issue["severity"]})
+        entry["occurrences"] += issue.get("occurrences", 1)
+        if SEVERITIES.index(issue["severity"]) < SEVERITIES.index(entry["severity"]):
+            entry["severity"] = issue["severity"]
+    return found
+
+
+def rule_overlap(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rules that fire in both repositories, worst first: shared weaknesses."""
+    name_a, name_b = repo_names(a, b)
+    rules_a, rules_b = _rules(a), _rules(b)
+    rows = [
+        {
+            "rule": rule,
+            "severity": min(
+                rules_a[rule]["severity"], rules_b[rule]["severity"], key=SEVERITIES.index
+            ),
+            name_a: rules_a[rule]["occurrences"],
+            name_b: rules_b[rule]["occurrences"],
+        }
+        for rule in rules_a.keys() & rules_b.keys()
+    ]
+    return sorted(rows, key=lambda r: (SEVERITIES.index(r["severity"]), r["rule"]))
+
+
+def history_overlay(
+    runs_a: list[dict[str, Any]], runs_b: list[dict[str, Any]], names: tuple[str, str]
+) -> list[dict[str, Any]]:
+    """Both repositories' overall scores on one time axis (None where a repository
+    has no run at that time), oldest first."""
+    rows: dict[str, dict[str, Any]] = {}
+    for runs, name in ((runs_a, names[0]), (runs_b, names[1])):
+        for point in history_points(runs):
+            rows.setdefault(point["run"], {"run": point["run"], names[0]: None, names[1]: None})
+            rows[point["run"]][name] = point["overall"]
+    return [rows[run] for run in sorted(rows)]

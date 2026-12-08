@@ -1,6 +1,6 @@
 """`drrepo` command-line interface.
 
-    drrepo audit <url> [--ref R] [--format json,md,sarif] [--fail-under N] ...
+    drrepo audit <url> [--ref R] [--format json,md,sarif] [--fail-under N] [--fail-on S] ...
     drrepo quick <url>                        fast deterministic audit (no LLM)
     drrepo diff  <url> <base> [head]          new, worse and fixed issues between commits
     drrepo ui          [--port 8501]          Streamlit web UI
@@ -11,11 +11,13 @@
     drrepo label       [reports/eval]          label agent findings for eval precision
     drrepo baseline    <url> [-o .drrepo.toml]         accept current findings as suppressions
     drrepo serve       [--port 8000]          local API: analysis jobs, history, health
+    drrepo history     <repo>                 recorded scores of a repository
+    drrepo config                             every setting, its value and where it came from
 
 `drrepo <url>` is shorthand for `drrepo audit <url>`; `analyze` is an alias of `audit`.
+A repository is a URL or `owner/repo`.
 
-Exit codes: 0 success, 1 runtime error, 2 usage/config error, 3 score below
---fail-under (audit, quick) or a regression against the baseline (eval).
+Exit codes: see EXIT_CODES (also printed by `drrepo --help`).
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,16 @@ from drrepo.untrusted import one_line
 from drrepo.version import __version__
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FAIL_UNDER = 0, 1, 2, 3
+EXIT_CODES = """exit codes:
+  0  success
+  1  runtime error (also: the repository could not be cloned for a gate;
+     `org`: some repositories failed)
+  2  usage or configuration error
+  3  a gate failed: --fail-under or --fail-on (audit, quick), --fail-on-new,
+     --max-score-drop or --fail-under (diff), a regression (eval)"""
+SEVERITY_LEVELS = ("critical", "high", "medium", "low")
+# Still accepted, no longer listed: `serve` replaced it.
+DEPRECATED_ALIASES = {"health-api": "serve"}
 SUBCOMMANDS = {
     "audit",
     "analyze",
@@ -49,11 +62,12 @@ SUBCOMMANDS = {
     "health",
     "doctor",
     "serve",
-    "health-api",
     "eval",
     "baseline",
     "org",
     "label",
+    "history",
+    "config",
 }
 
 
@@ -205,23 +219,45 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     elif not args.quiet:
         print_summary(report, top=args.top)
 
+    if args.open and "html" not in formats:
+        formats = (*formats, "html")
     if formats:
         paths = save_report(report, Path(args.output_dir), formats)
         print("Reports written: " + ", ".join(str(p) for p in paths), file=sys.stderr)
+        if args.open:
+            _open_in_browser(next(p for p in paths if p.suffix == ".html"))
 
-    if args.fail_under is not None and (reason := clone_failure(report)):
+    gated = args.fail_under is not None or args.fail_on is not None
+    if gated and (reason := clone_failure(report)):
         print(
-            f"error: the repository could not be cloned ({reason}); no score to gate on",
+            f"error: the repository could not be cloned ({reason}); nothing to gate on",
             file=sys.stderr,
         )
         return EXIT_ERROR
+    reasons = []
     if args.fail_under is not None and report.get("overall_score", 0) < args.fail_under:
-        print(
-            f"Score {report.get('overall_score')} is below --fail-under {args.fail_under}",
-            file=sys.stderr,
+        reasons.append(
+            f"Score {report.get('overall_score')} is below --fail-under {args.fail_under}"
         )
-        return EXIT_FAIL_UNDER
-    return EXIT_OK
+    if args.fail_on is not None and (count := issues_at_or_above(report, args.fail_on)):
+        reasons.append(f"{count} issue(s) at {args.fail_on} or above (--fail-on {args.fail_on})")
+    for reason in reasons:
+        print(reason, file=sys.stderr)
+    return EXIT_FAIL_UNDER if reasons else EXIT_OK
+
+
+def issues_at_or_above(report: dict[str, Any], severity: str) -> int:
+    """Unsuppressed issues at `severity` or worse (`report["issue_counts"]`)."""
+    worst_first = SEVERITY_LEVELS[: SEVERITY_LEVELS.index(severity) + 1]
+    counts = report.get("issue_counts") or {}
+    return sum(int(counts.get(level, 0)) for level in worst_first)
+
+
+def _open_in_browser(path: Path) -> None:
+    import webbrowser
+
+    if not webbrowser.open(path.resolve().as_uri()):
+        print(f"Could not open a browser; the report is at {path}", file=sys.stderr)
 
 
 def print_diff(diff: dict[str, Any], top: int = 10) -> None:
@@ -312,6 +348,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
     if args.headless:
         cmd.append("--server.headless=true")
     cmd += ["--browser.gatherUsageStats=false", *args.streamlit_args]
+    # After `--`, arguments go to the app's own sys.argv (streamlit_app.env_file()).
+    cmd += ["--", "--env-file", args.env_file]
     return subprocess.call(cmd)
 
 
@@ -346,14 +384,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "git",
         shutil.which("git") or "not on PATH (required for cloning)",
     )
-    from drrepo.recon.scanners import find_executable
-
-    install_hint = {"semgrep": "; install with `uv tool install semgrep` (Linux/macOS)"}
-    for tool in ("ruff", "bandit", "semgrep"):
-        path = find_executable(tool)
-        not_found = "not found (that signal will be skipped)" + install_hint.get(tool, "")
-        line(True if path else None, tool, path or not_found)
-
     from drrepo.agents.prompts import InstructionsError, validate_all
 
     try:
@@ -399,13 +429,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         line(False, "configuration", str(e))
         config = None
 
+    _doctor_scanners(line, config)
+
+    # Checked without creating anything: a run creates these when it needs them.
     for directory in ("reports", "logs"):
         dir_path = Path(directory)
-        try:
-            dir_path.mkdir(exist_ok=True)
+        if dir_path.is_dir():
             line(os.access(dir_path, os.W_OK), f"{directory}/ writable")
-        except OSError as e:
-            line(False, f"{directory}/ writable", str(e))
+        else:
+            parent = dir_path.resolve().parent
+            line(
+                os.access(parent, os.W_OK),
+                f"{directory}/ writable",
+                "does not exist yet; created on first use",
+            )
+    if config is not None:
+        _doctor_store(line, config)
 
     if config is not None and not args.offline:
         from drrepo.interfaces.health import check_all
@@ -422,6 +461,131 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_ERROR
 
 
+def cmd_history(args: argparse.Namespace) -> int:
+    """A repository's recorded runs, oldest first."""
+    from drrepo.models import RepoRef
+    from drrepo.report.store import open_store
+
+    try:
+        repo = RepoRef.parse(args.repo)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    runs = open_store(_load_config(args.env_file)).runs(repo.html_url)[-args.limit :]
+    if args.json:
+        print(json.dumps(runs, indent=2))
+        return EXIT_OK
+    if not runs:
+        print(f"No recorded runs for {repo.full_name}.")
+        return EXIT_OK
+    categories = list(dict.fromkeys(c for r in runs for c in r.get("category_scores") or {}))
+    heads = [c.replace("_", " ").title()[:13] for c in categories]
+    print(
+        f"{'When (UTC)':<17} {'Commit':<12} {'Overall':>7}  " + "  ".join(f"{h:>13}" for h in heads)
+    )
+    for run in runs:
+        scores = run.get("category_scores") or {}
+        cells = [
+            f"{scores[c]:>13.1f}" if isinstance(scores.get(c), int | float) else f"{'n/a':>13}"
+            for c in categories
+        ]
+        overall = run.get("overall_score")
+        print(
+            f"{str(run.get('timestamp', ''))[:16].replace('T', ' '):<17} "
+            f"{(run.get('commit_sha') or '?')[:12]:<12} "
+            f"{overall if overall is not None else 'n/a':>7}  " + "  ".join(cells)
+        )
+    return EXIT_OK
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Every setting with its value and the layer that set it; secrets are masked."""
+    from drrepo.config import SECRET_VARIABLES
+
+    config, sources = Config.from_env_with_sources(args.env_file or None)
+    rows = []
+    for field in dataclasses.fields(config):
+        value = getattr(config, field.name)
+        setting = field.name.upper()
+        if field.name in SECRET_VARIABLES:
+            setting = "/".join(SECRET_VARIABLES[field.name])
+            value = "***" if value else ""
+        elif isinstance(value, tuple):
+            value = ",".join(value)
+        rows.append({"setting": setting, "value": value, "source": sources[field.name]})
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return EXIT_OK
+    width = max(len(r["setting"]) for r in rows)
+    for row in rows:
+        print(f"{row['setting']:<{width}}  {row['value']!s:<30}  {row['source']}")
+    return EXIT_OK
+
+
+_INSTALL_HINT = {"semgrep": "; install with `uv tool install semgrep` (Linux/macOS)"}
+
+
+def _doctor_scanners(line: Callable[..., None], config: Config | None) -> None:
+    """Every tool in the report's provenance, where the run will use it."""
+    from drrepo.recon import limits
+    from drrepo.report.provenance import TOOLS, tool_version
+
+    scanners = [tool for tool in TOOLS if tool != "git"]
+    if config is None or config.scanner_isolation != "container":
+        from drrepo.recon.scanners import find_executable
+
+        for tool in scanners:
+            path = find_executable(tool)
+            not_found = "not found (that signal will be skipped)" + _INSTALL_HINT.get(tool, "")
+            line(True if path else None, tool, path or not_found)
+        if sys.platform.startswith("linux"):
+            prlimit = limits._prlimit()
+            line(
+                True if prlimit else None,
+                "prlimit",
+                prlimit or "not found (scanners run without resource caps)",
+            )
+        return
+    runtime, image = config.scanner_container_runtime, config.scanner_image
+    try:
+        path = limits.container_runtime(runtime, image)
+    except limits.SandboxUnavailable as e:
+        line(False, "scanner container", str(e))
+        return
+    line(True, "scanner container", f"{path}, image {image}")
+    smoke = limits.sandboxed(["ruff", "--version"], config, root=None, cwd=None)
+    try:
+        ran = subprocess.run(
+            smoke.argv,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=smoke.env,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        passed, detail = ran.returncode == 0, (ran.stdout or ran.stderr).strip()[:200]
+    except (OSError, subprocess.TimeoutExpired) as e:
+        passed, detail = False, str(e)
+    line(passed, "scanner container: offline smoke run", detail)
+    for tool in scanners:
+        version = tool_version(tool, config)
+        line(True if version else None, f"{tool} (in image)", version or "not found in the image")
+
+
+def _doctor_store(line: Callable[..., None], config: Config) -> None:
+    from drrepo.report.history import DEFAULT_HISTORY_PATH
+    from drrepo.report.store import DEFAULT_SQLITE_PATH
+
+    default = DEFAULT_SQLITE_PATH if config.store_backend == "sqlite" else DEFAULT_HISTORY_PATH
+    path = Path(config.store_path) if config.store_path else default
+    label = f"store ({config.store_backend})"
+    if not path.exists():
+        line(True, label, f"{path} (created on the first run)")
+    else:
+        line(os.access(path, os.R_OK | os.W_OK), label, str(path))
+
+
 def cmd_org(args: argparse.Namespace) -> int:
     """Audit an organization's (or user's) public repositories and write a leaderboard."""
     from drrepo.batch import (
@@ -432,11 +596,22 @@ def cmd_org(args: argparse.Namespace) -> int:
         list_repositories,
         run_batch,
     )
-    from drrepo.service import AnalysisService
+    from drrepo.report.suppressions import load_file as load_suppression_file
+    from drrepo.service import AnalysisService, save_report
 
     config = _load_config(args.env_file)
     if args.no_history:
         config = dataclasses.replace(config, enable_score_history=False)
+    report_formats = _parse_formats(args.report_formats, FORMATS)
+    if report_formats is None:
+        return EXIT_USAGE
+    if args.suppressions:
+        try:  # checked once here, not failing every repository later
+            load_suppression_file(Path(args.suppressions))
+        except SuppressionError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        config = dataclasses.replace(config, suppressions_file=args.suppressions)
     configure_logging(
         config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
     )
@@ -472,11 +647,17 @@ def cmd_org(args: argparse.Namespace) -> int:
     reports = [r.report for r in results if r.report]
     if reports:
         (output / f"{args.owner}.sarif").write_text(aggregate_sarif(reports), encoding="utf-8")
+    if report_formats:
+        for report in reports:
+            save_report(report, output / args.owner, report_formats)
+        print(f"Reports written to {output / args.owner}", file=sys.stderr)
     if not args.quiet:
         print(markdown)
     print(f"Leaderboard written: {stem.with_suffix('.md')}", file=sys.stderr)
-    failed = sum(r.report is None for r in results)
-    return EXIT_ERROR if failed == len(results) else EXIT_OK
+    failed = [r for r in results if r.report is None]
+    for result in failed:
+        print(f"failed: {result.url}: {one_line(result.error)}", file=sys.stderr)
+    return EXIT_ERROR if failed else EXIT_OK
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
@@ -660,7 +841,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="drrepo", description="Agentic health check for public GitHub repositories."
+        prog="drrepo",
+        description="Agentic health check for public GitHub repositories.",
+        epilog=EXIT_CODES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"drrepo {__version__}")
     common = argparse.ArgumentParser(add_help=False)
@@ -673,7 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def audit_arguments(p: argparse.ArgumentParser) -> None:
-        p.add_argument("repo_url", help="https://github.com/<owner>/<repo>")
+        p.add_argument("repo_url", help="https://github.com/<owner>/<repo> or owner/repo")
         p.add_argument(
             "-d", "--description", default="", help="context/focus for the investigators"
         )
@@ -701,6 +885,14 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--top", type=int, default=10, help="issues to list in the summary")
         p.add_argument(
             "--fail-under", type=float, help="exit 3 if the overall score is below this (for CI)"
+        )
+        p.add_argument(
+            "--fail-on",
+            choices=SEVERITY_LEVELS,
+            help="exit 3 if any unsuppressed issue is at this severity or above (for CI)",
+        )
+        p.add_argument(
+            "--open", action="store_true", help="write the HTML report and open it in a browser"
         )
         p.add_argument(
             "--no-history", action="store_true", help="don't record or compare score history"
@@ -770,6 +962,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_diff)
 
     p = sub.add_parser("ui", help="launch the Streamlit web UI")
+    p.add_argument("--env-file", default=".env", help="dotenv file the UI loads (default: .env)")
     p.add_argument("--port", type=int, default=8501)
     p.add_argument("--host", default="localhost")
     p.add_argument("--headless", action="store_true", help="don't open a browser")
@@ -796,6 +989,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-forks", action="store_true")
     p.add_argument("--include-archived", action="store_true")
     p.add_argument("-o", "--output-dir", default="reports", help="where to write the leaderboard")
+    p.add_argument(
+        "--report-formats",
+        default="",
+        help=f"also write each repository's report under <output-dir>/<owner>/ ({', '.join(FORMATS)})",
+    )
+    p.add_argument("--suppressions", help="suppression file (.drrepo.toml format) for every repo")
     p.add_argument("--no-history", action="store_true", help="don't record or compare history")
     p.add_argument("-q", "--quiet", action="store_true", help="no progress or leaderboard output")
     p.set_defaults(func=cmd_org)
@@ -848,19 +1047,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "serve",
-        aliases=["health-api"],
         parents=[common],
         help="local API (this machine only): analysis jobs, history and health endpoints",
     )
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("history", parents=[common], help="recorded scores of a repository")
+    p.add_argument("repo", help="https://github.com/<owner>/<repo> or owner/repo")
+    p.add_argument("--limit", type=int, default=20, help="newest runs to show")
+    p.add_argument("--json", action="store_true", help="print the run records as JSON")
+    p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser(
+        "config", parents=[common], help="every setting, its value and where it came from"
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_config)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
+    if argv and argv[0] in DEPRECATED_ALIASES:
+        replacement = DEPRECATED_ALIASES[argv[0]]
+        print(f"warning: `{argv[0]}` is deprecated; use `{replacement}`", file=sys.stderr)
+        argv[0] = replacement
+    elif argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "audit")  # `drrepo <url>` shorthand
     args = build_parser().parse_args(argv)
     if getattr(args, "log_file", None) == "":

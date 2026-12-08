@@ -197,7 +197,7 @@ def create_app(
         if report is None:
             raise HTTPException(
                 status_code=404,
-                detail="no stored report (full reports are kept with STORE_BACKEND=sqlite)",
+                detail="no stored report for this repository",
             )
         return report
 

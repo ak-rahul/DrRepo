@@ -202,3 +202,70 @@ def test_full_markdown_report_is_inert(report_dict):
     assert "\x1b" not in text and "\u202e" not in text
     assert "\n# Fake heading" not in text and r"\# Fake heading" in text
     assert "`a'b.py" in text  # a backtick can't close the code span
+
+
+def _linked_report(report_dict):
+    report = copy.deepcopy(report_dict)
+    report["repository"] = {**report["repository"], "commit_sha": "c" * 40}
+    shell = next(i for i in report["issues"] if i["title"].startswith("Shell"))
+    shell["help_url"] = "https://bandit.readthedocs.io/en/latest/b602.html"
+    return report, shell
+
+
+def test_markdown_links_locations_and_rule_docs(report_dict):
+    report, _ = _linked_report(report_dict)
+    md = to_markdown(report)
+    blob = f"https://github.com/octo/demo/blob/{'c' * 40}"
+    assert f"[`a.py:3`]({blob}/a.py#L3)" in md
+    assert f"Also at: [`b.py`]({blob}/b.py)" in md
+    assert "rule: [`B1`](https://bandit.readthedocs.io/en/latest/b602.html)" in md
+    assert f"[`a.py:3`]({blob}/a.py#L3)" in to_summary(report)
+
+
+def test_markdown_has_history_notes_and_advisories(report_dict):
+    report = copy.deepcopy(report_dict)
+    report["score_history"] = {
+        "overall_score_delta": -3.0,
+        "previous_timestamp": "2026-11-01T00:00:00+00:00",
+        "category_score_deltas": {"security": -5.0, "documentation": 0.0},
+    }
+    report["category_scores"]["security"]["notes"] = ["Deep investigation hit its cap."]
+    report["dependencies"] = [
+        {"ecosystem": "PyPI", "name": "requests", "version": "2.0", "scope": "runtime",
+         "vulnerabilities": ["GHSA-x"]},
+        {"ecosystem": "PyPI", "name": "rich", "version": "13", "scope": "runtime",
+         "vulnerabilities": []},
+    ]  # fmt: skip
+    md = to_markdown(report)
+    assert "**Trend:** -3.0 since 2026-11-01 (Security -5.0)" in md
+    assert "- Security: Deep investigation hit its cap." in md
+    assert "## Dependencies with advisories (1)" in md and "`GHSA-x`" in md
+    assert "rich" not in md.split("## Dependencies with advisories")[1]
+
+
+def test_unsafe_help_urls_and_unpinned_commits_are_not_linked(report_dict):
+    report = copy.deepcopy(report_dict)
+    shell = next(i for i in report["issues"] if i["title"].startswith("Shell"))
+    shell["help_url"] = "javascript:alert(1)"
+    md = to_markdown(report)
+    assert "javascript:" not in md and "/blob/" not in md  # no commit_sha: no permalinks
+    rules = json.loads(to_sarif(report))["runs"][0]["tool"]["driver"]["rules"]
+    assert all("helpUri" not in r for r in rules)
+
+
+def test_sarif_rules_carry_help_uri(report_dict):
+    report, _ = _linked_report(report_dict)
+    rules = json.loads(to_sarif(report))["runs"][0]["tool"]["driver"]["rules"]
+    bandit = next(r for r in rules if r["id"] == "bandit/B1")
+    assert bandit["helpUri"] == "https://bandit.readthedocs.io/en/latest/b602.html"
+
+
+def test_html_links_locations_and_docs(report_dict):
+    from drrepo.report.html import to_html
+
+    report, _ = _linked_report(report_dict)
+    html = to_html(report)
+    assert f'href="https://github.com/octo/demo/blob/{"c" * 40}/a.py#L3"' in html
+    assert f'href="https://github.com/octo/demo/blob/{"c" * 40}/b.py"' in html
+    assert 'href="https://bandit.readthedocs.io/en/latest/b602.html"' in html
+    validate(report)

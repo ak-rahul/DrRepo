@@ -34,8 +34,8 @@ from typing import Any
 from drrepo.config import Config
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
-from drrepo.recon.limits import limited, run_capped
-from drrepo.recon.scanners import find_executable
+from drrepo.recon.limits import SandboxUnavailable, run_capped, sandboxed
+from drrepo.recon.scanners import tool_command
 
 NAME = "infrastructure"
 
@@ -73,15 +73,25 @@ def is_dockerfile(name: str) -> bool:
 
 
 def _run_json(
-    argv: list[str], cwd: Path, timeout: int, config: Config | None = None
+    argv: list[str], cwd: Path, timeout: int, config: Config | None = None, *, root: Path
 ) -> tuple[Any | None, str | None]:
     """Run a linter that prints JSON; returns (parsed, error_reason). Non-zero exits are fine:
-    both tools exit non-zero when they find something."""
+    both tools exit non-zero when they find something. `root` is the clone (mounted
+    in container mode)."""
     try:
-        # Resource caps and process-group kill on timeout: recon/limits.py.
-        proc = run_capped(limited(argv, config or Config()), cwd=cwd, timeout=timeout)
+        # Isolation, resource caps and process-group kill on timeout: recon/limits.py.
+        command = sandboxed(argv, config or Config(), root=root, cwd=cwd)
+        proc = run_capped(
+            command.argv,
+            cwd=command.cwd,
+            timeout=timeout,
+            env=command.env,
+            cleanup=command.cleanup,
+        )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s"
+    except SandboxUnavailable as e:
+        return None, str(e)
     except OSError as e:
         return None, f"could not run: {e}"
     try:
@@ -93,11 +103,11 @@ def _run_json(
 def run_zizmor(
     root: Path, timeout: int, config: Config | None = None
 ) -> tuple[list[dict[str, Any]], str]:
-    exe = find_executable("zizmor")
+    exe = tool_command("zizmor", config or Config())
     if exe is None:
         return [], "skipped: zizmor not installed"
     argv = [exe, "--offline", "--no-config", "--no-ignores", "--format", "json", "--", str(root)]
-    parsed, error = _run_json(argv, cwd=root, timeout=timeout, config=config)
+    parsed, error = _run_json(argv, cwd=root, timeout=timeout, config=config, root=root)
     if error:
         return [], f"skipped: {error}"
     findings = []
@@ -139,14 +149,16 @@ def run_zizmor(
 def run_hadolint(
     root: Path, dockerfiles: list[Path], timeout: int, config: Config | None = None
 ) -> tuple[list[dict[str, Any]], str]:
-    exe = find_executable("hadolint")
+    exe = tool_command("hadolint", config or Config())
     if exe is None:
         return [], "skipped: hadolint not installed"
     findings = []
     # A neutral working directory: hadolint would otherwise pick up a repo's .hadolint.yaml.
     with tempfile.TemporaryDirectory(prefix="drrepo_hadolint_") as neutral:
         argv = [exe, "--no-fail", "--disable-ignore-pragma", "-f", "json", *map(str, dockerfiles)]
-        parsed, error = _run_json(argv, cwd=Path(neutral), timeout=timeout, config=config)
+        parsed, error = _run_json(
+            argv, cwd=Path(neutral), timeout=timeout, config=config, root=root
+        )
     if error:
         return [], f"skipped: {error}"
     for raw in parsed or []:

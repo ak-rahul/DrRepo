@@ -63,12 +63,12 @@ def test_llm_is_null_without_a_model_and_tools_are_listed():
 
 
 def test_missing_tool_version_is_null(monkeypatch):
-    provenance.tool_version.cache_clear()
+    provenance._host_tool_version.cache_clear()
     monkeypatch.setattr(provenance, "find_executable", lambda _t: None)
     try:
         assert provenance.tool_version("semgrep") is None
     finally:
-        provenance.tool_version.cache_clear()
+        provenance._host_tool_version.cache_clear()
 
 
 def test_eval_reports_what_changed():

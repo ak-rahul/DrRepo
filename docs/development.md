@@ -75,8 +75,6 @@ When to use it:
 
 **An investigator tool.** Add a `make_<x>_tools(...)` factory to `agents/tools.py`, register its family in `TOOL_FAMILIES`/`build_tools`, and list the family in the relevant analysts' `tool_families`. Treat every argument as hostile, and cap the output.
 
-**The GitHub Action.** `action.yml` is a composite action over the CLI. Its scripts read inputs through `env`, never `${{ }}` inline (template injection), and `tests/test_action.py` checks that inputs, outputs, formats and the example workflow agree. CI's `action` job runs it from the checkout on a pinned repository, and pre-commit lints it with zizmor and the actions schema.
-
 **An interface.** Call `AnalysisService`, never `Workflow` directly. The service owns the shared breaker, cache and client, builds a per-run `RunContext`, and records history.
 
 ## Releasing

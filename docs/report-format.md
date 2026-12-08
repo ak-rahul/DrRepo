@@ -6,7 +6,7 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
 
 ```jsonc
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "repository": {"name", "full_name", "url", "description", "language", "stars", "forks", "license",
                  "commit_sha",   // full SHA of the exact commit analyzed (null if the clone failed)
                  "ref"},         // requested branch/tag/SHA, else the default branch
@@ -64,9 +64,12 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "rule_id": "B602",           // tool-specific check id (null for some deterministic checks)
   "file": "app/run.py", "line": 12,       // first location (repo-relative)
   "locations": [{"file", "line"}],        // up to 100
-  "occurrences": 3
+  "occurrences": 3,
+  "help_url": "https://bandit.readthedocs.io/…"   // since 1.1: the rule's docs, as the scanner reported it (null if none)
 }
 ```
+
+**Links.** Renderers link each location to its line on GitHub at the analyzed commit (`<url>/blob/<commit_sha>/<path>#L<line>`) and each rule to its `help_url`. Both are built and checked in `report/links.py`: a permalink needs a `https://github.com/<owner>/<repo>` URL and a full 40-character SHA, the path is percent-encoded, and a `help_url` must be a plain `https://` URL without characters that could end a Markdown link or an HTML attribute. Anything else renders as plain text.
 
 ## Scoring
 
@@ -88,7 +91,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 - One `run` with driver `DrRepo`. Each distinct `source/rule_id` becomes a rule (e.g. `bandit/B602`, `osv.dev/GHSA-…`, `readme_analyzer`).
 - Each issue produces one result per location, with `uriBaseId: %SRCROOT%`. GitHub code scanning rejects a result without a location, so a repository-wide issue points at `README.md` line 1, and its message ends with "(repository-wide finding)".
-- `level`: critical/high → `error`, medium → `warning`, low → `note`. Rules carry `security-severity` (9.5/7.5/5.0/2.0) so GitHub can rank security alerts.
+- `level`: critical/high → `error`, medium → `warning`, low → `note`. Rules carry `security-severity` (9.5/7.5/5.0/2.0) so GitHub can rank security alerts, and `helpUri` when the issue has a checked `help_url`.
 
 ## Diff document
 
@@ -96,7 +99,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 ```jsonc
 {
-  "diff_schema_version": "1.0", "report_schema_version": "1.0",
+  "diff_schema_version": "1.0", "report_schema_version": "1.1",
   "repository": {"name", "full_name", "url"},
   "base": {"ref": "main", "commit_sha": "…", "overall_score": 81.0},
   "head": {"ref": "…", "commit_sha": "…", "overall_score": 76.5},
@@ -116,7 +119,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 ## HTML
 
-`--format html` writes `<name>.html`: one self-contained page (inline CSS, no scripts, light and dark themes, printable) with the score, categories with their summaries and notes, issues grouped by severity, suppressions, dependencies, the investigation plan and tool traces, collector status, provenance and token use. It needs no server and works offline. Repository text is HTML-escaped by the template engine, and a Content-Security-Policy in the page blocks scripts and remote loads, so a planted `<script>` or tracking image stays inert. The only links built from report data are the repository's GitHub URL and `osv.dev` advisory pages, each validated first. The web UI and the REST API (`/analyses/{id}/report?format=html`) offer the same file.
+`--format html` writes `<name>.html`: one self-contained page (inline CSS, no scripts, light and dark themes, printable) with the score, categories with their summaries and notes, issues grouped by severity, suppressions, dependencies, the investigation plan and tool traces, collector status, provenance and token use. It needs no server and works offline. Repository text is HTML-escaped by the template engine, and a Content-Security-Policy in the page blocks scripts and remote loads, so a planted `<script>` or tracking image stays inert. The only links built from report data are the repository's GitHub URL, permalinks to cited lines, rule documentation and `osv.dev` advisory pages, each validated first (see Links above). The web UI and the REST API (`/analyses/{id}/report?format=html`) offer the same file.
 
 ## CycloneDX 1.6 SBOM
 

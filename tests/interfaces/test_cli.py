@@ -356,3 +356,154 @@ def test_diff_with_a_failed_clone_is_an_error(fake_service, capsys):
     code = cli.main(["diff", "https://github.com/octo/demo", "main", "--log-file", ""])
     assert code == cli.EXIT_ERROR
     assert "head commit could not be analyzed" in capsys.readouterr().err
+
+
+def test_doctor_checks_every_provenance_tool_and_creates_nothing(monkeypatch, capsys, tmp_path):
+    from drrepo.report.provenance import TOOLS
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_load_config", lambda _e: Config())
+    monkeypatch.setattr("drrepo.recon.scanners.find_executable", lambda name: f"/bin/{name}")
+    cli.main(["doctor", "--offline"])
+    out = capsys.readouterr().out
+    for tool in TOOLS:
+        assert f"] {tool}" in out, tool
+    assert "store (json)" in out and "created on first use" in out
+    assert not (tmp_path / "reports").exists() and not (tmp_path / "logs").exists()
+
+
+def test_doctor_fails_when_container_mode_has_no_runtime(monkeypatch, capsys, tmp_path):
+    from drrepo.recon import limits
+
+    def unavailable(runtime, image):
+        raise limits.SandboxUnavailable("container runtime unavailable: docker not on PATH")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(scanner_isolation="container"))
+    monkeypatch.setattr(limits, "container_runtime", unavailable)
+    assert cli.main(["doctor", "--offline"]) == cli.EXIT_ERROR
+    assert "[FAIL] scanner container: container runtime unavailable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("level", "code"), [("critical", 0), ("high", 3), ("low", 3)])
+def test_fail_on_gates_on_unsuppressed_severity(fake_service, capsys, level, code):
+    argv = ["octo/demo", "--format", "", "-q", "--fail-on", level, "--log-file", ""]
+    assert cli.main(argv) == code
+    if code:
+        assert "1 issue(s) at" in capsys.readouterr().err
+
+
+def test_open_writes_html_and_opens_it(fake_service, tmp_path, monkeypatch):
+    import webbrowser
+
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", lambda uri: opened.append(uri) or True)
+    argv = ["octo/demo", "-o", str(tmp_path), "--format", "json", "-q", "--open", "--log-file", ""]
+    assert cli.main(argv) == 0
+    [html] = tmp_path.glob("*.html")
+    assert opened == [html.resolve().as_uri()]
+
+
+def test_history_prints_recorded_runs(monkeypatch, tmp_path, capsys):
+    from drrepo.report.store import JsonFileStore
+
+    store = JsonFileStore(tmp_path / "h.json")
+    report = dict(REPORT, repository={**REPORT["repository"], "commit_sha": "c" * 40})
+    store.record(report)
+    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(store_path=str(store.path)))
+    assert cli.main(["history", "octo/demo"]) == 0
+    out = capsys.readouterr().out
+    assert "cccccccccccc" in out and "42.0" in out and "Security" in out
+    assert cli.main(["history", "octo/other"]) == 0
+    assert "No recorded runs for octo/other" in capsys.readouterr().out
+    assert cli.main(["history", "octo/demo", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["overall_score"] == 42.0
+    assert cli.main(["history", "not a repo"]) == cli.EXIT_USAGE
+
+
+def test_config_shows_each_setting_and_its_source(monkeypatch, tmp_path, capsys):
+    env = tmp_path / ".env"
+    env.write_text("LOG_LEVEL=DEBUG\nGROQ_API_KEY=gsk_secret\n", encoding="utf-8")
+    for name in ("LOG_LEVEL", "GROQ_API_KEY", "MODEL_PROVIDER"):
+        monkeypatch.setenv(name, "x")  # so teardown also removes what the .env file sets
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("API_WORKERS", "3")
+    assert cli.main(["config", "--json", "--env-file", str(env)]) == 0
+    rows = {r["setting"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["LOG_LEVEL"] == {"setting": "LOG_LEVEL", "value": "DEBUG", "source": str(env)}
+    assert rows["API_WORKERS"]["source"] == "environment" and rows["API_WORKERS"]["value"] == 3
+    assert rows["GROQ_API_KEY"]["value"] == "***"
+    assert "gsk_secret" not in json.dumps(rows)
+    assert rows["CLONE_TIMEOUT_SECONDS"]["source"] == "defaults.toml"
+    assert rows["GH_TOKEN/GITHUB_TOKEN"]["source"] in ("not set", "environment")
+
+
+def test_ui_passes_the_env_file_to_the_app(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
+    assert cli.main(["ui", "--env-file", "prod.env"]) == 0
+    assert calls[0][-3:] == ["--", "--env-file", "prod.env"]
+
+    from drrepo.interfaces.streamlit_app import env_file
+
+    assert env_file(["--env-file", "prod.env"]) == "prod.env"
+    assert env_file([]) == ".env"
+
+
+def test_help_lists_exit_codes_and_hides_the_deprecated_alias(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    out = capsys.readouterr().out
+    assert "exit codes:" in out and "--fail-on" in out
+    assert "health-api" not in out
+
+
+def test_deprecated_alias_warns(monkeypatch, tmp_path, capsys):
+    import uvicorn
+
+    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(store_path=str(tmp_path / "h.json")))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: None)
+    assert cli.main(["health-api", "--log-file", ""]) == cli.EXIT_OK
+    assert "`health-api` is deprecated; use `serve`" in capsys.readouterr().err
+
+
+@pytest.fixture
+def org_batch(monkeypatch):
+    from drrepo import batch
+
+    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(groq_api_key=""))
+    monkeypatch.setattr(
+        batch,
+        "list_repositories",
+        lambda owner, config, **_k: ["https://github.com/octo/demo", "https://github.com/octo/bad"],
+    )
+    seen = {}
+
+    def run_batch(service, urls, **_k):
+        seen["config"] = service.config
+        return [batch.BatchResult(urls[0], report=REPORT), batch.BatchResult(urls[1], error="boom")]
+
+    monkeypatch.setattr(batch, "run_batch", run_batch)
+    monkeypatch.setattr("drrepo.service.AnalysisService", lambda config: MagicMock(config=config))
+    return seen
+
+
+def test_org_writes_reports_and_fails_on_a_partial_failure(org_batch, tmp_path, capsys):
+    rules = tmp_path / "rules.toml"
+    rules.write_text("", encoding="utf-8")
+    argv = [
+        "org", "octo", "-o", str(tmp_path), "-q", "--report-formats", "json",
+        "--suppressions", str(rules), "--log-file", "",
+    ]  # fmt: skip
+    assert cli.main(argv) == cli.EXIT_ERROR
+    assert "failed: https://github.com/octo/bad: boom" in capsys.readouterr().err
+    assert len(list((tmp_path / "octo").glob("octo__demo_*.json"))) == 1
+    assert org_batch["config"].suppressions_file == str(rules)
+
+
+def test_org_rejects_a_bad_suppressions_file(org_batch, tmp_path, capsys):
+    rules = tmp_path / "rules.toml"
+    rules.write_text("[[suppress]]\nrule = 1\n", encoding="utf-8")
+    argv = ["org", "octo", "-o", str(tmp_path), "--suppressions", str(rules), "--log-file", ""]
+    assert cli.main(argv) == cli.EXIT_USAGE
+    assert "config" not in org_batch

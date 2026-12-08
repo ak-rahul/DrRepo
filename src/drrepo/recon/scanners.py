@@ -31,7 +31,7 @@ from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.files import SKIP_DIRS, language_file_counts, relative_posix
-from drrepo.recon.limits import limited, run_capped
+from drrepo.recon.limits import SandboxUnavailable, run_capped, sandboxed
 from drrepo.recon.secrets import scan_secrets
 
 # Ruff runs `--isolated` (ignoring the analyzed repo's own config, which could
@@ -77,18 +77,35 @@ def find_executable(name: str) -> str | None:
     return shutil.which(name)
 
 
+def tool_command(name: str, config: Config) -> str | None:
+    """What to launch for scanner `name`: its host path, or, in container mode,
+    just the name (the image has it on PATH; the host needn't)."""
+    return name if config.scanner_isolation == "container" else find_executable(name)
+
+
 def _run(
     tool: str, args: list[str], cwd: Path, timeout: int, config: Config | None = None
 ) -> tuple[str | None, str | None]:
-    """Run a scanner under the resource caps (`recon/limits.py`); return (stdout, error_reason)."""
-    exe = find_executable(tool)
+    """Run a scanner under the configured isolation (`recon/limits.py`) with `cwd` as
+    the clone root; return (stdout, error_reason)."""
+    config = config or Config()
+    exe = tool_command(tool, config)
     if exe is None:
         return None, f"{tool} not installed"
     try:
+        command = sandboxed([exe, *args], config, root=cwd, cwd=cwd)
         # Scanners exit non-zero when they find something; that is not an error.
-        proc = run_capped(limited([exe, *args], config or Config()), cwd=cwd, timeout=timeout)
+        proc = run_capped(
+            command.argv,
+            cwd=command.cwd,
+            timeout=timeout,
+            env=command.env,
+            cleanup=command.cleanup,
+        )
     except subprocess.TimeoutExpired:
         return None, f"{tool} timed out after {timeout}s"
+    except SandboxUnavailable as e:
+        return None, str(e)
     except OSError as e:
         return None, f"{tool} could not run: {e}"
     return proc.stdout, None

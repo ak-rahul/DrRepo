@@ -8,7 +8,6 @@ Run each one from the repository root after `uv sync`. They read `.env` the same
 | [compare_repositories.py](compare_repositories.py) | Ranking several repositories with one shared `AnalysisService` (shared circuit breaker and dependency cache, per-run token budget) |
 | [policy_gate.py](policy_gate.py) | A CI gate with a custom policy (overall score, per-category floor, blocking issues) that writes SARIF and emits GitHub annotations |
 | [custom_collector.py](custom_collector.py) | Extending the pipeline with a new recon collector and an analyst that scores its output |
-| [github-workflow.yml](github-workflow.yml) | A drop-in workflow using the DrRepo action: score gate, SARIF upload, SBOM, and a pull request summary comment |
 
 ```bash
 uv run python examples/basic_usage.py https://github.com/pallets/itsdangerous --shallow

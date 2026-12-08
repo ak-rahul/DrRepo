@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -51,13 +52,13 @@ from drrepo.service import AnalysisService
 from drrepo.version import __version__
 
 ISSUES_PER_PAGE = 50
-MODES = ("Audit a commit", "Compare two commits")
+MODES = ("Audit a commit", "Compare two commits", "Compare two repositories")
 
 
 @dataclass
 class AnalysisJob:
     repo_url: str
-    kind: str = "audit"  # audit | compare
+    kind: str = "audit"  # audit | compare | repos
     started_at: float = field(default_factory=time.time)
     messages: list[str] = field(default_factory=list)
     status: str = "running"  # running | done | error
@@ -65,9 +66,17 @@ class AnalysisJob:
     error: str | None = None
 
 
+def env_file(argv: list[str] | None = None) -> str:
+    """The dotenv file `drrepo ui --env-file` passes to the script (after `--`)."""
+    args = sys.argv[1:] if argv is None else argv
+    if "--env-file" in args[:-1]:
+        return args[args.index("--env-file") + 1]
+    return ".env"
+
+
 @st.cache_resource
 def get_service() -> AnalysisService:
-    config = Config.from_env()
+    config = Config.from_env(env_file() or None)
     configure_logging(config.log_level, fmt=config.log_format)
     return AnalysisService(config)
 
@@ -113,6 +122,42 @@ def start_compare_job(
             repo_url, base, head, description, deep=deep, progress=progress
         ),
     )
+    return job
+
+
+def start_repos_job(
+    service: AnalysisService,
+    url_a: str,
+    url_b: str,
+    description: str,
+    deep: bool,
+    reuse: bool,
+) -> AnalysisJob:
+    """Audit two repositories one after the other on the shared service. With
+    `reuse`, a repository's latest report (this server's or the store's) is used
+    instead of a new run. The result is `{"repositories": [report_a, report_b]}`."""
+    job = AnalysisJob(repo_url=f"{url_a} and {url_b}", kind="repos")
+
+    def work(progress: Callable[[str], None]) -> dict[str, Any]:
+        def tagged(tag: str) -> Callable[[str], None]:
+            return lambda message: progress(f"[{tag}] {message}")
+
+        reports = []
+        for tag, url in (("A", url_a), ("B", url_b)):
+            report = service.latest_report(url) if reuse else None
+            if report is None:
+                report = service.analyze(
+                    url,
+                    description,
+                    deep=deep,
+                    progress=tagged(tag),
+                )
+            else:
+                progress(f"[{tag}] Reused the latest report of {RepoRef.parse(url).full_name}")
+            reports.append(report)
+        return {"repositories": reports}
+
+    _run_job(job, work)
     return job
 
 
@@ -193,7 +238,7 @@ def render_progress() -> None:
             st.rerun()
         return
     elapsed = int(time.time() - job.started_at)
-    verb = "Comparing" if getattr(job, "kind", "audit") == "compare" else "Analyzing"
+    verb = "Comparing" if getattr(job, "kind", "audit") in ("compare", "repos") else "Analyzing"
     with st.status(f"{verb} {job.repo_url} — {elapsed}s", expanded=True):
         for message in job.messages[-12:]:
             st.write(ui.escape_markdown(message))
@@ -223,6 +268,10 @@ def render_issue(
         if extra:
             also = ", ".join(f"{loc['file']}:{loc.get('line')}" for loc in extra[:10])
             st.caption("Also at: " + ui.escape_markdown(also))
+        links = ui.issue_links(issue, report)
+        if links:
+            for col, (text, url) in zip(st.columns(len(links) + 2), links, strict=False):
+                col.link_button(text, url)
         steps = ui.evidence_steps(issue, report) if report else []
         if steps:
             st.markdown("**What the agent read before reporting this**")
@@ -385,15 +434,23 @@ def render_details_tab(result: dict[str, Any]) -> None:
         st.json(result, expanded=False)
 
 
-def render_trend(service: AnalysisService, repo: dict[str, Any]) -> None:
+def _runs(service: AnalysisService, repo: dict[str, Any]) -> list[dict[str, Any]]:
     try:
-        runs = service.store.runs(repo_key(repo))
+        return service.store.runs(repo_key(repo))
     except (OSError, sqlite3.Error):  # history is a convenience; the report still renders
-        runs = []
-    points = ui.history_points(runs)
-    if len(points) >= 2:
-        st.markdown("#### Score over time")
-        st.line_chart(points, x="run", y="overall", height=200)
+        return []
+
+
+def render_trend(service: AnalysisService, repo: dict[str, Any], key: str = "report") -> None:
+    points = ui.history_points(_runs(service, repo))
+    if len(points) < 2:
+        return
+    st.markdown("#### Score over time")
+    categories = [column for column in points[0] if column not in ("run", "overall")]
+    by_category = bool(categories) and st.toggle(
+        "Per category", key=f"{key}-trend-categories", help="One line per category"
+    )
+    st.line_chart(points, x="run", y=categories if by_category else "overall", height=220)
 
 
 def render_downloads(result: dict[str, Any], key: str) -> None:
@@ -465,7 +522,7 @@ def render_report(
                 help="Not assessable for this repository; excluded from the overall score.",
             )
     if service is not None:
-        render_trend(service, repo)
+        render_trend(service, repo, key)
 
     suppressed = result.get("suppressed", [])
     names = ["Summary", "Issues", "Dependencies", "How it investigated", "Details"]
@@ -581,12 +638,66 @@ def render_diff(diff: dict[str, Any], service: AnalysisService) -> None:
         render_report(diff["head_report"], service, key="head")
 
 
+# ----------------------------------------------------------- repo compare ---
+
+
+def render_repo_compare(result: dict[str, Any], service: AnalysisService) -> None:
+    a, b = result["repositories"]
+    names = ui.repo_names(a, b)
+    st.markdown(f"## {ui.escape_markdown(names[0])} vs {ui.escape_markdown(names[1])}")
+    columns = st.columns(2)
+    for col, report, name in zip(columns, (a, b), names, strict=True):
+        score = report.get("overall_score")
+        col.metric(
+            ui.escape_markdown(name),
+            f"{score:.0f}/100 ({grade(score)})" if score is not None else "n/a",
+        )
+    st.dataframe(ui.repo_compare_rows(a, b), hide_index=True, width="stretch")
+    st.caption("`None`: the category could not be assessed for that repository.")
+
+    st.markdown("#### Issues by severity")
+    st.dataframe(ui.issue_count_rows(a, b), hide_index=True, width="stretch")
+
+    rules = ui.rule_overlap(a, b)
+    st.markdown("#### Rules that fire in both")
+    if rules:
+        st.dataframe(rules, hide_index=True, width="stretch")
+    else:
+        st.caption("No rule fires in both repositories.")
+
+    overlap = ui.dependency_overlap(a, b)
+    st.markdown("#### Shared dependencies")
+    st.caption(
+        f"{len(overlap['shared'])} shared; {overlap['only_a']} only in A, "
+        f"{overlap['only_b']} only in B."
+    )
+    if overlap["shared"]:
+        st.dataframe(overlap["shared"], hide_index=True, width="stretch")
+
+    history = ui.history_overlay(
+        _runs(service, a.get("repository", {})), _runs(service, b.get("repository", {})), names
+    )
+    if len(history) >= 2:
+        st.markdown("#### Score over time")
+        st.line_chart(history, x="run", y=list(names), height=220)
+
+    st.markdown("---")
+    tab_a, tab_b = st.tabs([f"A: {names[0]}", f"B: {names[1]}"])
+    with tab_a:
+        render_report(a, service, key="repo-a")
+    with tab_b:
+        render_report(b, service, key="repo-b")
+
+
 # ------------------------------------------------------------------- main ---
 
 
 def render_form(service: AnalysisService, deep: bool, running: bool) -> None:
     missing = service.config.validate_for_llm()
     mode = st.radio("Mode", MODES, horizontal=True, label_visibility="collapsed")
+    if mode == MODES[2]:
+        render_repos_form(service, deep, running)
+        return
     comparing = mode == MODES[1]
     with st.form("analyze"):
         repo_url = st.text_input(
@@ -635,6 +746,42 @@ def render_form(service: AnalysisService, deep: bool, running: bool) -> None:
     st.rerun()
 
 
+def render_repos_form(service: AnalysisService, deep: bool, running: bool) -> None:
+    recent = [r["repository"] for r in service.list_reports()]
+    with st.form("compare-repos"):
+        c1, c2 = st.columns(2)
+        url_a = c1.text_input("Repository A", placeholder="https://github.com/owner/repo")
+        url_b = c2.text_input("Repository B", placeholder="https://github.com/owner/other")
+        if recent:
+            st.caption("Recently analyzed: " + ", ".join(ui.escape_markdown(r) for r in recent))
+        reuse = st.checkbox(
+            "Reuse the latest report when there is one",
+            value=True,
+            help="Off: both repositories are analyzed again.",
+        )
+        description = st.text_area("Context for the investigators (optional)", height=80)
+        submitted = st.form_submit_button(
+            "Compare", type="primary", width="stretch", disabled=running
+        )
+    if not submitted:
+        return
+    try:
+        repo_a, repo_b = RepoRef.parse(url_a), RepoRef.parse(url_b)
+    except ValueError as e:
+        st.error(str(e))
+        return
+    if repo_a.full_name.lower() == repo_b.full_name.lower():
+        st.error("Pick two different repositories (Compare two commits compares one).")
+        return
+    use_llm = deep and not service.config.validate_for_llm()
+    st.session_state["job"] = start_repos_job(
+        service, repo_a.html_url, repo_b.html_url, description, use_llm, reuse
+    )
+    st.session_state["job_shown"] = False
+    st.session_state["view"] = None
+    st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="DrRepo", page_icon="🩺", layout="wide")
     service = get_service()
@@ -665,7 +812,9 @@ def main() -> None:
     if job is not None and job.status == "error":
         st.error(f"Analysis failed: {job.error}")
     if job is not None and job.status == "done" and job.result:
-        if "diff_schema_version" in job.result:
+        if "repositories" in job.result:
+            render_repo_compare(job.result, service)
+        elif "diff_schema_version" in job.result:
             render_diff(job.result, service)
         else:
             render_report(job.result, service)

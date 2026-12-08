@@ -30,6 +30,7 @@ from drrepo.errors import ConfigurationError
 
 SUPPORTED_PROVIDERS = ("groq", "openai", "anthropic", "ollama")
 STORE_BACKENDS = ("json", "sqlite")
+SCANNER_ISOLATIONS = ("process", "container")
 # Used when MODEL_NAME is unset. Override any of them with MODEL_NAME / MODEL_NAME_<ROLE>.
 DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
@@ -51,12 +52,15 @@ _SECRETS = {
     "anthropic_api_key": ("ANTHROPIC_API_KEY",),
     "github_token": ("GH_TOKEN", "GITHUB_TOKEN"),
 }
+# Secret field -> the variables it reads, for display (`drrepo config`).
+SECRET_VARIABLES = dict(_SECRETS)
 # Values normalized after reading, so `MODEL_PROVIDER=OpenAI` works.
 _NORMALIZE = {
     "model_provider": str.lower,
     "log_level": str.upper,
     "log_format": str.lower,
     "store_backend": str.lower,
+    "scanner_isolation": str.lower,
 }
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -197,6 +201,10 @@ class Config:
     scanner_file_size_mb: int = _default("scanner_file_size_mb")
     scanner_memory_mb: int = _default("scanner_memory_mb")
     collector_timeout_seconds: int = _default("collector_timeout_seconds")
+    scanner_isolation: str = _default("scanner_isolation")
+    scanner_container_runtime: str = _default("scanner_container_runtime")
+    scanner_image: str = _default("scanner_image")
+    scanner_network_tools: tuple[str, ...] = _default("scanner_network_tools")
 
     # [collectors]
     enable_semgrep: bool = _default("enable_semgrep")
@@ -270,6 +278,11 @@ class Config:
             problems.append(
                 f"STORE_BACKEND={self.store_backend!r} is not one of {', '.join(STORE_BACKENDS)}"
             )
+        if self.scanner_isolation not in SCANNER_ISOLATIONS:
+            problems.append(
+                f"SCANNER_ISOLATION={self.scanner_isolation!r} is not one of "
+                f"{', '.join(SCANNER_ISOLATIONS)}"
+            )
         if self.log_format not in ("text", "json"):
             problems.append(f"LOG_FORMAT={self.log_format!r} is not text or json")
         if self.log_level not in LOG_LEVELS:
@@ -297,28 +310,53 @@ class Config:
             ConfigurationError: a variable is set but can't be parsed, or its
                 value is out of range (see `__post_init__`).
         """
-        from dotenv import load_dotenv
+        return cls.from_env_with_sources(env_file)[0]
 
+    @classmethod
+    def from_env_with_sources(cls, env_file: str | None = ".env") -> tuple[Config, dict[str, str]]:
+        """`from_env()`, plus which layer set each field: `environment`, the
+        `.env.local` or `.env` file's name, `[providers.<name>]`, or `defaults.toml`
+        (for `drrepo config`)."""
+        from dotenv import dotenv_values, load_dotenv
+
+        already = set(os.environ)
+        files: list[tuple[str, set[str]]] = []
         if env_file:
             # `.env.local` (machine-specific secrets, never committed) wins over `.env`;
             # real environment variables win over both (load_dotenv never overrides).
             local = Path(env_file).with_name(Path(env_file).name + ".local")
-            if local.is_file():
-                load_dotenv(local)
-            load_dotenv(env_file)
+            for path in (local, Path(env_file)):
+                if path.is_file():
+                    files.append((str(path), set(dotenv_values(path))))
+                    load_dotenv(path)
 
         provider = _env_str("MODEL_PROVIDER", _DEFAULTS["model_provider"]).lower()
-        defaults = {**_DEFAULTS, **_PROVIDER_DEFAULTS.get(provider, {})}
+        provider_table = _PROVIDER_DEFAULTS.get(provider, {})
+        defaults = {**_DEFAULTS, **provider_table}
+
+        def source(names: tuple[str, ...], field_name: str) -> str:
+            present = [name for name in names if os.environ.get(name, "").strip()]
+            if not present:
+                if field_name in _SECRETS:
+                    return "not set"
+                return f"[providers.{provider}]" if field_name in provider_table else DEFAULTS_FILE
+            if present[0] in already:
+                return "environment"
+            return next((path for path, keys in files if present[0] in keys), "environment")
+
         values: dict[str, Any] = {}
+        sources: dict[str, str] = {}
         for f in fields(cls):
             if f.name in _SECRETS:
                 values[f.name] = next(
                     (v for name in _SECRETS[f.name] if (v := _env_str(name, ""))), ""
                 )
+                sources[f.name] = source(_SECRETS[f.name], f.name)
                 continue
             value = _env_value(f.name.upper(), defaults[f.name])
             values[f.name] = _NORMALIZE[f.name](value) if f.name in _NORMALIZE else value
-        return cls(**values)
+            sources[f.name] = source((f.name.upper(),), f.name)
+        return cls(**values), sources
 
     def model_for(self, role: str | None = None) -> str:
         """The model for `role` (one of LLM_ROLES), else MODEL_NAME, else the provider default."""

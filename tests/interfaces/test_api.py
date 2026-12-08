@@ -150,13 +150,14 @@ def test_unfinished_jobs_resume_after_a_restart(tmp_path, report_dict):  # noqa:
     assert store.job(stale["id"])["status"] == DONE
 
 
-def test_json_store_keeps_jobs_in_memory_and_no_reports(tmp_path, report_dict):  # noqa: F811
+def test_json_store_keeps_jobs_in_memory_and_the_latest_report(tmp_path, report_dict):  # noqa: F811
     store = JsonFileStore(tmp_path / "history.json")
     api, _, _ = _client(tmp_path, report_dict, store=store)
     with api:
         job_id = api.post("/analyses", json={"repo_url": URL}).json()["id"]
         assert _wait(api, job_id)["status"] == DONE
-        assert api.get("/repos/octo/demo/report").status_code == 404
+        assert api.get("/repos/octo/demo/report").status_code == 200
+        assert api.get("/repos/octo/other/report").status_code == 404
         assert len(api.get("/repos/octo/demo/history").json()) == 1
 
 

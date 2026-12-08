@@ -34,6 +34,7 @@ from drrepo.models import (
     Severity,
     occurrence_suffix,
 )
+from drrepo.report.links import help_url
 from drrepo.untrusted import fence, sanitize
 
 Recon = dict[str, CollectorResult]  # collector name -> result
@@ -116,6 +117,7 @@ def aggregate(
                     if f.get("file")
                 ],
                 occurrences=len(items),
+                help_url=help_url(first.get("url")),
             )
         )
     return sort_issues(issues)

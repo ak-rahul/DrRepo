@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from drrepo.models import CollectorResult, CollectorStatus
+from drrepo.recon.limits import CONTAINER_ROOT
 from drrepo.recon.readme import MAX_README_CHARS
 
 # ------------------------------------------------------------ helpers ---
@@ -67,8 +68,11 @@ def relative_posix(path: str | Path, root: str | Path) -> str:
 
     Scanners emit absolute paths (ruff) or `./`-prefixed ones (bandit). Reports,
     SARIF, and the LLM must all see stable repo-relative paths instead of a
-    temp directory that no longer exists after the run.
+    temp directory that no longer exists after the run. A path under the
+    container mount (`limits.CONTAINER_ROOT`, scanner container mode) is
+    relative to that mount.
     """
+    text = Path(path).as_posix()
     p = Path(path)
     root_path = Path(root).resolve()
     if not p.is_absolute():
@@ -76,7 +80,9 @@ def relative_posix(path: str | Path, root: str | Path) -> str:
     try:
         return p.resolve().relative_to(root_path).as_posix()
     except (ValueError, OSError):
-        return Path(path).as_posix()
+        if text.startswith(f"{CONTAINER_ROOT}/"):
+            return text.removeprefix(f"{CONTAINER_ROOT}/")
+        return text
 
 
 def remove_tree(path: Path) -> None:

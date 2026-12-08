@@ -113,6 +113,8 @@ def test_report_issue_counts():
         "http://www.github.com/octo/demo",
         "github.com/octo/demo",
         "  https://github.com/octo/demo  ",
+        "octo/demo",
+        "octo/demo.git",
     ],
 )
 def test_accepts_common_forms(url):
@@ -130,6 +132,10 @@ def test_accepts_common_forms(url):
         "https://github.com/-bad/demo",
         "https://github.com/octo/..",
         "https://github.com.evil.com/octo/demo",
+        "evil.com/octo",  # a host, not an owner
+        "octo/demo/extra",
+        "-bad/demo",
+        "octo",
     ],
 )
 def test_rejects_invalid(url):

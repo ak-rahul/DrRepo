@@ -115,10 +115,8 @@ def _recommendation(finding: dict[str, Any]) -> str:
             "Revoke and rotate the credential now, move it to an environment variable or secret "
             "store, and purge it from git history (e.g. git filter-repo)."
         )
-    url = finding.get("url")
-    return f"Review each {finding.get('tool')} {finding.get('rule')} hit and fix or justify it" + (
-        f" (see {url})." if url else "."
-    )
+    # The rule's documentation is `Issue.help_url`, linked by every renderer.
+    return f"Review each {finding.get('tool')} {finding.get('rule')} hit and fix or justify it."
 
 
 class SecurityAnalyst(Analyst):

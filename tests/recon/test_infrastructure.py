@@ -1,5 +1,7 @@
 """CI workflow and Dockerfile audits (zizmor, hadolint, root-user check)."""
 
+import json
+
 import pytest
 
 from drrepo.agents.analysts.maintainability import MaintainabilityAnalyst
@@ -109,7 +111,7 @@ def test_repo_without_workflows_or_dockerfiles(make_repo):
 
 
 def test_missing_tool_is_skipped_not_fatal(make_repo, monkeypatch):
-    monkeypatch.setattr(infrastructure, "find_executable", lambda _name: None)
+    monkeypatch.setattr(infrastructure, "tool_command", lambda _name, _config: None)
     root = make_repo(
         {".github/workflows/ci.yml": DANGEROUS_WORKFLOW, "Dockerfile": ROOT_DOCKERFILE}
     )
@@ -153,3 +155,81 @@ def test_analysts_route_findings_by_category():
     assert security.score < 100
     maintainability = MaintainabilityAnalyst().assess(recon)
     assert "hadolint" in {i.source for i in maintainability.issues}
+
+
+def _fake_run(monkeypatch, stdout):
+    from types import SimpleNamespace
+
+    seen = []
+
+    def run_capped(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return SimpleNamespace(stdout=stdout, stderr="", returncode=1)
+
+    monkeypatch.setattr(infrastructure, "tool_command", lambda name, _config: f"/bin/{name}")
+    monkeypatch.setattr(infrastructure, "run_capped", run_capped)
+    return seen
+
+
+ZIZMOR_OUTPUT = """[
+  {"ident": "template-injection", "desc": "code injection via template expansion",
+   "url": "https://docs.zizmor.sh/audits/#template-injection",
+   "determinations": {"severity": "High", "confidence": "High"},
+   "locations": [
+     {"symbolic": {"kind": "Related", "key": {"Local": {"verbatim_path": "x"}}},
+      "concrete": {"location": {"start_point": {"row": 0}}}},
+     {"symbolic": {"kind": "Primary", "annotation": "may expand into attacker-controllable code",
+                   "key": {"Local": {"verbatim_path": "/repo/.github/workflows/pr.yml"}}},
+      "concrete": {"location": {"start_point": {"row": 9}}}}]},
+  {"ident": "artipacked", "desc": "credential persistence",
+   "determinations": {"severity": "Medium", "confidence": "Low"},
+   "locations": [{"symbolic": {"kind": "Primary", "key": {"Local": {"verbatim_path": ".github/workflows/pr.yml"}}},
+                  "concrete": {"location": {"start_point": {"row": 6}}}}]}
+]"""
+
+
+def test_zizmor_output_is_parsed(monkeypatch, tmp_path):
+    seen = _fake_run(monkeypatch, ZIZMOR_OUTPUT)
+    findings, status = infrastructure.run_zizmor(tmp_path, timeout=30)
+    assert status == "ok"
+    injection, artipacked = findings
+    assert injection["rule"] == "template-injection" and injection["severity"] == "high"
+    assert injection["file"] == ".github/workflows/pr.yml"  # container path mapped back
+    assert injection["line"] == 10  # zizmor rows are 0-based
+    assert injection["message"].endswith(": may expand into attacker-controllable code")
+    assert injection["url"] == "https://docs.zizmor.sh/audits/#template-injection"
+    # Not in the exploitable set, and low confidence: two levels down.
+    assert artipacked["severity"] == "low"
+    argv, _ = seen[0]
+    assert "--offline" in argv and "--no-config" in argv
+
+
+def test_hadolint_output_is_parsed_and_filtered(monkeypatch, tmp_path):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python\n", encoding="utf-8")
+    output = json.dumps(
+        [
+            {"code": code, "level": level, "message": message, "file": str(dockerfile), "line": n}
+            for code, level, message, n in [
+                ("DL3002", "warning", "Last USER should not be root", 4),
+                ("DL3008", "warning", "Pin versions in apt get install", 2),
+                ("DL3059", "info", "Multiple consecutive RUN", 3),
+                ("SC2086", "error", "Double quote", 5),
+            ]
+        ]
+    )
+    _fake_run(monkeypatch, output)
+    findings, status = infrastructure.run_hadolint(tmp_path, [dockerfile], timeout=30)
+    assert status == "ok"
+    by_rule = {f["rule"]: f for f in findings}
+    assert set(by_rule) == {"DL3002", "DL3008", "SC2086"}  # info-level dropped
+    assert by_rule["DL3002"]["severity"] == "medium" and by_rule["DL3002"]["category"] == "security"
+    assert by_rule["DL3008"]["category"] == "maintainability"
+    assert by_rule["DL3008"]["url"].endswith("/DL3008") and by_rule["SC2086"]["url"] is None
+    assert by_rule["DL3002"]["file"] == "Dockerfile"
+
+
+def test_unparseable_linter_output_is_a_skip(monkeypatch, tmp_path):
+    _fake_run(monkeypatch, "not json")
+    findings, status = infrastructure.run_zizmor(tmp_path, timeout=30)
+    assert findings == [] and status.startswith("skipped: unparseable output")

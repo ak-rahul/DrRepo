@@ -3,8 +3,9 @@
 Two implementations behind one protocol, chosen by `STORE_BACKEND`:
 
 - `JsonFileStore` (`json`, the default): today's `reports/history.json`, scores
-  only, 20 runs per repository, for a single host. API jobs live in memory and
-  are lost on restart.
+  only, 20 runs per repository, for a single host, plus the latest full report
+  of the 20 most recently analyzed repositories in `reports/latest/`. API jobs
+  live in memory and are lost on restart.
 - `SQLiteStore` (`sqlite`): one database file with every run's scores *and* full
   report (200 runs per repository), plus the API's jobs, so queued work survives
   a restart and several processes can share it. SQLite serializes writers
@@ -19,7 +20,9 @@ finished analysis. A run record is the same dict in both stores (see
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Iterable, Iterator
@@ -28,6 +31,7 @@ from typing import Any, Protocol
 
 from drrepo.config import Config
 from drrepo.log import logger
+from drrepo.models import RepoRef
 from drrepo.report.history import (
     DEFAULT_HISTORY_PATH,
     compute_deltas,
@@ -57,6 +61,10 @@ class ReportStore(Protocol):
     def latest_report(self, repo: str) -> dict[str, Any] | None:
         """The newest full report for a repository, if this store keeps reports."""
 
+    def recent_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Repositories whose latest report this store keeps, newest first:
+        `{"repository": "owner/name", "overall_score", "generated_at"}`."""
+
     def save_job(self, job: dict[str, Any]) -> None:
         """Insert or replace an API job (`job["id"]` is the key)."""
 
@@ -78,6 +86,8 @@ class ReportStore(Protocol):
 # keep their full report, older ones only their summary, and the oldest go.
 JSON_STORE_JOB_REPORTS = 20
 JSON_STORE_MAX_JOBS = 500
+# Latest full report per repository, for the most recently analyzed ones.
+JSON_STORE_LATEST_REPORTS = 20
 
 
 class JsonFileStore:
@@ -95,11 +105,47 @@ class JsonFileStore:
         history = load_history(self.path)
         return history if repo is None else [r for r in history if same_repo(r, repo)]
 
+    @property
+    def latest_dir(self) -> Path:
+        return self.path.parent / "latest"
+
+    def _latest_file(self, repo: str) -> Path:
+        digest = hashlib.sha256(normalize_repo_key(repo).encode()).hexdigest()[:24]
+        return self.latest_dir / f"{digest}.json"
+
     def record(self, report: dict[str, Any]) -> None:
         record_run(report, self.path)
+        try:
+            self._keep_latest(report)
+        except OSError as e:  # the scores are recorded; the copy is a convenience
+            logger.warning(f"Latest report not kept ({type(e).__name__}: {e})")
+
+    def _keep_latest(self, report: dict[str, Any]) -> None:
+        target = self._latest_file(repo_key(report["repository"]))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        partial.write_text(json.dumps(report, default=str), encoding="utf-8")
+        partial.replace(target)
+        kept = sorted(self.latest_dir.glob("*.json"), key=_mtime, reverse=True)
+        for old in kept[JSON_STORE_LATEST_REPORTS:]:
+            with contextlib.suppress(OSError):
+                old.unlink()
 
     def latest_report(self, repo: str) -> dict[str, Any] | None:
-        return None  # the JSON history keeps scores, not reports
+        return _read_report(self._latest_file(repo))
+
+    def recent_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        if not self.latest_dir.is_dir():
+            return []
+        found = []
+        for path in sorted(self.latest_dir.glob("*.json"), key=_mtime, reverse=True):
+            report = _read_report(path)
+            summary = _summary(report) if report is not None else None
+            if summary is not None:
+                found.append(summary)
+            if len(found) >= limit:
+                break
+        return found
 
     def save_job(self, job: dict[str, Any]) -> None:
         with self._lock:
@@ -259,6 +305,30 @@ class SQLiteStore:
             ).fetchone()
         return json.loads(row["report"]) if row else None
 
+    def recent_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT record FROM runs WHERE id IN ("
+                " SELECT max(id) FROM runs WHERE report IS NOT NULL GROUP BY lower(repo_key))"
+                " ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        found = []
+        for row in rows:
+            record = json.loads(row["record"])
+            try:
+                name = RepoRef.parse(str(record.get("repo_key", ""))).full_name
+            except ValueError:
+                continue
+            found.append(
+                {
+                    "repository": name,
+                    "overall_score": record.get("overall_score"),
+                    "generated_at": record.get("timestamp"),
+                }
+            )
+        return found
+
     def save_job(self, job: dict[str, Any]) -> None:
         values = [
             json.dumps(job.get(f), default=str) if f in _JSON_JOB_FIELDS else job.get(f)
@@ -316,6 +386,33 @@ def open_store(config: Config) -> ReportStore:
     if config.store_backend == "sqlite":
         return SQLiteStore(Path(config.store_path) if config.store_path else DEFAULT_SQLITE_PATH)
     return JsonFileStore(Path(config.store_path) if config.store_path else DEFAULT_HISTORY_PATH)
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _read_report(path: Path) -> dict[str, Any] | None:
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def _summary(report: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        name = RepoRef.parse(str((report.get("repository") or {}).get("url", ""))).full_name
+    except ValueError:
+        return None
+    return {
+        "repository": name,
+        "overall_score": report.get("overall_score"),
+        "generated_at": report.get("generated_at"),
+    }
 
 
 def attach_history(report: dict[str, Any], store: ReportStore) -> dict[str, Any]:

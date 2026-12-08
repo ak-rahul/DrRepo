@@ -31,6 +31,7 @@ from drrepo.agents.critic import DISPUTED_MARK
 from drrepo.agents.grounding import UNVERIFIED_MARK
 from drrepo.log import logger
 from drrepo.models import Category
+from drrepo.report.links import issue_permalink
 
 AGENT_SOURCE_PREFIX = "investigator:"
 DEFAULT_TOLERANCE = 5.0
@@ -412,12 +413,7 @@ def unlabeled_agent_findings(
 
 def permalink(report: dict[str, Any], issue: dict[str, Any]) -> str | None:
     """The cited line on GitHub, at the exact commit analyzed."""
-    repo = report.get("repository") or {}
-    url, sha, path = repo.get("url"), repo.get("commit_sha"), issue.get("file")
-    if not (url and sha and path):
-        return None
-    line = f"#L{issue['line']}" if issue.get("line") else ""
-    return f"{url}/blob/{sha}/{path}{line}"
+    return issue_permalink(report, issue)
 
 
 def write_labels(path: Path, labels: dict[str, str]) -> None:

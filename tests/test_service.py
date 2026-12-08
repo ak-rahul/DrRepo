@@ -36,6 +36,28 @@ class TestService:
         assert [r["repository"] for r in service.list_reports()] == ["octo/demo"]
         assert (tmp_path / "h.json").exists()  # history recorded
 
+    def test_recent_reports_survive_a_restart(self, tmp_path):
+        workflow = MagicMock()
+        workflow.run.side_effect = lambda repo, ctx, description, ref: dict(REPORT)
+        store = JsonFileStore(tmp_path / "h.json")
+        AnalysisService(Config(groq_api_key=""), workflow=workflow, store=store).analyze(
+            "https://github.com/octo/demo"
+        )
+        restarted = AnalysisService(Config(groq_api_key=""), workflow=workflow, store=store)
+        assert [r["repository"] for r in restarted.list_reports()] == ["octo/demo"]
+        assert restarted.latest_report("octo/demo")["overall_score"] == 42.0
+        assert restarted.latest_report("octo/other") is None
+
+    def test_an_unreadable_store_lists_only_this_process(self, tmp_path):
+        import sqlite3
+
+        store = MagicMock()
+        store.recent_reports.side_effect = sqlite3.OperationalError("locked")
+        store.latest_report.side_effect = OSError("gone")
+        service = AnalysisService(Config(groq_api_key=""), workflow=MagicMock(), store=store)
+        assert service.list_reports() == []
+        assert service.latest_report("octo/demo") is None
+
     def test_no_api_key_means_no_llm_client(self):
         assert AnalysisService(Config(groq_api_key=""), workflow=MagicMock()).llm_client is None
 

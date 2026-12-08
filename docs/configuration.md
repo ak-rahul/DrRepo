@@ -18,11 +18,11 @@ The tables below list each variable with its default. Invalid values (`ENABLE_SE
 | `OPENAI_API_KEY` | — | required when the provider is `openai` |
 | `ANTHROPIC_API_KEY` | — | required when the provider is `anthropic` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server for the `ollama` provider (no key) |
-
-All roles share one circuit breaker and one per-run token budget, so routing roles to different models can't hide an outage or double the spend. `drrepo health` checks that the provider offers every configured model. Optional providers are installed as extras: `uv sync --extra anthropic` or `uv sync --extra ollama` (`pip install "drrepo[anthropic]"` from a wheel).
 | `TEMPERATURE` | `0.3` | |
 | `MAX_TOKENS` | `2000` | max completion tokens per call |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `60` | per HTTP request to the provider |
+
+All roles share one circuit breaker and one per-run token budget, so routing roles to different models can't hide an outage or double the spend. `drrepo health` checks that the provider offers every configured model. Optional providers are installed as extras: `uv sync --extra anthropic` or `uv sync --extra ollama` (`pip install "drrepo[anthropic]"` from a wheel).
 
 If the provider's key is missing, DrRepo runs without an LLM: findings and scores are produced as usual, summaries come from templates, and the plan is all-shallow.
 
@@ -43,7 +43,11 @@ If the provider's key is missing, DrRepo runs without an LLM: findings and score
 | `CLONE_CACHE_DIR` | system temp `drrepo-clone-cache` | where cached clones live |
 | `ENABLE_SCANNER_LIMITS` | `true` | on Linux, run scanners and `git log` under `prlimit` caps |
 | `SCANNER_FILE_SIZE_MB` | `512` | largest file a scanner process may write |
-| `SCANNER_MEMORY_MB` | `0` | address-space cap per scanner process (`0` = off; tools like hadolint reserve far more virtual memory than they use) |
+| `SCANNER_MEMORY_MB` | `0` | address-space cap per scanner process (`0` = off; tools like hadolint reserve far more virtual memory than they use). In container mode, the container's memory limit |
+| `SCANNER_ISOLATION` | `process` | `process`: scanners run on this machine. `container`: each scanner (ruff, bandit, semgrep, zizmor, hadolint, and the history scan's `git log`) runs in a throwaway container: no network, the clone mounted read-only, read-only root file system, `/tmp` capped at `SCANNER_FILE_SIZE_MB`, user `nobody`, no capabilities, at most 256 processes, none of the host's environment. Fails closed: without the runtime or image, those scanners are reported as skipped and never fall back to the host |
+| `SCANNER_CONTAINER_RUNTIME` | `docker` | `docker` or `podman`, found on `PATH` |
+| `SCANNER_IMAGE` | `drrepo:latest` | an image with the scanners on `PATH`; DrRepo's own image works (`docker build -t drrepo .`) |
+| `SCANNER_NETWORK_TOOLS` | `semgrep` | container mode: tools that may use the network (semgrep downloads its rulesets); comma-separated |
 | `COLLECTOR_TIMEOUT_SECONDS` | `120` | per scanner subprocess and HTTP client |
 | `ENABLE_SEMGREP` | `true` | semgrep is the slowest scanner and downloads its ruleset. It runs only if installed (`uv tool install semgrep`) |
 | `ENABLE_BANDIT` | `true` | |
@@ -89,7 +93,7 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `DEPENDENCY_CACHE_TTL_SECONDS` | `3600` | a cached OSV/deps.dev answer is looked up again after this; failed lookups are never cached |
 | `DEPENDENCY_CACHE_MAX_ENTRIES` | `20000` | per kind of lookup; the oldest entries are dropped first |
 | `ENABLE_SCORE_HISTORY` | `true` | records each run so the next one shows deltas |
-| `STORE_BACKEND` | `json` | `json`: scores in `reports/history.json` (20 runs per repository; API jobs in memory). `sqlite`: scores, full reports (200 runs per repository) and API jobs in `reports/drrepo.db`, safe for several processes |
+| `STORE_BACKEND` | `json` | `json`: scores in `reports/history.json` (20 runs per repository), the latest full report of the 20 most recently analyzed repositories in `reports/latest/`, API jobs in memory. `sqlite`: scores, full reports (200 runs per repository) and API jobs in `reports/drrepo.db`, safe for several processes |
 | `STORE_PATH` | backend default | another file for the store |
 | `SUPPRESSIONS_FILE` | empty | suppression file (`.drrepo.toml` format) applied to every analysis |
 | `TRUST_REPO_SUPPRESSIONS` | `false` | also honor the analyzed repository's own `.drrepo.toml`. Enable only for your own repositories: otherwise a repository could hide its own findings |

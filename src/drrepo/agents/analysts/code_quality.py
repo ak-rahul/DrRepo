@@ -155,8 +155,8 @@ def _title(finding: dict[str, Any], count: int) -> str:
 
 
 def _recommendation(finding: dict[str, Any]) -> str:
-    url = finding.get("url")
-    return f"Fix the {finding.get('rule')} findings" + (f" (see {url})." if url else ".")
+    # The rule's documentation is `Issue.help_url`, linked by every renderer.
+    return f"Fix the {finding.get('rule')} findings."
 
 
 class CodeQualityAnalyst(Analyst):

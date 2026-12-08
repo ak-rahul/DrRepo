@@ -1,5 +1,6 @@
 """Both stores behind one protocol: runs, full reports (SQLite), jobs."""
 
+import os
 import sqlite3
 import threading
 
@@ -36,13 +37,48 @@ def test_runs_are_recorded_per_repository_oldest_first(store, report_dict):
     assert len(store.runs()) == 2
 
 
-def test_only_sqlite_keeps_full_reports(tmp_path, report_dict):
+def test_both_stores_keep_the_latest_full_report(store, report_dict):
+    key = repo_key(report_dict["repository"])
+    assert store.latest_report(key) is None and store.recent_reports() == []
+    store.record(_report(report_dict, 61.5, "1" * 40))
+    store.record(_report(report_dict, 62.5, "2" * 40))
+    assert store.latest_report(key.upper())["overall_score"] == 62.5
+    [recent] = store.recent_reports()
+    assert recent["repository"] == "octo/demo" and recent["overall_score"] == 62.5
+
+
+def test_sqlite_numbers_runs(tmp_path, report_dict):
     key = repo_key(report_dict["repository"])
     sqlite_store = SQLiteStore(tmp_path / "drrepo.db")
     sqlite_store.record(_report(report_dict, 61.5))
-    assert sqlite_store.latest_report(key)["overall_score"] == 61.5
     assert sqlite_store.runs(key)[0]["run_id"] == 1
-    assert JsonFileStore(tmp_path / "h.json").latest_report(key) is None
+
+
+def test_json_store_keeps_latest_reports_of_the_newest_repositories(
+    tmp_path, report_dict, monkeypatch
+):
+    from drrepo.report import store as store_module
+
+    monkeypatch.setattr(store_module, "JSON_STORE_LATEST_REPORTS", 2)
+    json_store = JsonFileStore(tmp_path / "history.json")
+    for n, name in enumerate(["a", "b", "c"]):
+        report = _report(report_dict, float(n))
+        report["repository"] = {**report["repository"], "url": f"https://github.com/o/{name}"}
+        json_store.record(report)
+        # Distinct, ordered times: files written within one tick share an mtime.
+        stamp = 1_000_000 + n
+        os.utime(json_store._latest_file(report["repository"]["url"]), (stamp, stamp))
+    assert [r["repository"] for r in json_store.recent_reports()] == ["o/c", "o/b"]
+    assert json_store.latest_report("https://github.com/o/a") is None
+
+
+def test_json_store_skips_an_unreadable_latest_report(tmp_path, report_dict):
+    json_store = JsonFileStore(tmp_path / "history.json")
+    json_store.record(_report(report_dict, 50.0))
+    [path] = json_store.latest_dir.glob("*.json")
+    path.write_bytes(b"\xff not json")
+    assert json_store.recent_reports() == []
+    assert json_store.latest_report(repo_key(report_dict["repository"])) is None
 
 
 def test_jobs_round_trip_newest_first(store):

@@ -142,13 +142,14 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
       <h3 class="text">{{ issue.title }}{% if issue.occurrences > 1 %} <span class="badge">×{{ issue.occurrences }}</span>{% endif %}</h3>
       <div class="meta">
         {{ label(issue.category) }} · {{ issue.source }}{% if issue.rule_id %} · {{ issue.rule_id }}{% endif %}
-        {% if location(issue) %} · <span class="mono">{{ location(issue) }}</span>{% endif %}
+        {% if location(issue) %} · {% set link = permalink(issue.file, issue.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{{ location(issue) }}</a>{% else %}<span class="mono">{{ location(issue) }}</span>{% endif %}{% endif %}
+        {% set docs = help_url(issue.help_url) %}{% if docs %} · <a href="{{ docs }}" rel="noopener noreferrer">rule docs</a>{% endif %}
       </div>
       <div class="text">{{ issue.description }}</div>
       <div class="text"><strong>Fix:</strong> {{ issue.recommendation }}</div>
       {% if issue.locations|length > 1 %}
       <div class="meta">Also at:
-        {% for loc in issue.locations[1:10] %}<span class="mono">{{ loc.file }}{% if loc.line %}:{{ loc.line }}{% endif %}</span>{% if not loop.last %}, {% endif %}{% endfor %}
+        {% for loc in issue.locations[1:10] %}{% set link = permalink(loc.file, loc.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{% else %}<span class="mono">{% endif %}{{ loc.file }}{% if loc.line %}:{{ loc.line }}{% endif %}{% if link %}</a>{% else %}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
       </div>
       {% endif %}
     </div>

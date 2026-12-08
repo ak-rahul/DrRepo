@@ -302,3 +302,62 @@ def test_mark_as_false_positive_writes_a_suppression(monkeypatch, tmp_path):
         ("bandit/B602", "a.py", "Launches the pager by design"),
         ("bandit/B602", "b.py", "Launches the pager by design"),
     ]
+
+
+def test_compare_two_repositories_needs_two_different_ones(app):
+    app.radio[0].set_value("Compare two repositories").run()
+    app.text_input[0].input("https://github.com/octo/demo")
+    app.text_input[1].input("https://github.com/OCTO/demo")
+    app.button[0].click().run()
+    assert any("two different repositories" in e.value for e in app.error)
+
+
+def test_finished_repo_compare_renders(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    other = dict(REPORT, overall_score=55.0)
+    other["repository"] = dict(REPORT["repository"], full_name="octo/other", name="other")
+    at = _run_with_job(_job("done", {"repositories": [REPORT, other]}))
+    markdown = " ".join(m.value for m in at.markdown)
+    assert "octo/demo vs octo/other" in markdown
+    assert "Rules that fire in both" in markdown and "Shared dependencies" in markdown
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["octo/other"] == "55/100 (F)"
+
+
+def test_start_repos_job_reuses_reports_and_analyzes_the_rest():
+    import drrepo.interfaces.streamlit_app as module
+
+    class Service:
+        def latest_report(self, url):
+            return {"from": "store"} if url.endswith("/a") else None
+
+        def analyze(self, url, description, *, deep, progress):
+            progress("cloning")
+            return {"from": "run", "deep": deep}
+
+    job = module.start_repos_job(
+        Service(), "https://github.com/o/a", "https://github.com/o/b", "", False, True
+    )
+    for _ in range(200):
+        if job.status != "running":
+            break
+        time.sleep(0.01)
+    assert job.status == "done" and job.kind == "repos"
+    assert job.result == {"repositories": [{"from": "store"}, {"from": "run", "deep": False}]}
+    assert job.messages == ["[A] Reused the latest report of o/a", "[B] cloning"]
+
+
+def test_trend_renders_with_two_runs_and_a_per_category_toggle(monkeypatch, tmp_path):
+    from drrepo.report.store import JsonFileStore
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    store = JsonFileStore(tmp_path / "reports" / "history.json")
+    store.record(dict(REPORT, overall_score=60.0))
+    store.record(dict(REPORT, overall_score=72.4))
+    at = _run_with_job(_job("done", REPORT))
+    assert "Score over time" in " ".join(m.value for m in at.markdown)
+    toggle = next(t for t in at.toggle if t.label == "Per category")
+    toggle.set_value(True).run()
+    assert not at.exception
