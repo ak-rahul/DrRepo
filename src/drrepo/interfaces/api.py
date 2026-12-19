@@ -11,7 +11,8 @@
 For scripts and tools on this machine. Only local callers are served: a request
 from another host, or one carrying proxy headers (`X-Forwarded-For`,
 `Forwarded`, `X-Real-IP`), gets 403, so a reverse proxy can't expose the API by
-accident. Each analysis can clone a repository and spend LLM tokens, so at most
+accident. So does a request whose `Host` isn't a loopback name: a web page whose
+domain was rebound to 127.0.0.1 (DNS rebinding) can't reach the API either. Each analysis can clone a repository and spend LLM tokens, so at most
 `API_WORKERS` run at once and `API_MAX_QUEUED` wait (503 beyond that).
 """
 
@@ -55,8 +56,13 @@ class AnalysisRequest(BaseModel):
 
 
 def _is_local(request: Request) -> bool:
-    host = request.client.host if request.client else ""
-    return host in _LOOPBACK and not any(h in request.headers for h in _PROXY_HEADERS)
+    """A direct caller on this machine that addressed this machine by a loopback name."""
+    peer = request.client.host if request.client else ""
+    return (
+        peer in _LOOPBACK
+        and request.url.hostname in _LOOPBACK
+        and not any(h in request.headers for h in _PROXY_HEADERS)
+    )
 
 
 def local_only(request: Request) -> None:

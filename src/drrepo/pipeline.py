@@ -44,6 +44,7 @@ from drrepo.agents.analysts import default_analysts
 from drrepo.agents.analysts.base import (
     MAX_AGENT_PENALTY,
     Analyst,
+    Assessment,
     Recon,
     collector_data,
     merge_issues,
@@ -191,15 +192,12 @@ def _readme(state: State, ctx: RunContext) -> CollectorResult:
     be reported as "every section missing"."""
     github = collector_data(state["collector_results"], "github_metadata")
     layout = collector_data(state["collector_results"], "repo_layout")
-    if layout is not None and layout.get("readme_content"):
-        return analyze_readme(layout["readme_content"])
-    if github is not None and github.get("readme_content"):
-        return analyze_readme(github["readme_content"])
-    if layout is not None:
-        return analyze_readme("")
-    if github is not None:
-        return analyze_readme("")
-    return CollectorResult.skipped("readme", "no README source available")
+    sources = [data for data in (layout, github) if data is not None]
+    if not sources:
+        return CollectorResult.skipped("readme", "no README source available")
+    # A source that loaded but has no README means the repository has none.
+    content = next((d["readme_content"] for d in sources if d.get("readme_content")), "")
+    return analyze_readme(content)
 
 
 COLLECTORS: tuple[CollectorSpec, ...] = (
@@ -420,15 +418,33 @@ class Workflow:
         shallow.suppressed = _suppressed_entries(recon_supp)
 
         depth = state["investigation_plan"].depth_for(category)
-        if not depth.investigates or not state["clone_path"]:
+        clone_root = state["clone_path"]
+        if not depth.investigates or not clone_root:
             ctx.emit(f"{category.label}: automated pass complete")
             return shallow
+        return self._deep_finding(category, depth, assessment, shallow, state, ctx, clone_root)
+
+    def _deep_finding(
+        self,
+        category: Category,
+        depth: InvestigationDepth,
+        assessment: Assessment,
+        shallow: CategoryFinding,
+        state: State,
+        ctx: RunContext,
+        clone_root: str,
+    ) -> CategoryFinding:
+        """A tool-calling investigation on top of the shallow finding, grounded,
+        critiqued and suppressed; the shallow finding (plus a note) if it fails."""
+        analyst = self.analysts[category]
+        recon = state["collector_results"]
+        today = datetime.now(UTC).date()
         max_tool_calls = ctx.config.max_tool_calls_per_investigator
         if depth is InvestigationDepth.LITE:
             max_tool_calls = max(1, max_tool_calls // 2)
 
         tool_args: dict[str, Any] = {
-            "clone_root": state["clone_path"],
+            "clone_root": clone_root,
             "config": ctx.config,
             "cache": ctx.cache,
             "repo_full_name": state["repo"].full_name,
@@ -458,6 +474,7 @@ class Workflow:
                 context_tokens=ctx.config.investigation_context_tokens,
                 reserve_tokens=ctx.config.max_tokens,
                 max_issues=ctx.config.max_agent_issues_per_category,
+                provider=ctx.config.model_provider,
             )
 
         try:
@@ -490,7 +507,7 @@ class Workflow:
 
         grounding = ground_issues(
             result.issues,
-            clone_root=state["clone_path"],
+            clone_root=clone_root,
             trace=result.trace,
             evidence=result.evidence,
         )
@@ -499,7 +516,7 @@ class Workflow:
         agent_issues = grounding.kept
         critic_note = None
         if ctx.config.enable_agent_critic:
-            critique = critic_review(ctx.llm.for_role("critic"), agent_issues, state["clone_path"])
+            critique = critic_review(ctx.llm.for_role("critic"), agent_issues, clone_root)
             agent_issues, critic_note = critique.issues, critique.note()
         agent_supp = apply_suppressions(agent_issues, state["suppressions"], today)
         known = {i.dedupe_key() for i in shallow.issues}

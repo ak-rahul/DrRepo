@@ -117,6 +117,7 @@
           "description": "Tokens per budget line: planner, judgment, narrative, critic, investigation:<category>.",
           "additionalProperties": {"type": "integer", "minimum": 0}
         },
+        "daily": {"type": "object", "description": "Since 1.2: LLM_DAILY_TOKEN_LIMIT and the tokens used in the 24 hours before this run.", "additionalProperties": false, "required": ["limit", "used_before_run", "note"], "properties": {"limit": {"type": "integer", "minimum": 1}, "used_before_run": {"type": "integer", "minimum": 0}, "note": {"type": "string"}}},
         "deep_estimate": {
           "type": "object",
           "description": "Expected cost of one deep investigation, used to size this run's plan.",

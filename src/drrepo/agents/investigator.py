@@ -13,7 +13,10 @@ Bounds on every investigation:
 - wall clock: `timeout_seconds`, enforced with a daemon thread so a stuck
   provider call can't hang the process at interpreter shutdown;
 - prompt size: recon data is trimmed by `summarize_recon_data` (a single
-  untrimmed prompt was once observed requesting ~112k tokens).
+  untrimmed prompt was once observed requesting ~112k tokens);
+- tokens: every model call is recorded against the run's budget as it happens;
+  with the budget enforced, an investigation that can't afford its first
+  request is skipped, and one that runs out stops calling tools and submits.
 
 Failures raise `InvestigationError`; the workflow then falls back to the
 category's deterministic shallow result, so a failed deep dive never costs
@@ -32,7 +35,7 @@ from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, Field
 
 from drrepo.agents.llm import LLMRuntime, estimate_tokens, extract_actual_tokens
-from drrepo.errors import CircuitOpenError, InvestigationError
+from drrepo.errors import BudgetExhaustedError, CircuitOpenError, InvestigationError
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
 from drrepo.resilience import is_retryable_llm_error
@@ -149,18 +152,28 @@ class _Cancelled(Exception):
 @dataclass
 class _Progress:
     """Shared between an investigation's thread and its caller: the cancel signal,
-    and the latest conversation, so a timed-out run's tokens are still recorded."""
+    the latest conversation, and what the model calls so far have been recorded as."""
 
     cancel: threading.Event = field(default_factory=threading.Event)
     messages: list[Any] = field(default_factory=list)
+    calls_recorded: int = 0
+    # Tokens the latest model call cost: the next one costs at least that much again.
+    last_call_tokens: int = 0
 
     def check(self) -> None:
         if self.cancel.is_set():
             raise _Cancelled
 
 
+def _is_ai_message(message: Any) -> bool:
+    return getattr(message, "type", None) == "ai"
+
+
 def _model_retry_middleware(
-    deadline: float | None, llm: LLMRuntime | None = None, progress: _Progress | None = None
+    deadline: float | None,
+    llm: LLMRuntime | None = None,
+    progress: _Progress | None = None,
+    fixed_tokens: int = 0,
 ) -> Any:
     """Retry each model call in the agent loop like every other LLM call: rate limits
     and 5xx back off, permanent errors fail at once. A provider's `retry-after`
@@ -169,7 +182,12 @@ def _model_retry_middleware(
     The circuit breaker wraps each model call with its retries (breaker outside the
     retry loop, as for every other LLM call), so a tool error or a spent step
     budget never counts as a provider failure. A cancelled investigation stops
-    before its next model call."""
+    before its next model call.
+
+    Each successful call is recorded against the run's budget as it happens (the
+    provider's usage when reported, else an estimate of the request, with
+    `fixed_tokens` for the system prompt and tool schemas, plus the reply), so the
+    tool budget below can see the budget running out mid-investigation."""
     from langchain.agents.middleware import AgentMiddleware
     from langgraph.errors import GraphBubbleUp
 
@@ -200,6 +218,30 @@ def _model_retry_middleware(
                     raise _Cancelled from error
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def _record(request: Any, response: Any) -> None:
+        if llm is None or llm.budget is None:
+            return
+        # ModelResponse.result (inside ExtendedModelResponse when a middleware adds a
+        # Command): the AIMessage, plus a locally made ToolMessage for structured
+        # output, which costs nothing and carries no usage.
+        inner = getattr(response, "model_response", response)
+        result = getattr(inner, "result", None)
+        replies = [
+            m for m in (result if isinstance(result, list) else [inner]) if _is_ai_message(m)
+        ] or [inner]
+        actual = [extract_actual_tokens(r) for r in replies]
+        if actual and all(t is not None for t in actual):
+            tokens = sum(t for t in actual if t is not None)
+        else:
+            sent = list(getattr(request, "messages", None) or [])
+            tokens = fixed_tokens + sum(
+                estimate_tokens(str(getattr(m, "content", ""))) for m in [*sent, *replies]
+            )
+        llm.budget.record(tokens, llm.label)
+        if progress is not None:
+            progress.calls_recorded += 1
+            progress.last_call_tokens = tokens
+
     class ProviderRetry(AgentMiddleware):
         def wrap_model_call(self, request: Any, handler: Any) -> Any:
             if progress is not None:
@@ -207,7 +249,9 @@ def _model_retry_middleware(
                 progress.messages = list(getattr(request, "messages", None) or [])
             if llm is None:
                 return _with_retries(request, handler)
-            return llm.guarded(_with_retries, request, handler)
+            response = llm.guarded(_with_retries, request, handler)
+            _record(request, response)
+            return response
 
     return ProviderRetry()
 
@@ -248,12 +292,22 @@ BUDGET_SPENT = (
 _WRAP_UP_STEPS = 4
 
 
-def _tool_budget_middleware(max_tool_calls: int, progress: _Progress | None = None) -> Any:
+def _tool_budget_middleware(
+    max_tool_calls: int, progress: _Progress | None = None, llm: LLMRuntime | None = None
+) -> Any:
     """Run at most `max_tool_calls` real tool calls; answer any further call with
-    BUDGET_SPENT, so the agent concludes with the evidence it has. A cancelled
-    investigation runs no further tool."""
+    BUDGET_SPENT, so the agent concludes with the evidence it has. The same answer
+    comes once the run's enforced token budget can't cover another round trip
+    (the last call's cost plus a reply), so a spent budget ends the investigation
+    with its findings instead of failing it. A cancelled investigation runs no
+    further tool."""
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
+
+    def _tokens_left() -> bool:
+        if llm is None or llm.budget is None or progress is None:
+            return True
+        return llm.budget.can_afford(progress.last_call_tokens + llm.max_tokens)
 
     class ToolBudget(AgentMiddleware):
         def __init__(self) -> None:
@@ -265,7 +319,7 @@ def _tool_budget_middleware(max_tool_calls: int, progress: _Progress | None = No
             if progress is not None:
                 progress.check()
             with self._lock:
-                allowed = self._used < max_tool_calls
+                allowed = self._used < max_tool_calls and _tokens_left()
                 self._used += allowed
             if allowed:
                 return handler(request)
@@ -298,6 +352,17 @@ def _spotlight_middleware() -> Any:
             return result
 
     return Spotlight()
+
+
+def _prompt_cache_middleware() -> list[Any]:
+    """Anthropic prompt caching for the agent loop: every round trip resends the
+    system prompt, tool schemas and earlier turns, which the cache then serves at a
+    fraction of the cost. Empty when the optional `anthropic` extra is missing."""
+    try:
+        from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
+    except ImportError:
+        return []
+    return [AnthropicPromptCachingMiddleware(unsupported_model_behavior="ignore")]
 
 
 def _fixed_tokens(system_prompt: str, tools: list[Any]) -> int:
@@ -365,6 +430,7 @@ def investigate(
     context_tokens: int | None = None,
     reserve_tokens: int = 0,
     max_issues: int | None = None,
+    provider: str = "",
 ) -> InvestigationResult:
     """Run one bounded investigation. Raises `InvestigationError` on any failure.
 
@@ -375,23 +441,34 @@ def investigate(
     `context_tokens` caps one model request: the system prompt, tool schemas
     and conversation, plus `reserve_tokens` for the reply (MAX_TOKENS). Older
     tool results are cleared to stay under it, and each new result is cut to a
-    share of it, so a long tool loop fits a provider's per-request limit."""
+    share of it, so a long tool loop fits a provider's per-request limit.
+
+    The run's token budget is checked before the first request (too little left:
+    `InvestigationError`, skipped) and after every call (running out: no more
+    tools, the agent submits what it has). With `provider="anthropic"` each
+    round trip reuses the provider's prompt cache for the unchanged prefix."""
     from langchain.agents import create_agent
     from langchain.agents.structured_output import ToolStrategy
 
     deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
     prompt = build_prompt(recon_data, known_issues, user_context)
+    fixed = _fixed_tokens(system_prompt, tools)
+    try:
+        # The first request alone must fit what is left of the run's budget.
+        llm.check_budget(fixed + llm.call_estimate(prompt))
+    except BudgetExhaustedError as e:
+        raise InvestigationError("skipped: the run's token budget is spent") from e
     progress = _Progress()
     middleware: list[Any] = [
-        _model_retry_middleware(deadline, llm, progress),
-        _tool_budget_middleware(max_tool_calls, progress),
+        _model_retry_middleware(deadline, llm, progress, fixed),
+        _tool_budget_middleware(max_tool_calls, progress, llm),
         # Outside the output cap below, so a cut never removes the closing marker.
         _spotlight_middleware(),
     ]
     if context_tokens:
-        middleware += _context_middleware(
-            context_tokens - reserve_tokens - _fixed_tokens(system_prompt, tools)
-        )
+        middleware += _context_middleware(context_tokens - reserve_tokens - fixed)
+    if provider == "anthropic":
+        middleware += _prompt_cache_middleware()
 
     agent = create_agent(
         model=llm.client,
@@ -416,9 +493,9 @@ def investigate(
     try:
         result = _run_with_timeout(_invoke, timeout_seconds, progress.cancel)
     except TimeoutError as e:
-        # The abandoned loop stops at its next model or tool call; what it spent
-        # so far still counts against the run's budget.
-        if llm.budget is not None:
+        # The abandoned loop stops at its next model or tool call. Its finished
+        # calls are already recorded; estimate only when none was.
+        if llm.budget is not None and not progress.calls_recorded:
             llm.budget.record(estimate_run_tokens(prompt, progress.messages), llm.label)
         raise InvestigationError(
             f"stopped after exceeding its {timeout_seconds:.0f}s time budget"
@@ -436,7 +513,9 @@ def investigate(
         raise InvestigationError(f"failed: {describe_llm_error(e)}") from e
 
     messages = result.get("messages", [])
-    if llm.budget is not None:
+    if llm.budget is not None and not progress.calls_recorded:
+        # Normally every model call was recorded as it happened (see
+        # _model_retry_middleware); this covers an agent loop that bypassed it.
         llm.budget.record(estimate_run_tokens(prompt, messages), llm.label)
 
     structured = result.get("structured_response")

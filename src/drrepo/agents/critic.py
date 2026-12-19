@@ -74,7 +74,10 @@ class CriticResult:
     def note(self) -> str | None:
         """One line for the category's notes, or None when there was nothing to review."""
         if self.error:
-            return f"Critic unavailable ({self.error}); severe agent findings were not re-checked."
+            return (
+                f"Critic unavailable ({self.error}); severe agent findings were not "
+                "re-checked and were lowered to medium."
+            )
         if not self.reviewed:
             return None
         parts = [f"Critic reviewed {self.reviewed} severe agent finding(s)"]
@@ -183,8 +186,13 @@ def review(llm: LLMRuntime, issues: list[Issue], clone_root: str) -> CriticResul
             build_input(issues, reviewed, clone_root),
         )
     except Exception as e:
-        logger.warning(f"Critic call failed, keeping findings as reported: {e}")
-        return CriticResult(issues=list(issues), error=type(e).__name__)
+        # No verdict at all: lowered like any unjudged finding, so a failed or
+        # unaffordable critic call can't let an injected severe finding through.
+        logger.warning(f"Critic call failed, lowering severe agent findings: {e}")
+        result = CriticResult(issues=list(issues), error=type(e).__name__)
+        for index in indexes:
+            result.issues[index] = _unjudged(issues[index], "unavailable")
+        return result
 
     verdicts: dict[int, CriticVerdictOutput] = {}
     for verdict in output.verdicts:

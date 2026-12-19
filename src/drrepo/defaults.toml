@@ -21,6 +21,13 @@ model_name_narrative = ""           # short category summaries
 model_name_investigation = ""       # deep tool-calling investigations
 model_name_critic = ""              # second look at severe agent findings
 ollama_base_url = "http://localhost:11434"
+# Any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek,
+# NVIDIA...) with MODEL_PROVIDER=openai, OPENAI_API_KEY and MODEL_NAME set.
+openai_base_url = ""
+# How structured outputs are requested: "" = the provider's default,
+# function_calling | json_schema | json_mode. Empty with openai_base_url set means
+# function_calling, which compatible servers support more widely than json_schema.
+structured_output_method = ""
 temperature = 0.3                   # 0 to 2
 max_tokens = 2000                   # most completion tokens per call
 llm_request_timeout_seconds = 60    # per HTTP request to the provider
@@ -86,9 +93,16 @@ llm_circuit_breaker_threshold = 3
 llm_circuit_breaker_timeout_seconds = 300
 
 [budget]
-# A rough per-run token cap, so the planner's deep/shallow choices are cost-aware.
+# A per-run token cap: the planner sizes deep/lite investigations to it, and with
+# enforcement on no LLM call starts that the rest of the budget can't cover
+# (summaries fall back to automated text, investigations wrap up early).
 enable_llm_budget_tracking = true
 llm_token_budget_per_run = 60000
+enforce_llm_token_budget = true
+# Tokens all runs on this machine may use in any 24 hours (0 = no limit), kept in
+# reports/llm_usage.json. Runs shrink their budget to what is left, then go
+# deterministic, instead of hitting a provider's daily quota mid-run.
+llm_daily_token_limit = 0
 # Expected cost of one deep investigation until score history has measurements.
 estimated_tokens_per_deep_investigation = 12000
 estimated_tokens_per_summary = 1500     # one narrative, rubric, planner or critic call; set aside before sizing investigations
@@ -121,3 +135,5 @@ api_max_queued = 50                 # waiting analyses before POST /analyses ret
 llm_max_parallel_investigations = 1
 investigation_context_tokens = 7000
 investigator_timeout_seconds = 240
+# The free tier's daily quota (200,000 tokens per model per day).
+llm_daily_token_limit = 200000

@@ -425,6 +425,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "GH_TOKEN",
             "set" if config.github_token else "not set (60 GitHub API requests/hour)",
         )
+        if config.openai_base_url and config.model_provider == "openai":
+            line(True, "OpenAI-compatible endpoint", config.openai_base_url)
+        _doctor_token_budget(line, config)
     except ConfigurationError as e:
         line(False, "configuration", str(e))
         config = None
@@ -571,6 +574,25 @@ def _doctor_scanners(line: Callable[..., None], config: Config | None) -> None:
     for tool in scanners:
         version = tool_version(tool, config)
         line(True if version else None, f"{tool} (in image)", version or "not found in the image")
+
+
+def _doctor_token_budget(line: Callable[..., None], config: Config) -> None:
+    """The per-run budget and, with LLM_DAILY_TOKEN_LIMIT, the last 24 hours' usage."""
+    from drrepo.usage import DailyLedger, ledger_path
+
+    if not config.enable_llm_budget_tracking:
+        line(None, "token budget", "tracking off: runs have no token cap")
+        return
+    mode = "enforced" if config.enforce_llm_token_budget else "plan sizing only"
+    line(True, "token budget", f"{config.llm_token_budget_per_run:,} per run ({mode})")
+    limit = config.llm_daily_token_limit
+    if limit:
+        used = DailyLedger(ledger_path(config)).used(config.model_provider)
+        line(
+            True if used < limit else None,
+            "daily token limit",
+            f"{used:,} of {limit:,} used in the last 24 hours ({config.model_provider})",
+        )
 
 
 def _doctor_store(line: Callable[..., None], config: Config) -> None:

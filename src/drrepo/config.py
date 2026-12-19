@@ -31,6 +31,7 @@ from drrepo.errors import ConfigurationError
 SUPPORTED_PROVIDERS = ("groq", "openai", "anthropic", "ollama")
 STORE_BACKENDS = ("json", "sqlite")
 SCANNER_ISOLATIONS = ("process", "container")
+STRUCTURED_OUTPUT_METHODS = ("", "function_calling", "json_schema", "json_mode")
 # Used when MODEL_NAME is unset. Override any of them with MODEL_NAME / MODEL_NAME_<ROLE>.
 DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
@@ -181,6 +182,8 @@ class Config:
     model_name_investigation: str = _default("model_name_investigation")
     model_name_critic: str = _default("model_name_critic")
     ollama_base_url: str = _default("ollama_base_url")
+    openai_base_url: str = _default("openai_base_url")
+    structured_output_method: str = _default("structured_output_method")
     temperature: float = _default("temperature")
     max_tokens: int = _default("max_tokens")
     llm_request_timeout_seconds: int = _default("llm_request_timeout_seconds")
@@ -239,6 +242,8 @@ class Config:
     # [budget]
     enable_llm_budget_tracking: bool = _default("enable_llm_budget_tracking")
     llm_token_budget_per_run: int = _default("llm_token_budget_per_run")
+    enforce_llm_token_budget: bool = _default("enforce_llm_token_budget")
+    llm_daily_token_limit: int = _default("llm_daily_token_limit")
     estimated_tokens_per_deep_investigation: int = _default(
         "estimated_tokens_per_deep_investigation"
     )
@@ -282,6 +287,15 @@ class Config:
             problems.append(
                 f"SCANNER_ISOLATION={self.scanner_isolation!r} is not one of "
                 f"{', '.join(SCANNER_ISOLATIONS)}"
+            )
+        if self.structured_output_method not in STRUCTURED_OUTPUT_METHODS:
+            problems.append(
+                f"STRUCTURED_OUTPUT_METHOD={self.structured_output_method!r} is not one of "
+                f"{', '.join(m for m in STRUCTURED_OUTPUT_METHODS if m)} (or empty)"
+            )
+        if self.openai_base_url and self.model_provider == "openai" and not self.model_name:
+            problems.append(
+                "OPENAI_BASE_URL is set: also set MODEL_NAME to a model that endpoint serves"
             )
         if self.log_format not in ("text", "json"):
             problems.append(f"LOG_FORMAT={self.log_format!r} is not text or json")
@@ -368,6 +382,15 @@ class Config:
         }
         return by_role.get(role or "") or self.model_name or DEFAULT_MODELS[self.model_provider]
 
+    def structured_method(self) -> str:
+        """How structured outputs are requested ("" = the provider's default).
+        OpenAI-compatible endpoints default to function calling: many lack `json_schema`."""
+        if self.structured_output_method:
+            return self.structured_output_method
+        if self.model_provider == "openai" and self.openai_base_url:
+            return "function_calling"
+        return ""
+
     def models_by_role(self) -> dict[str, str]:
         return {role: self.model_for(role) for role in LLM_ROLES}
 
@@ -417,6 +440,7 @@ _MUST_BE_NON_NEGATIVE = frozenset(
     {
         "llm_circuit_breaker_timeout_seconds",
         "llm_token_budget_per_run",
+        "llm_daily_token_limit",
         "scan_history_commits",
         "llm_max_parallel_investigations",
         "clone_cache_ttl_seconds",

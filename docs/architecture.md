@@ -109,7 +109,7 @@ The `Analyst` contract (`analysts/base.py`):
 **Investigator** (`agents/investigator.py`) is a ReAct loop on `langchain.agents.create_agent` (not the deprecated `langgraph.prebuilt.create_react_agent`). It has three bounds:
 
 - steps: `recursion_limit = max_tool_calls * 2 + 8` (two graph steps per tool round trip, plus room to read the "budget used up" answer and submit)
-- wall clock: a daemon thread joined with a timeout (`ThreadPoolExecutor`'s atexit join would hang shutdown on a stuck call). On a timeout a cancel signal stops the loop at its next model or tool call, the thread gets a few seconds to stop, and the tokens it spent still count against the budget
+- wall clock: a daemon thread joined with a timeout (`ThreadPoolExecutor`'s atexit join would hang shutdown on a stuck call). On a timeout a cancel signal stops the loop at its next model or tool call, the thread gets a few seconds to stop, and the tokens it spent still count against the budget (each model call is recorded as it finishes)
 - prompt size: `summarize_recon_data` trims strings to 1500 characters and lists to 15 items
 
 `extract_trace` rebuilds `(tool, input, observation)` triples and skips the synthetic `InvestigationOutput` call that `create_agent` uses to submit structured output.

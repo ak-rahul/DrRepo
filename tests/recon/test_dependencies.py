@@ -125,6 +125,22 @@ def test_collect_end_to_end_with_mock_http(make_repo):
     ]  # dev deps not license-checked
 
 
+def test_a_failed_license_or_maintenance_pass_is_reported_not_hidden(make_repo, monkeypatch):
+    root = make_repo({"requirements.txt": "requests==2.0.0\n"})
+    client = mock_http({"POST querybatch": _batch_handler, "GET /v1/vulns/GHSA-aaaa": VULN_RECORD})
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("deps.dev down")
+
+    monkeypatch.setattr("drrepo.recon.dependencies.query_licenses", boom)
+    monkeypatch.setattr("drrepo.recon.dependencies.query_maintenance", boom)
+    result = collect_dependency_audit(str(root), Config(), http_client=client)
+    assert result.status.value == "ok"  # the vulnerability data still stands
+    assert result.detail == (
+        "license audit failed (RuntimeError); maintenance audit failed (RuntimeError)"
+    )
+
+
 def test_collect_osv_failure_is_error(make_repo):
     root = make_repo({"requirements.txt": "requests==2.0.0\n"})
     client = mock_http({"POST querybatch": httpx.Response(503)})

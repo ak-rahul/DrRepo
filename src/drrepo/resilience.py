@@ -20,7 +20,7 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any, TypeVar
 
-from drrepo.errors import CircuitOpenError
+from drrepo.errors import BudgetExhaustedError, CircuitOpenError
 from drrepo.log import logger
 
 T = TypeVar("T")
@@ -220,7 +220,7 @@ def is_retryable_llm_error(error: BaseException) -> bool:
     the model generated are retried. Duck-typed on `status_code` so it works for the Groq and
     OpenAI SDKs without importing either.
     """
-    if isinstance(error, CircuitOpenError):
+    if isinstance(error, (CircuitOpenError, BudgetExhaustedError)):
         return False
     status = getattr(error, "status_code", None)
     if status is None:

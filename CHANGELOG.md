@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- `ENFORCE_LLM_TOKEN_BUDGET` (default on): no LLM call starts that the rest of the run's budget can't cover. Summaries fall back to automated text, an investigation that can't afford its first request is skipped, and one that runs out stops calling tools and submits what it found. Investigators record every model call against the budget as it happens, from the provider's own usage numbers.
+- `LLM_DAILY_TOKEN_LIMIT`: tokens all runs on this machine may use in any 24 hours, per provider, kept in `llm_usage.json` next to the store (Groq's free tier defaults to 200,000). A run's budget shrinks to what is left, parallel runs in one process share it, and a spent limit makes later runs deterministic instead of failing on the provider's 429. The report shows it as `llm_usage.daily` (report schema 1.2), and `drrepo doctor` shows the last 24 hours' usage.
+- `OPENAI_BASE_URL`: any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek, vLLM…) with `MODEL_PROVIDER=openai`. `STRUCTURED_OUTPUT_METHOD` picks how structured outputs are requested (`function_calling` by default for such endpoints).
+- Anthropic investigations reuse the provider's prompt cache on every round trip.
+
+### Changed
+- Structured-output calls (planner, rubric, critic) record the provider's real token usage instead of an estimate, including attempts whose reply didn't fit the schema.
+- A failed or unaffordable critic call now lowers the severe agent findings it should have judged to medium, like findings it leaves unjudged, instead of keeping them as reported.
+- A failed license or maintenance lookup is named in the `dependency_audit` collector's detail instead of leaving an empty list that reads as "no problems".
+- The SQLite store indexes runs by the case-folded repository key its queries use; history lookups no longer scan the whole table.
+
+### Fixed
+- With the daily limit spent, per-role models (`MODEL_NAME_NARRATIVE` and the others) could still be called; a run without a base client now gives no role a client.
+
+### Security
+- The local API (`drrepo serve`) rejects requests whose `Host` isn't a loopback name, so a web page whose domain was rebound to 127.0.0.1 (DNS rebinding) can't queue analyses or read reports.
+
 ## [4.1.0] - 2026-12-09
 
 ### Security

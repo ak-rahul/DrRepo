@@ -44,7 +44,7 @@ def _client(tmp_path, report, *, client=LOCAL, store=None, service=None, **confi
     cfg = Config(**{"api_workers": 1, **config})
     queue = JobQueue(service, store, workers=cfg.api_workers, max_queued=cfg.api_max_queued)
     app = create_app(cfg, service=service, queue=queue)  # type: ignore[arg-type]
-    return TestClient(app, client=client), service, store
+    return TestClient(app, client=client, base_url="http://127.0.0.1:8000"), service, store
 
 
 def _wait(api, job_id, headers=None, status=(DONE, FAILED)):
@@ -98,6 +98,11 @@ def test_only_local_callers_are_served(tmp_path, report_dict):  # noqa: F811
             "/analyses", json={"repo_url": URL}, headers={"X-Forwarded-For": "198.51.100.1"}
         )
         assert proxied.status_code == 403
+        # DNS rebinding: a page on another domain resolved to 127.0.0.1.
+        rebound = local.get("/analyses", headers={"Host": "evil.example:8000"})
+        assert rebound.status_code == 403
+        for host in ("localhost:8000", "[::1]:8000", "127.0.0.1"):
+            assert local.get("/analyses", headers={"Host": host}).status_code == 200
 
 
 def test_bad_input_and_a_full_queue(tmp_path, report_dict):  # noqa: F811

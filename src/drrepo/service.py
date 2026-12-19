@@ -39,6 +39,7 @@ from drrepo.report.store import ReportStore, attach_history, open_store
 from drrepo.report.suppressions import Suppression
 from drrepo.report.suppressions import load_file as load_suppression_file
 from drrepo.resilience import CircuitBreaker
+from drrepo.usage import DailyLedger, ledger_path
 
 MAX_REPORTS_IN_MEMORY = 20
 _UNSET: Any = object()
@@ -88,6 +89,10 @@ class AnalysisService:
             if config.enable_dependency_lookup_cache
             else None
         )
+        # Tokens all runs used in the last 24 hours (LLM_DAILY_TOKEN_LIMIT), plus the
+        # budgets of this process's runs in progress, which the ledger can't see yet.
+        self.ledger = DailyLedger(ledger_path(config))
+        self._daily_reserved = 0
         self._reports: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
 
@@ -97,10 +102,11 @@ class AnalysisService:
         progress: ProgressCallback | None = None,
         suppressions: list[Suppression] | None = None,
     ) -> RunContext:
-        """A `RunContext` for one run: shared client/breaker/cache, fresh budget."""
+        """A `RunContext` for one run: shared client/breaker/cache, fresh budget.
+        (`analyze` then fits the budget to LLM_DAILY_TOKEN_LIMIT.)"""
         config = config or self.config
         budget = (
-            TokenBudget(config.llm_token_budget_per_run)
+            TokenBudget(config.llm_token_budget_per_run, enforced=config.enforce_llm_token_budget)
             if config.enable_llm_budget_tracking
             else None
         )
@@ -111,6 +117,8 @@ class AnalysisService:
                 breaker=self.breaker,
                 budget=budget,
                 role_clients=dict(self.role_clients),
+                max_tokens=config.max_tokens,
+                structured_method=config.structured_method(),
             ),
             cache=self.cache,
             suppressions=list(suppressions or []),
@@ -161,7 +169,15 @@ class AnalysisService:
             context.deep_allowed = frozenset(deep_categories)
         if use_history:
             context.deep_investigation_tokens = self._deep_estimate(repo, config)
-        report = self.workflow.run(repo, context, description, ref)
+        daily, reserved = self._reserve_daily_tokens(config, context)
+        if daily:
+            context.emit(daily["note"])
+        try:
+            report = self.workflow.run(repo, context, description, ref)
+        finally:
+            self._record_daily_usage(config, context, reserved)
+        if daily and isinstance(report.get("llm_usage"), dict):
+            report["llm_usage"]["daily"] = daily
 
         if use_history:
             report = attach_history(report, self.store)
@@ -236,6 +252,62 @@ class AnalysisService:
             )
         diff["head_report"] = after
         return diff
+
+    def daily_tokens_left(self, config: Config | None = None) -> int | None:
+        """Tokens LLM_DAILY_TOKEN_LIMIT leaves for the next run (what the last 24 hours
+        used and this process's runs in progress hold), or None without a limit.
+        The limit needs budget tracking: without it no run's usage is known."""
+        config = config or self.config
+        if (
+            not config.llm_daily_token_limit
+            or not config.enable_llm_budget_tracking
+            or self.llm_client is None
+        ):
+            return None
+        used = self.ledger.used(config.model_provider)
+        with self._lock:
+            return max(0, config.llm_daily_token_limit - used - self._daily_reserved)
+
+    def _reserve_daily_tokens(
+        self, config: Config, context: RunContext
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Fit the run's budget to what LLM_DAILY_TOKEN_LIMIT leaves and hold it until
+        the run is recorded, so parallel runs (`drrepo org`, API workers) can't
+        together overshoot the limit. With less than one summary's worth left the
+        run gets no LLM. Returns the report's `llm_usage.daily` block (None without a
+        limit) and the tokens held."""
+        budget = context.llm.budget
+        limit = config.llm_daily_token_limit
+        if self.daily_tokens_left(config) is None or budget is None:
+            return None, 0
+        used = self.ledger.used(config.model_provider)
+        with self._lock:
+            left = max(0, limit - used - self._daily_reserved)
+            reserved = min(budget.max_tokens, left)
+            if left < config.estimated_tokens_per_summary:
+                reserved = 0
+            budget.max_tokens = reserved
+            self._daily_reserved += reserved
+        if not reserved:
+            context.llm = dataclasses.replace(context.llm, client=None)
+            note = (
+                f"Daily token limit reached ({limit - left:,} of {limit:,} used in the last "
+                "24 hours): this run is deterministic. Older usage ages out of the window."
+            )
+        else:
+            note = f"Daily token limit: {left:,} of {limit:,} tokens left in the last 24 hours."
+        return {"limit": limit, "used_before_run": limit - left, "note": note}, reserved
+
+    def _record_daily_usage(self, config: Config, context: RunContext, reserved: int) -> None:
+        """Add the run's tokens to the ledger, then release its hold. Never raises."""
+        budget = context.llm.budget
+        if config.llm_daily_token_limit and budget is not None:
+            try:
+                self.ledger.record(config.model_provider, budget.usage()["used_tokens"])
+            except Exception as e:  # filelock.Timeout is an OSError; the ledger is a convenience
+                logger.warning(f"Token ledger not updated ({type(e).__name__}: {e})")
+        with self._lock:
+            self._daily_reserved -= reserved
 
     def _deep_estimate(self, repo: RepoRef, config: Config) -> int | None:
         """Measured cost of a deep investigation, kept within 4x of the configured

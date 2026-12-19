@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from drrepo.config import Config
 from drrepo.log import logger
@@ -141,6 +142,41 @@ def _clone_commands(clone_url: str, dest: Path, ref: str | None, depth: int = 1)
     ]
 
 
+def _failed(
+    detail: str, status: CollectorStatus = CollectorStatus.ERROR, dest: Path | None = None
+) -> tuple[None, CollectorResult]:
+    """No clone, and why; removes the partial checkout at `dest`."""
+    if dest is not None:
+        remove_tree(dest)
+    return None, CollectorResult(name=NAME, status=status, detail=detail)
+
+
+def _clone_failure_hint(stderr: str, ref: str | None) -> str:
+    """A short explanation of a failed git command for the report, or ""."""
+    if "could not read Username" in stderr or "not found" in stderr.lower():
+        return " (repository is private or does not exist)"
+    if ref and ("couldn't find remote ref" in stderr or "not our ref" in stderr):
+        if _ABBREVIATED_SHA_RE.match(ref):
+            return " (abbreviated SHAs can't be fetched; use the full 40-character SHA)"
+        return f" (no branch, tag, or commit named {ref!r})"
+    return ""
+
+
+def _cloned(
+    repo: RepoRef, dest: Path, commit_sha: str | None, ref: str | None, size_mb: float, **extra: Any
+) -> tuple[ClonedRepo, CollectorResult]:
+    data = {
+        "size_mb": round(size_mb, 1),
+        "full_name": repo.full_name,
+        "commit_sha": commit_sha,
+        "ref": ref,
+        **extra,
+    }
+    return ClonedRepo(path=dest, repo_url=repo.html_url), CollectorResult(
+        name=NAME, status=CollectorStatus.OK, data=data
+    )
+
+
 def clone_repo(
     repo_url: str, config: Config, ref: str | None = None
 ) -> tuple[ClonedRepo | None, CollectorResult]:
@@ -156,12 +192,10 @@ def clone_repo(
         if ref is not None:
             ref = validate_ref(ref)
     except ValueError as e:
-        return None, CollectorResult(name=NAME, status=CollectorStatus.ERROR, detail=str(e))
+        return _failed(str(e))
 
     if shutil.which("git") is None:
-        return None, CollectorResult(
-            name=NAME, status=CollectorStatus.SKIPPED, detail="git executable not found on PATH"
-        )
+        return _failed("git executable not found on PATH", CollectorStatus.SKIPPED)
 
     dest = Path(tempfile.mkdtemp(prefix="drrepo_clone_"))
     target = f"{repo.full_name}@{ref}" if ref else repo.full_name
@@ -173,53 +207,21 @@ def clone_repo(
     if cache and cached_sha:
         dest.rmdir()  # copytree creates it
         if cache.checkout(repo.full_name, cached_sha, depth, dest):
-            return ClonedRepo(path=dest, repo_url=repo.html_url), CollectorResult(
-                name=NAME,
-                status=CollectorStatus.OK,
-                data={
-                    "size_mb": round(dir_size_mb(dest), 1),
-                    "full_name": repo.full_name,
-                    "commit_sha": cached_sha,
-                    "ref": ref,
-                    "cached": True,
-                },
-            )
+            return _cloned(repo, dest, cached_sha, ref, dir_size_mb(dest), cached=True)
         dest.mkdir()
     for args in _clone_commands(repo.clone_url, dest, ref, depth):
         try:
             result = _git(args, cwd=None, timeout=config.clone_timeout_seconds)
         except subprocess.TimeoutExpired:
-            remove_tree(dest)
             logger.warning(f"Clone of {target} timed out after {config.clone_timeout_seconds}s")
-            return None, CollectorResult(
-                name=NAME,
-                status=CollectorStatus.ERROR,
-                detail=f"Clone timed out after {config.clone_timeout_seconds}s",
-            )
+            return _failed(f"Clone timed out after {config.clone_timeout_seconds}s", dest=dest)
         except OSError as e:
-            remove_tree(dest)
-            return None, CollectorResult(
-                name=NAME, status=CollectorStatus.ERROR, detail=f"Could not run git: {e}"
-            )
+            return _failed(f"Could not run git: {e}", dest=dest)
         if result.returncode != 0:
-            remove_tree(dest)
             stderr = result.stderr.strip()
             logger.warning(f"Clone of {target} failed: {stderr[:300]}")
-            if "could not read Username" in stderr or "not found" in stderr.lower():
-                hint = " (repository is private or does not exist)"
-            elif ref and ("couldn't find remote ref" in stderr or "not our ref" in stderr):
-                hint = (
-                    " (abbreviated SHAs can't be fetched; use the full 40-character SHA)"
-                    if _ABBREVIATED_SHA_RE.match(ref)
-                    else f" (no branch, tag, or commit named {ref!r})"
-                )
-            else:
-                hint = ""
-            return None, CollectorResult(
-                name=NAME,
-                status=CollectorStatus.ERROR,
-                detail=f"git clone failed{hint}: {stderr[:300]}",
-            )
+            hint = _clone_failure_hint(stderr, ref)
+            return _failed(f"git clone failed{hint}: {stderr[:300]}", dest=dest)
 
     try:
         head = _git(["-C", str(dest), "rev-parse", "HEAD"], cwd=None, timeout=30)
@@ -230,27 +232,15 @@ def clone_repo(
 
     size_mb = dir_size_mb(dest)
     if size_mb > config.clone_max_size_mb:
-        remove_tree(dest)
         logger.warning(f"Clone of {target} exceeded size cap: {size_mb:.0f}MB")
-        return None, CollectorResult(
-            name=NAME,
-            status=CollectorStatus.SKIPPED,
-            detail=(
-                f"Repository clone is {size_mb:.0f}MB, over the "
-                f"{config.clone_max_size_mb}MB analysis limit"
-            ),
+        return _failed(
+            f"Repository clone is {size_mb:.0f}MB, over the "
+            f"{config.clone_max_size_mb}MB analysis limit",
+            CollectorStatus.SKIPPED,
+            dest,
         )
 
     logger.info(f"Cloned {target} at {(commit_sha or '?')[:12]} ({size_mb:.1f}MB)")
     if cache and commit_sha:
         cache.store(repo.full_name, commit_sha, depth, dest)
-    return ClonedRepo(path=dest, repo_url=repo.html_url), CollectorResult(
-        name=NAME,
-        status=CollectorStatus.OK,
-        data={
-            "size_mb": round(size_mb, 1),
-            "full_name": repo.full_name,
-            "commit_sha": commit_sha,
-            "ref": ref,
-        },
-    )
+    return _cloned(repo, dest, commit_sha, ref, size_mb)

@@ -13,8 +13,6 @@ pass on:
 - `fence` wraps text in markers carrying a random nonce, so text inside a
   prompt can't close its own fence (a planted `README>>>` stays inside).
 - `unfence` removes those markers again, for traces shown to people.
-- `hidden_chars` counts the invisible characters `sanitize` would remove; the
-  prompt-injection collector reports them.
 
 Pure functions, no I/O.
 """
@@ -40,8 +38,6 @@ _HIDDEN_RE = re.compile(
     "\u200b-\u200d\u2060\ufeff"  # zero-width space/joiners, word joiner, BOM
     "]"
 )
-_BIDI_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
-_TAG_RE = re.compile("[\U000e0000-\U000e007f]")
 _LABEL_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
 _FENCE_RE = re.compile(r"<<<([A-Z][A-Z0-9_]{0,31})-([0-9a-f]{8})\n(.*?)\n\1-\2>>>", re.DOTALL)
 
@@ -80,8 +76,3 @@ def fence(label: str, text: object, max_chars: int | None = None) -> str:
 def unfence(text: str) -> str:
     """`text` with every `fence` wrapper removed (the content stays)."""
     return _FENCE_RE.sub(lambda m: m.group(3), text)
-
-
-def hidden_chars(text: str) -> dict[str, int]:
-    """Counts of invisible characters in `text`: bidi controls and Unicode tag characters."""
-    return {"bidi": len(_BIDI_RE.findall(text)), "tag": len(_TAG_RE.findall(text))}

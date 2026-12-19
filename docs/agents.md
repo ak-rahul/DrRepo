@@ -78,7 +78,7 @@ All tools are read-only and treat every argument as hostile; see [architecture.m
 | Request size | `INVESTIGATION_CONTEXT_TOKENS` (system prompt, tool schemas, conversation and `MAX_TOKENS`): older tool results are cleared and each result is cut to a third of the conversation budget | 32,000 |
 | Model-call retries | rate limits, 5xx and malformed tool calls the model generated retry up to 5 times, waiting the provider's `retry-after` when it fits in the time budget; a daily quota or a `retry-after` over 60 s fails at once | — |
 | Concurrency | `LLM_MAX_PARALLEL_INVESTIGATIONS` (`0` = unlimited) | 0 |
-| Tokens | counted against the run's `TokenBudget` | 60,000 per run |
+| Tokens | every model call is recorded against the run's `TokenBudget` as it happens (the provider's usage, else an estimate). With `ENFORCE_LLM_TOKEN_BUDGET`, an investigation that can't afford its first request is skipped, and once the budget can't cover another round trip further tool calls are answered "budget used up", so the agent submits what it found. On Anthropic, each round trip reuses the provider's prompt cache | 60,000 per run |
 | Provider failures | the shared `CircuitBreaker` opens after `LLM_CIRCUIT_BREAKER_THRESHOLD` failures | 3 |
 
 ### Grounding check
@@ -109,7 +109,7 @@ A high or critical agent finding moves scores, so it gets a second, independent 
 | `reject` | `low`, title prefixed `[disputed]`, reason appended; the finding stays in the report |
 | no answer | lowered to `medium`, reason appended |
 
-The critic can never raise a severity, remove a finding, or touch a scanner finding, and a failed call changes nothing, so the worst a prompt injection in the analyzed code can achieve is a visible "disputed" agent finding. The category's notes record the verdict counts. `drrepo eval` measures the critic against human labels: how many disputed findings were labeled false positives, and how many labeled false positives it caught. Turn it off with `ENABLE_AGENT_CRITIC=false`.
+The critic can never raise a severity, remove a finding, or touch a scanner finding, and a failed or unaffordable call lowers every severe agent finding it should have judged to medium (as for findings it leaves unjudged), so the worst a prompt injection in the analyzed code can achieve is a visible "disputed" agent finding. The category's notes record the verdict counts. `drrepo eval` measures the critic against human labels: how many disputed findings were labeled false positives, and how many labeled false positives it caught. Turn it off with `ENABLE_AGENT_CRITIC=false`.
 
 ### Score bound
 

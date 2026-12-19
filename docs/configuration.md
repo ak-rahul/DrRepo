@@ -18,6 +18,8 @@ The tables below list each variable with its default. Invalid values (`ENABLE_SE
 | `OPENAI_API_KEY` | — | required when the provider is `openai` |
 | `ANTHROPIC_API_KEY` | — | required when the provider is `anthropic` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server for the `ollama` provider (no key) |
+| `OPENAI_BASE_URL` | empty | any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek, NVIDIA, vLLM…) with `MODEL_PROVIDER=openai`; needs `OPENAI_API_KEY` and `MODEL_NAME` |
+| `STRUCTURED_OUTPUT_METHOD` | empty | how structured outputs are requested: `function_calling`, `json_schema` or `json_mode`. Empty is the provider's default, or `function_calling` when `OPENAI_BASE_URL` is set (compatible servers support it more widely) |
 | `TEMPERATURE` | `0.3` | |
 | `MAX_TOKENS` | `2000` | max completion tokens per call |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `60` | per HTTP request to the provider |
@@ -87,6 +89,8 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `LLM_CIRCUIT_BREAKER_TIMEOUT_SECONDS` | `300` | open time before one probe call is allowed |
 | `ENABLE_LLM_BUDGET_TRACKING` | `true` | |
 | `LLM_TOKEN_BUDGET_PER_RUN` | `60000` | reset at the start of every run |
+| `ENFORCE_LLM_TOKEN_BUDGET` | `true` | no LLM call starts that the rest of the budget can't cover: summaries fall back to automated text, an investigation that can't afford its first request is skipped, and one that runs out stops calling tools and submits what it found. `false`: the budget only sizes the plan |
+| `LLM_DAILY_TOKEN_LIMIT` | `0` (`200000` on Groq) | tokens all runs on this machine may use in any 24 hours, per provider (`0` = no limit). Usage is kept in `llm_usage.json` next to the store. A run's budget shrinks to what is left, and runs in progress in the same process hold theirs, so parallel runs (`drrepo org`, API workers) share the limit; with less than one summary's worth left the run is deterministic. Needs `ENABLE_LLM_BUDGET_TRACKING`. `drrepo doctor` shows the last 24 hours' usage |
 | `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION` | `12000` | expected cost of one deep investigation (a lite one costs half) until score history has measurements; measured estimates stay within ¼× and 4× of this |
 | `ESTIMATED_TOKENS_PER_SUMMARY` | `1500` | expected cost of one summary, rubric, planner or critic call; the planner sets these aside before sizing investigations, so a tight budget still leaves room for every category's summary |
 | `ENABLE_DEPENDENCY_LOOKUP_CACHE` | `true` | in-memory, per process |
@@ -117,3 +121,5 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 - **Fast and cheap:** `ENABLE_DEEP_INVESTIGATION=false ENABLE_SEMGREP=false` gives a typical run in under 30 seconds.
 - **Free-tier Groq** (8,000 tokens per minute per model) is the default: `[providers.groq]` sets `LLM_MAX_PARALLEL_INVESTIGATIONS=1`, `INVESTIGATION_CONTEXT_TOKENS=7000` and `INVESTIGATOR_TIMEOUT_SECONDS=240`. Investigations then run one at a time, each request fits the per-minute limit, and rate-limit waits (the provider's `retry-after`) fit in the time budget. A run takes several minutes. If the provider keeps failing, the breaker opens after 3 failures and the rest of the run finishes deterministically. On a paid Groq tier, raise the three in `.env.local` (for example `0`, `32000` and `90`).
 - **Thorough:** raise `LLM_TOKEN_BUDGET_PER_RUN` to `150000` and `MAX_TOOL_CALLS_PER_INVESTIGATOR` to `15`.
+- **Batches on a free tier** (`drrepo org`, `drrepo eval`): `LLM_DAILY_TOKEN_LIMIT` keeps every run together under the provider's daily quota (Groq's free tier sets it to 200,000); once it is spent, later runs finish deterministically instead of failing on the provider's 429.
+- **Another provider through an OpenAI-compatible API:** `MODEL_PROVIDER=openai`, `OPENAI_BASE_URL=https://openrouter.ai/api/v1`, `OPENAI_API_KEY=…`, `MODEL_NAME=<a model that endpoint serves>`. If structured outputs fail, try `STRUCTURED_OUTPUT_METHOD=json_mode`.

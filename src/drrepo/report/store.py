@@ -229,7 +229,10 @@ class SQLiteStore:
                     record TEXT NOT NULL,
                     report TEXT
                 );
-                CREATE INDEX IF NOT EXISTS runs_by_repo ON runs (repo_key, id);
+                -- Every lookup matches lower(repo_key): only an index on that
+                -- expression serves it (the old plain one never did).
+                DROP INDEX IF EXISTS runs_by_repo;
+                CREATE INDEX IF NOT EXISTS runs_by_repo_key ON runs (lower(repo_key), id);
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,

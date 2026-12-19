@@ -19,6 +19,12 @@ class CircuitOpenError(DrRepoError):
     """
 
 
+class BudgetExhaustedError(DrRepoError):
+    """An LLM call was refused before it started: the run's token budget can't cover
+    it (`ENFORCE_LLM_TOKEN_BUDGET`). Callers fall back to deterministic output, as
+    for any failed LLM call; it never counts as a provider failure."""
+
+
 class InvestigationError(DrRepoError):
     """A deep investigation produced no result. `reason` is user-presentable and
     completes the sentence "Deep investigation ..."."""

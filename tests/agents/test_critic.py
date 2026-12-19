@@ -16,7 +16,7 @@ from drrepo.agents.critic import (
 )
 from drrepo.agents.grounding import UNVERIFIED_MARK
 from drrepo.agents.llm import LLMRuntime, TokenBudget
-from drrepo.errors import CircuitOpenError
+from drrepo.errors import BudgetExhaustedError, CircuitOpenError
 from drrepo.models import Category, Issue, Location, Severity
 
 
@@ -122,12 +122,19 @@ def test_no_candidates_means_no_call(clone):
     assert result.note() is None
 
 
-def test_a_failed_call_changes_nothing(clone):
-    issues = [_issue()]
-    result = review(_llm(error=CircuitOpenError("open")), issues, clone)
-    assert result.issues == issues
+@pytest.mark.parametrize(
+    "error", [CircuitOpenError("open"), BudgetExhaustedError("spent")], ids=["breaker", "budget"]
+)
+def test_a_failed_call_lowers_severe_findings(clone, error):
+    issues = [_issue(), _issue(Severity.MEDIUM, title="M")]
+    result = review(_llm(error=error), issues, clone)
+    assert len(result.issues) == len(issues)  # nothing is ever removed
+    assert result.issues[0].severity == Severity.MEDIUM
+    assert "(Critic: unavailable; lowered to medium.)" in result.issues[0].description
+    assert result.issues[1] == issues[1]  # not a candidate: untouched
     assert result.note() == (
-        "Critic unavailable (CircuitOpenError); severe agent findings were not re-checked."
+        f"Critic unavailable ({type(error).__name__}); severe agent findings were not "
+        "re-checked and were lowered to medium."
     )
 
 

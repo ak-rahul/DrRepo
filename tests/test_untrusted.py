@@ -3,7 +3,6 @@ import pytest
 from drrepo.untrusted import (
     TRUNCATION_MARK,
     fence,
-    hidden_chars,
     one_line,
     sanitize,
     unfence,
@@ -63,8 +62,3 @@ def test_fence_sanitizes_and_rejects_bad_labels():
 def test_unfence_restores_content():
     text = f"before\n{fence('TOOL_OUTPUT', 'a.py:1: x')}\nafter"
     assert unfence(text) == "before\na.py:1: x\nafter"
-
-
-def test_hidden_chars_counts_bidi_and_tags():
-    assert hidden_chars("a\u202eb\u2066c\U000e0041") == {"bidi": 2, "tag": 1}
-    assert hidden_chars("clean") == {"bidi": 0, "tag": 0}

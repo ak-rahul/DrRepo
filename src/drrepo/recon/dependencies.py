@@ -534,20 +534,25 @@ def collect_dependency_audit(
             )
         vulnerabilities = build_vulnerabilities(client, ids, lookup_cache, deps.dev)
 
+        # Degraded, not failed: the vulnerability data is still valid, but the
+        # report must say what's missing, or an empty list reads as "no problems".
+        degraded: list[str] = []
         licenses: list[dict[str, Any]] = []
         if config.enable_license_audit:
             try:
                 licenses = query_licenses(client, runtime, lookup_cache)  # dev tools never ship
-            except Exception as e:  # degraded, not failed: vuln data is still valid
+            except Exception as e:
                 logger.warning(f"deps.dev license audit failed: {e}")
+                degraded.append(f"license audit failed ({type(e).__name__})")
 
         maintenance: list[dict[str, Any]] = []
         if config.enable_maintenance_audit:
             try:
                 # Shares the license pass's version lookups through the cache.
                 maintenance = query_maintenance(client, runtime, lookup_cache)
-            except Exception as e:  # degraded, not failed
+            except Exception as e:
                 logger.warning(f"deps.dev maintenance audit failed: {e}")
+                degraded.append(f"maintenance audit failed ({type(e).__name__})")
 
     runtime_vulnerable = sorted(
         {(v["ecosystem"], v["package"]) for v in vulnerabilities if not v.get("dev")}
@@ -564,4 +569,5 @@ def collect_dependency_audit(
             "licenses": licenses,
             "maintenance": maintenance,
         },
+        detail="; ".join(degraded) or None,
     )
