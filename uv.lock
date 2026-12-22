@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -899,15 +899,15 @@ wheels = [
 
 [[package]]
 name = "hadolint-py"
-version = "2.15.1.3"
+version = "2.16.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1f/50/7247e68fefc7a183d71ec6dd71ee6c6be5d3ec3be4685f0ccb4ba07b9349/hadolint_py-2.15.1.3.tar.gz", hash = "sha256:9f9a0aa6d5e31a5e39e67202f3e57e6826afac21cf5404edc82bc7e44db6b06c", size = 13333, upload-time = "2026-10-29T13:54:16.304Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/23/967b8fc43873565b9aeb7dcbb173b28adb09ded7094dd9f94d1b0bab4562/hadolint_py-2.16.1.0.tar.gz", hash = "sha256:f2fca4eccf467b7d3689ac2da94932f755424fa82259e5060bb7251e8ce05ddc", size = 15877, upload-time = "2026-12-07T21:23:26.785Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/60/09c5f8c56574632750404dd300263cb231a4fcc986307771cb57785a23bd/hadolint_py-2.15.1.3-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:87f75071c33990f20e14feb6a601faa7eba3f5040822c1241f747907edeb5e20", size = 4901336, upload-time = "2026-10-29T13:54:02.49Z" },
-    { url = "https://files.pythonhosted.org/packages/e5/86/c49e1fad523a8cf49245b2ec80f4b4796db578075e8b2895448832fd62aa/hadolint_py-2.15.1.3-py3-none-macosx_11_0_arm64.whl", hash = "sha256:1887a9793d4fc7e4ca8398dd3d02070bd8ef54303c424d79d6c02ff53059cfc7", size = 21352754, upload-time = "2026-10-29T13:54:05.04Z" },
-    { url = "https://files.pythonhosted.org/packages/96/db/0f1aae15f42038d9208d30ceeb235d35123cb3fd17e955f1bf8a28c72819/hadolint_py-2.15.1.3-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:87408ef7c95c9d989ec5939e540304f5a56516f04733cd01587d11cb0b77b6d8", size = 13065750, upload-time = "2026-10-29T13:54:08.242Z" },
-    { url = "https://files.pythonhosted.org/packages/ad/db/f49006d8ab98b897dd6dcf70a3c4c8c2f3fa6a18c444bc7ca0a766028501/hadolint_py-2.15.1.3-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:d52cd0f22c3070087bdabd20500d2fa68bcc1ec670a5e660302eb7b19cea5196", size = 12157847, upload-time = "2026-10-29T13:54:11.184Z" },
-    { url = "https://files.pythonhosted.org/packages/c7/a1/ffd8a1bb94691007925324a2f2e20058229169bfc37aa582593843054c2b/hadolint_py-2.15.1.3-py3-none-win_amd64.whl", hash = "sha256:828f049507aa14e75db4ce2ab87302e98cf9cea8ab2a691f9d2122a8f95a31f4", size = 15596745, upload-time = "2026-10-29T13:54:13.924Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/c9/f44a9a471a340096d38c20523e259b11428e4734bd2f03d64b34055ae55f/hadolint_py-2.16.1.0-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:85f4c1fdf4841819ea40ca42e38ea10f4f3c8716b9ffb7f661ff5f1f176b1998", size = 5023930, upload-time = "2026-12-07T21:23:16.201Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/71/77379a66986ed848ac60a42ee15f02a2d91366572caa089634fca346afa3/hadolint_py-2.16.1.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:e6726981573c8e2ee70726222549c675748550408e864a86fe71e6548590ba32", size = 21793037, upload-time = "2026-12-07T21:23:18.25Z" },
+    { url = "https://files.pythonhosted.org/packages/55/6c/59619607238880e81fb17be644acb02d4e2fde34f6b0d4c6340450352f3e/hadolint_py-2.16.1.0-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:6f2382a7d949e7d8735366ddd0eedc1a7cda832a0485ba658861bdbf6856a355", size = 13288461, upload-time = "2026-12-07T21:23:20.535Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/ee/04946a4068c55753204fa4f29678acf50317e349e88ff5768c48fa808708/hadolint_py-2.16.1.0-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:3264acc6e06f00b26f00c13c59ced6d79358a0be64e1095bd81371ee87605044", size = 12376717, upload-time = "2026-12-07T21:23:22.545Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/f9/879b1edb295f6f3b477beebd58e4aef7819dad2155c8e7ccd81eeaba0105/hadolint_py-2.16.1.0-py3-none-win_amd64.whl", hash = "sha256:928752e6bb6a9c0c6fbd156e30bff8404c32659c0255c186e082b27188ff2e0b", size = 15906807, upload-time = "2026-12-07T21:23:24.746Z" },
 ]
 
 [[package]]
