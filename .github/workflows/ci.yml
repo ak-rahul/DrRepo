@@ -117,14 +117,14 @@ jobs:
       - run: uv tool install "semgrep==${SEMGREP_VERSION}"
       - run: uv run pytest -m integration -v
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}  # the run's own token: public reads, no secret to expire
       # Shallow evaluation set vs. evals/baseline.json. The baseline is recorded
       # without semgrep, so semgrep stays off here too; the table goes to the job summary.
       - name: Evaluation set
         run: uv run drrepo eval --log-file "" -o eval.md
         env:
           ENABLE_SEMGREP: "false"
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}  # the run's own token: public reads, no secret to expire
       - name: Publish evaluation table
         if: always()
         run: test -f eval.md && cat eval.md >> "$GITHUB_STEP_SUMMARY" || true

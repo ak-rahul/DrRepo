@@ -7,13 +7,13 @@
       "dependencies": 90.5,
       "documentation": 64.0,
       "maintainability": 100.0,
-      "security": 88.2
+      "security": 68.5
     },
     "collector_errors": {},
     "commit_sha": "6771a04893780166e4b7826b63599f43ac30d00a",
     "deep_categories": [],
     "disputed_agent_findings": [],
-    "elapsed_seconds": 5.2,
+    "elapsed_seconds": 5.7,
     "findings": [
       "attrs|code_quality|lizard|high-complexity|src/attr/_make.py",
       "attrs|code_quality|lizard|long-function|src/attr/_make.py",
@@ -28,18 +28,26 @@
       "attrs|documentation|readme_analyzer|missing-section-installation|README.md",
       "attrs|documentation|readme_analyzer|missing-section-license|README.md",
       "attrs|security|bandit|B112|src/attr/validators.py",
-      "attrs|security|bandit|B307|src/attr/_make.py"
+      "attrs|security|bandit|B307|src/attr/_make.py",
+      "attrs|security|injection_scan|inline-suppression|src/attr/validators.py",
+      "attrs|security|scorecard|Code-Review|",
+      "attrs|security|zizmor|artipacked|.github/workflows/build-docset.yml",
+      "attrs|security|zizmor|cache-poisoning|.github/workflows/codspeed.yml",
+      "attrs|security|zizmor|dependabot-cooldown|.github/dependabot.yml",
+      "attrs|security|zizmor|excessive-permissions|.github/workflows/pypi-package.yml",
+      "attrs|security|zizmor|template-injection|.github/workflows/ci.yml",
+      "attrs|security|zizmor|unpinned-uses|.github/workflows/build-docset.yml"
     ],
-    "overall": 83.1,
+    "overall": 77.2,
     "provenance": {
       "instructions": {
         "code_quality": "8a69f6e16a67",
         "dependencies": "d67d526ac0c9",
-        "documentation": "9d8d04e5538a",
+        "documentation": "59752a5b2099",
         "maintainability": "7d20d3ff7a6b",
-        "planner": "fc89a990bd01",
+        "planner": "76dda68c581a",
         "security": "46f0b39749f3",
-        "shared": "a7713c4ea74b"
+        "shared": "186e50888702"
       },
       "llm": null,
       "tools": {
@@ -63,13 +71,13 @@
       "dependencies": 100.0,
       "documentation": 48.0,
       "maintainability": 98.0,
-      "security": 17.5
+      "security": 15.5
     },
     "collector_errors": {},
     "commit_sha": "874ca2bc1c30d93a4ac6e36a15ed685eafe89097",
     "deep_categories": [],
     "disputed_agent_findings": [],
-    "elapsed_seconds": 6.0,
+    "elapsed_seconds": 5.2,
     "findings": [
       "click|code_quality|lizard|high-complexity|src/click/core.py",
       "click|code_quality|lizard|very-high-complexity|src/click/core.py",
@@ -88,18 +96,24 @@
       "click|security|bandit|B607|src/click/_termui_impl.py",
       "click|security|scorecard|Branch-Protection|",
       "click|security|scorecard|SAST|",
-      "click|security|scorecard|Signed-Releases|"
+      "click|security|scorecard|Signed-Releases|",
+      "click|security|zizmor|artipacked|.github/workflows/publish.yaml",
+      "click|security|zizmor|cache-poisoning|.github/workflows/publish.yaml",
+      "click|security|zizmor|dependabot-cooldown|.github/dependabot.yml",
+      "click|security|zizmor|excessive-permissions|.github/workflows/publish.yaml",
+      "click|security|zizmor|template-injection|.github/workflows/publish.yaml",
+      "click|security|zizmor|unpinned-uses|.github/workflows/publish.yaml"
     ],
-    "overall": 65.4,
+    "overall": 64.8,
     "provenance": {
       "instructions": {
         "code_quality": "8a69f6e16a67",
         "dependencies": "d67d526ac0c9",
-        "documentation": "9d8d04e5538a",
+        "documentation": "59752a5b2099",
         "maintainability": "7d20d3ff7a6b",
-        "planner": "fc89a990bd01",
+        "planner": "76dda68c581a",
         "security": "46f0b39749f3",
-        "shared": "a7713c4ea74b"
+        "shared": "186e50888702"
       },
       "llm": null,
       "tools": {
@@ -129,7 +143,7 @@
     "commit_sha": "096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
     "deep_categories": [],
     "disputed_agent_findings": [],
-    "elapsed_seconds": 6.0,
+    "elapsed_seconds": 5.5,
     "findings": [
       "itsdangerous|code_quality|duplication|duplicated-code|src/itsdangerous/serializer.py",
       "itsdangerous|documentation|readme_analyzer|missing-section-contributing|README.md",
@@ -151,11 +165,11 @@
       "instructions": {
         "code_quality": "8a69f6e16a67",
         "dependencies": "d67d526ac0c9",
-        "documentation": "9d8d04e5538a",
+        "documentation": "59752a5b2099",
         "maintainability": "7d20d3ff7a6b",
-        "planner": "fc89a990bd01",
+        "planner": "76dda68c581a",
         "security": "46f0b39749f3",
-        "shared": "a7713c4ea74b"
+        "shared": "186e50888702"
       },
       "llm": null,
       "tools": {
@@ -179,13 +193,13 @@
       "dependencies": 100.0,
       "documentation": 23.0,
       "maintainability": 98.0,
-      "security": 91.5
+      "security": 74.1
     },
     "collector_errors": {},
     "commit_sha": "28ace20b140d15c083e1cbc163ee6b7778ba098c",
     "deep_categories": [],
     "disputed_agent_findings": [],
-    "elapsed_seconds": 4.9,
+    "elapsed_seconds": 3.9,
     "findings": [
       "markupsafe|documentation|doc_checks|docstring-coverage|src/markupsafe/__init__.py",
       "markupsafe|documentation|readme_analyzer|missing-section-contributing|README.md",
@@ -199,18 +213,23 @@
       "markupsafe|security|bandit|B603|bench.py",
       "markupsafe|security|scorecard|Branch-Protection|",
       "markupsafe|security|scorecard|Code-Review|",
-      "markupsafe|security|scorecard|SAST|"
+      "markupsafe|security|scorecard|SAST|",
+      "markupsafe|security|zizmor|artipacked|.github/workflows/pre-commit.yaml",
+      "markupsafe|security|zizmor|cache-poisoning|.github/workflows/publish.yaml",
+      "markupsafe|security|zizmor|excessive-permissions|.github/workflows/pre-commit.yaml",
+      "markupsafe|security|zizmor|template-injection|.github/workflows/publish.yaml",
+      "markupsafe|security|zizmor|unpinned-uses|.github/workflows/publish.yaml"
     ],
-    "overall": 85.6,
+    "overall": 80.4,
     "provenance": {
       "instructions": {
         "code_quality": "8a69f6e16a67",
         "dependencies": "d67d526ac0c9",
-        "documentation": "9d8d04e5538a",
+        "documentation": "59752a5b2099",
         "maintainability": "7d20d3ff7a6b",
-        "planner": "fc89a990bd01",
+        "planner": "76dda68c581a",
         "security": "46f0b39749f3",
-        "shared": "a7713c4ea74b"
+        "shared": "186e50888702"
       },
       "llm": null,
       "tools": {
@@ -234,13 +253,13 @@
       "dependencies": 97.5,
       "documentation": 61.0,
       "maintainability": 100.0,
-      "security": 39.5
+      "security": 37.6
     },
     "collector_errors": {},
     "commit_sha": "0e322af87745eff34caffe4df68456ebc20d9068",
     "deep_categories": [],
     "disputed_agent_findings": [],
-    "elapsed_seconds": 5.9,
+    "elapsed_seconds": 6.9,
     "findings": [
       "requests|code_quality|lizard|high-complexity|src/requests/models.py",
       "requests|code_quality|ruff|B004|src/requests/hooks.py",
@@ -260,18 +279,21 @@
       "requests|security|bandit|B605|setup.py",
       "requests|security|bandit|B607|setup.py",
       "requests|security|scorecard|Signed-Releases|",
-      "requests|security|secret_scan|Private Key Block|tests/certs/expired/ca/ca-private.key"
+      "requests|security|secret_scan|Private Key Block|tests/certs/expired/ca/ca-private.key",
+      "requests|security|zizmor|artipacked|.github/workflows/codeql-analysis.yml",
+      "requests|security|zizmor|dependabot-cooldown|.github/dependabot.yml",
+      "requests|security|zizmor|excessive-permissions|.github/workflows/close-issues.yml"
     ],
-    "overall": 65.4,
+    "overall": 64.9,
     "provenance": {
       "instructions": {
         "code_quality": "8a69f6e16a67",
         "dependencies": "d67d526ac0c9",
-        "documentation": "9d8d04e5538a",
+        "documentation": "59752a5b2099",
         "maintainability": "7d20d3ff7a6b",
-        "planner": "fc89a990bd01",
+        "planner": "76dda68c581a",
         "security": "46f0b39749f3",
-        "shared": "a7713c4ea74b"
+        "shared": "186e50888702"
       },
       "llm": null,
       "tools": {
