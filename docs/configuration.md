@@ -42,7 +42,7 @@ If the provider's key is missing, DrRepo runs without an LLM: findings and score
 | `CLONE_MAX_SIZE_MB` | `300` | larger clones are deleted and clone-based collectors are skipped |
 | `CLONE_CACHE_TTL_SECONDS` | `0` | reuse a clone of the same commit for this long (`0` = off). Worth it for `drrepo serve`, the UI and `drrepo diff --deep` |
 | `CLONE_CACHE_MAX_MB` | `2000` | the cache's size cap; the oldest entries go first |
-| `CLONE_CACHE_DIR` | system temp `drrepo-clone-cache` | where cached clones live |
+| `CLONE_CACHE_DIR` | system temp `drrepo-clone-cache` | where cached clones live. On Linux and macOS it must belong to you and be writable only by you (another user could otherwise plant a clone); if not, the cache stays off with a warning |
 | `ENABLE_SCANNER_LIMITS` | `true` | on Linux, run scanners and `git log` under `prlimit` caps |
 | `SCANNER_FILE_SIZE_MB` | `512` | largest file a scanner process may write |
 | `SCANNER_MEMORY_MB` | `0` | address-space cap per scanner process (`0` = off; tools like hadolint reserve far more virtual memory than they use). In container mode, the container's memory limit |

@@ -38,6 +38,30 @@ def test_added_secrets_reads_only_added_lines_with_their_line_numbers():
     ]
 
 
+def test_an_added_line_that_looks_like_a_file_header_is_content():
+    """`++ b/x` added shows as `+++ b/x`; it must not rename or hide later findings."""
+    stream = [
+        "\x00" + "a" * 40 + " 2026-01-02T00:00:00+00:00\n",
+        "--- a/app.py\n",
+        "+++ b/app.py\n",
+        "@@ -1,2 +1,3 @@\n",
+        "--- not a header\n",  # a removed line reading "-- not a header"
+        "-old\n",
+        "\\ No newline at end of file\n",
+        "+++ /dev/null\n",  # an added line reading "++ /dev/null"
+        "+++ b/elsewhere.py\n",
+        f'+KEY = "{AWS_KEY}"\n',
+        "--- a/next.py\n",
+        "+++ b/next.py\n",
+        "@@ -0,0 +7 @@\n",  # an omitted count is one line
+        f'+T = "{GH_TOKEN}"\n',
+    ]
+    assert [(f["file"], f["line"], f["rule"]) for f in added_secrets(stream)] == [
+        ("app.py", 3, "AWS Access Key"),
+        ("next.py", 7, "GitHub Token"),
+    ]
+
+
 def test_git_log_never_runs_diff_drivers():
     cmd = git_log_command(Path(), 5)
     assert {"--no-ext-diff", "--no-textconv", "credential.helper="} <= set(cmd)

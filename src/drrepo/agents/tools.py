@@ -68,15 +68,10 @@ def resolve_safe_path(root: Path, requested: str) -> Path:
 
 
 def _safe_glob(glob: str | None) -> str | None:
-    if glob is None:
-        return None
+    if glob is None or not glob.strip():
+        return None  # models send "" for "no filter"
     glob = glob.strip()
-    if (
-        not glob
-        or ".." in glob.replace("\\", "/").split("/")
-        or glob.startswith(("/", "\\"))
-        or ":" in glob
-    ):
+    if ".." in glob.replace("\\", "/").split("/") or glob.startswith(("/", "\\")) or ":" in glob:
         raise PathEscapesSandboxError(
             f"Glob {glob!r} must be a relative pattern like '*.py' or 'src/**/*.ts'"
         )
@@ -220,6 +215,11 @@ def make_file_tools(clone_root: str) -> list[Any]:
             if text is None:
                 continue
             for line_no, line in enumerate(text.splitlines(), start=1):
+                # Each line may take up to the per-line timeout, so a slow (not
+                # catastrophic) pattern over one big file would outlast the
+                # budget if it were only checked between files.
+                if line_no % 256 == 0 and time.monotonic() > deadline:
+                    break
                 if len(line) > MAX_SEARCH_LINE_CHARS:
                     continue
                 try:
@@ -409,8 +409,6 @@ def make_git_history_tools(
     return [get_file_git_history]
 
 
-# ------------------------------------------------------------- registry ---
-
 # -------------------------------------------------------------- symbols ---
 
 MAX_DEFINITIONS_SHOWN = 20
@@ -518,6 +516,8 @@ def make_symbol_tools(clone_root: str, index: SymbolIndex | None = None) -> list
 
     return [find_definition, find_references, outline]
 
+
+# ------------------------------------------------------------- registry ---
 
 TOOL_FAMILIES = ("files", "scanners", "dependencies", "git_history", "symbols")
 

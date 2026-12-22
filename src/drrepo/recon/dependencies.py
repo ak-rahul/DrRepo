@@ -430,7 +430,11 @@ def _import_pattern(ecosystem: str, name: str) -> re.Pattern[str] | None:
     if ecosystem == "PyPI":
         modules = _PYPI_IMPORT_ALIASES.get(name, (name.replace("-", "_"),))
         alternatives = "|".join(re.escape(m) for m in modules)
-        return re.compile(rf"^\s*(?:from|import)\s+(?:{alternatives})(?=[\s.,;]|$)", re.MULTILINE)
+        # `[ \t]`, not `\s`: under MULTILINE, `^\s*` runs across line breaks and
+        # is quadratic on a file of blank lines (minutes for 80 KB, per package).
+        return re.compile(
+            rf"^[ \t]*(?:from|import)[ \t]+(?:{alternatives})(?=[\s.,;]|$)", re.MULTILINE
+        )
     if ecosystem == "npm":
         quoted = re.escape(name)
         return re.compile(rf"""(?:require\(|from\s+|import\s*\(?)\s*['"]{quoted}(?:/[^'"]*)?['"]""")

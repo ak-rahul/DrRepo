@@ -17,7 +17,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -86,6 +88,34 @@ class CloneCache:
         root = Path(config.clone_cache_dir) if config.clone_cache_dir else default_cache_dir()
         return cls(root, config.clone_cache_ttl_seconds, config.clone_cache_max_mb)
 
+    def _private_root(self) -> bool:
+        """The cache root exists and only this user can write to it.
+
+        The default root sits in the system temp directory, which on Linux and
+        macOS other local users share: an entry they planted would be audited as
+        the real commit. So on POSIX the root must be a real directory owned by
+        this user and not writable by group or others; otherwise caching is off.
+        """
+        try:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if sys.platform == "win32":  # the temp directory is per user
+                return True
+            info = os.lstat(self.root)
+        except OSError as e:
+            logger.warning(f"Clone cache disabled: {self.root} is unusable ({e})")
+            return False
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            logger.warning(
+                f"Clone cache disabled: {self.root} must be a directory owned by you "
+                "and writable only by you"
+            )
+            return False
+        return True
+
     def _entry(self, full_name: str, sha: str, depth: int) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", full_name.lower())
         return self.root / f"{safe}@{sha}-d{depth}"
@@ -94,6 +124,8 @@ class CloneCache:
         """Copy a fresh cached clone into `dest` (which must not exist). True on a hit."""
         entry = self._entry(full_name, sha, depth)
         with _lock:
+            if not self._private_root():
+                return False
             self._evict_safely()
             if not entry.is_dir():
                 return False
@@ -110,11 +142,10 @@ class CloneCache:
         """Keep a copy of a finished clone (`source` stays the caller's)."""
         entry = self._entry(full_name, sha, depth)
         with _lock:
-            if entry.exists():
+            if not self._private_root() or entry.exists():
                 return
             staging = entry.with_name(entry.name + f".tmp{os.getpid()}")
             try:
-                self.root.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(source, staging, symlinks=True)
                 staging.replace(entry)
                 os.utime(entry)  # copytree copies the clone's mtime; the TTL counts from now

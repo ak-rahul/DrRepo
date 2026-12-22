@@ -1,5 +1,7 @@
 """Pure view helpers behind the Streamlit UI."""
 
+import time
+
 import pytest
 
 from drrepo.interfaces import ui_data as ui
@@ -20,6 +22,13 @@ from drrepo.interfaces import ui_data as ui
 )
 def test_escape_markdown(raw, escaped):
     assert ui.escape_markdown(raw) == escaped
+
+
+def test_escape_markdown_keeps_indentation_and_is_linear_on_blank_lines():
+    assert ui.escape_markdown("a\n\n  - b\n\t2) c") == "a\n\n  \\- b\n\t2\\) c"
+    started = time.monotonic()
+    ui.escape_markdown("\n" * 100_000 + "x")
+    assert time.monotonic() - started < 1
 
 
 def _issue(title, severity="high", category="security", source="bandit", file="a.py", rule="B1"):

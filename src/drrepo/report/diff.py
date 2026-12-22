@@ -33,7 +33,7 @@ DIFF_SCHEMA_VERSION = "1.0"
 # Rule ids that name a kind of finding rather than one check; the title identifies those.
 _GENERIC_RULE_IDS = {None, "", "agent-finding"}
 _MARKS = re.compile(r"^(?:\[(?:unverified|disputed)\]\s*)+")
-_COUNT_SUFFIX = re.compile(r"\s*\(\d+ occurrences?\)$")
+_COUNT_SUFFIX = re.compile(r"\(\d+ occurrences?\)$")  # the caller strips the space before it
 # Sources whose findings are about the repository's README, not one file's content.
 _README_SOURCES = {"readme_analyzer", "doc_rubric"}
 

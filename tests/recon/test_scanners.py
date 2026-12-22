@@ -14,7 +14,7 @@ from drrepo.recon.scanners import (
     run_ruff,
     run_semgrep,
 )
-from drrepo.recon.secrets import scan_secrets
+from drrepo.recon.secrets import match_secret, scan_secrets
 
 
 @pytest.fixture
@@ -157,6 +157,19 @@ def test_generic_assignment_needs_entropy(make_repo):
     )
     findings = scan_secrets(root)
     assert [(f["line"], f["severity"]) for f in findings] == [(1, "HIGH")]
+
+
+def test_a_placeholder_does_not_hide_a_real_key_later_on_the_line():
+    assert match_secret('keys = ["AKIAEXAMPLEEXAMPLE12"]') is None
+    assert match_secret(f'keys = ["AKIAEXAMPLEEXAMPLE12", "{AWS_KEY}"]') == "AWS Access Key"
+
+
+def test_provider_keys_are_named_by_their_provider():
+    body = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6" * 3
+    assert match_secret("k = 'sk-ant-" + "api03-" + body + "'") == "Anthropic API Key"
+    assert match_secret("k = 'sk-" + body[:48] + "'") == "OpenAI API Key"
+    assert match_secret("k = 'glpat-" + body[:20] + "'") == "GitLab Token"
+    assert match_secret("k = 'npm_" + body[:36] + "'") == "npm Token"
 
 
 def test_collect_security_combines_and_reports_tool_status(make_repo, monkeypatch):

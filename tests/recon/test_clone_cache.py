@@ -2,8 +2,11 @@
 
 import dataclasses
 import os
+import sys
 import time
 from types import SimpleNamespace
+
+import pytest
 
 from drrepo.config import Config
 from drrepo.recon import clone, clone_cache
@@ -49,6 +52,25 @@ def test_store_then_checkout_copies_and_leaves_the_cache_intact(tmp_path):
     assert cache.checkout("octo/demo", SHA, 1, second)
     assert (second / "app.py").read_text(encoding="utf-8") == "x = 1\n"
     assert not cache.checkout("octo/demo", SHA, 21, tmp_path / "deeper")  # depth is in the key
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_cache_others_can_write_to_is_never_read_or_written(tmp_path):
+    """In a shared temp directory another user could plant an entry for a commit."""
+    root = tmp_path / "cache"
+    planted = root / f"o_r@{SHA}-d1"
+    planted.mkdir(parents=True)
+    (planted / "app.py").write_text("planted\n", encoding="utf-8")
+    root.chmod(0o777)
+    cache = CloneCache(root, ttl_seconds=600, max_mb=100)
+    assert not cache.checkout("o/r", SHA, 1, tmp_path / "run")
+    assert not (tmp_path / "run").exists()
+    source = tmp_path / "clone"
+    source.mkdir()
+    cache.store("o/other", SHA, 1, source)
+    assert sorted(p.name for p in root.iterdir()) == [planted.name]
+    root.chmod(0o700)
+    assert cache.checkout("o/r", SHA, 1, tmp_path / "run")
 
 
 def test_expired_and_oversized_entries_are_evicted(tmp_path):
@@ -104,7 +126,7 @@ def test_clone_repo_uses_the_cache_when_enabled(tmp_path, monkeypatch):
 
 def test_a_failing_cleanup_never_fails_a_checkout(tmp_path, monkeypatch):
     cache = CloneCache(tmp_path / "cache", ttl_seconds=600, max_mb=100)
-    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache").mkdir(mode=0o700)  # private, so only the cleanup can fail
 
     def broken(*_a, **_k):
         raise PermissionError("locked by another process")

@@ -30,8 +30,10 @@ MARKS = ("[unverified]", "[disputed]")
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
 # Markers that only matter at the start of a line: bullets, rules, setext
 # underlines, block quotes (`>` is escaped above) and ordered lists ("1.").
-_LINE_START = re.compile(r"^(\s*)([-=])", re.MULTILINE)
-_ORDERED = re.compile(r"^(\s*\d{1,9})([.)])", re.MULTILINE)
+# `[ \t]*`, not `\s*`: under MULTILINE, `\s*` runs across line breaks, which is
+# both wrong (it isn't indentation) and quadratic on a run of blank lines.
+_LINE_START = re.compile(r"^([ \t]*)([-=])", re.MULTILINE)
+_ORDERED = re.compile(r"^([ \t]*\d{1,9})([.)])", re.MULTILINE)
 
 
 def escape_markdown(text: Any) -> str:

@@ -24,7 +24,13 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
     ("GitHub Fine-Grained Token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{50,}\b"), 3.0),
     ("Slack Token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), 3.0),
     ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), 3.0),
+    ("GitLab Token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), 3.0),
     ("Stripe Live Key", re.compile(r"\b[sr]k_live_[0-9A-Za-z]{24,}\b"), 3.0),
+    ("npm Token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), 3.0),
+    ("PyPI Token", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}"), 3.0),
+    ("Hugging Face Token", re.compile(r"\bhf_[A-Za-z]{34}\b"), 3.0),
+    # Before the OpenAI rule, whose `sk-` prefix would also match it.
+    ("Anthropic API Key", re.compile(r"\bsk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_-]{80,}"), 3.5),
     ("OpenAI API Key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"), 3.5),
     ("Groq API Key", re.compile(r"\bgsk_[A-Za-z0-9]{40,}\b"), 3.5),
     (
@@ -76,13 +82,13 @@ def match_secret(line: str) -> str | None:
     if len(line) > 2000:  # minified bundles; not worth the regex cost
         return None
     for name, pattern, min_entropy in _SECRET_PATTERNS:
-        match = pattern.search(line)
-        if not match:
-            continue
-        value = match.group(match.lastindex or 0)
-        if _PLACEHOLDER_RE.search(value) or _shannon_entropy(value) < min_entropy:
-            continue
-        return name
+        # Every match, not just the first: a placeholder earlier on the line
+        # must not hide a real key after it.
+        for match in pattern.finditer(line):
+            value = match.group(match.lastindex or 0)
+            if _PLACEHOLDER_RE.search(value) or _shannon_entropy(value) < min_entropy:
+                continue
+            return name
     return None
 
 

@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import UTC, datetime
 
 import httpx
@@ -188,6 +189,14 @@ def test_import_evidence_counts_files_per_package(make_repo):
         ("npm", "express"): 1,
         ("npm", "@scope/pkg"): 1,
     }
+
+
+def test_import_evidence_is_linear_on_a_file_of_blank_lines(make_repo):
+    """A planted file of newlines used to take minutes per package."""
+    root = make_repo({"blank.py": "\n" * 200_000 + "    import requests\n"})
+    started = time.monotonic()
+    assert import_evidence(root, [("PyPI", "requests")]) == {("PyPI", "requests"): 1}
+    assert time.monotonic() - started < 2
 
 
 def test_collect_reports_inventory_policy_and_reachability(make_repo):

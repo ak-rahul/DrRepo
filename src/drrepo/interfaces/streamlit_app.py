@@ -298,9 +298,11 @@ def render_suppress_form(issue: dict[str, Any], path: Path, key: str) -> None:
             try:
                 append_suppression(path, issue, reason=reason, expires=expires)
             except (SuppressionError, OSError) as e:
-                st.error(f"Not added: {e}")
+                st.error(f"Not added: {ui.escape_markdown(e)}")
             else:
-                st.success(f"Added to {path}. It applies from the next analysis.")
+                st.success(
+                    f"Added to {ui.escape_markdown(path)}. It applies from the next analysis."
+                )
 
 
 def render_issues_tab(result: dict[str, Any], key: str, suppress_to: Path | None = None) -> None:
@@ -733,7 +735,7 @@ def render_form(service: AnalysisService, deep: bool, running: bool) -> None:
                 raise ValueError("Compare mode needs a base branch, tag, or commit.")
             base_ref = validate_ref(base)
     except ValueError as e:
-        st.error(str(e))
+        st.error(ui.escape_markdown(e))
         return
     use_llm = deep and not missing
     st.session_state["job"] = (
@@ -768,7 +770,7 @@ def render_repos_form(service: AnalysisService, deep: bool, running: bool) -> No
     try:
         repo_a, repo_b = RepoRef.parse(url_a), RepoRef.parse(url_b)
     except ValueError as e:
-        st.error(str(e))
+        st.error(ui.escape_markdown(e))
         return
     if repo_a.full_name.lower() == repo_b.full_name.lower():
         st.error("Pick two different repositories (Compare two commits compares one).")
@@ -810,7 +812,7 @@ def main() -> None:
             return
     job = st.session_state.get("job")
     if job is not None and job.status == "error":
-        st.error(f"Analysis failed: {job.error}")
+        st.error(f"Analysis failed: {ui.escape_markdown(job.error)}")
     if job is not None and job.status == "done" and job.result:
         if "repositories" in job.result:
             render_repo_compare(job.result, service)

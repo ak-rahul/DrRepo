@@ -1,3 +1,6 @@
+import re
+import time
+
 import pytest
 
 from drrepo.untrusted import (
@@ -62,3 +65,34 @@ def test_fence_sanitizes_and_rejects_bad_labels():
 def test_unfence_restores_content():
     text = f"before\n{fence('TOOL_OUTPUT', 'a.py:1: x')}\nafter"
     assert unfence(text) == "before\na.py:1: x\nafter"
+
+
+_OLD_FENCE_RE = re.compile(r"<<<([A-Z][A-Z0-9_]{0,31})-([0-9a-f]{8})\n(.*?)\n\1-\2>>>", re.DOTALL)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "no fences at all",
+        "<<<A-0123abcd\nunclosed",
+        "<<<A-0123abcd\nA-0123abcd>>>",  # one newline: not a fence
+        "<<<A-0123abcd\n\nA-0123abcd>>>",  # empty content
+        "x<<<A-0123abcd\none\nA-0123abcd>>>y<<<B-0123abcd\ntwo\nB-0123abcd>>>z",
+        "<<<A-0123abcd\nout <<<B-0123abcd\nin\nB-0123abcd>>> more\nA-0123abcd>>>",
+        "<<<A-0123abcd\na\nA-0123abcd>>>\nA-0123abcd>>>",  # the first closing wins
+        "<<<A-0123abcd\n<<<A-0123abcd\nx\nA-0123abcd>>>",  # opening inside an opening
+        "\nA-0123abcd>>> closing before any opening <<<A-0123abcd\nx\nA-0123abcd>>>",
+        "<<<<A-0123abcd\nx\nA-0123abcd>>>>",
+        "<<<A-0123abcd\nx\nB-0123abcd>>>",  # mismatched markers
+    ],
+)
+def test_unfence_matches_the_single_regex_it_replaced(text):
+    assert unfence(text) == _OLD_FENCE_RE.sub(lambda m: m.group(3), text)
+
+
+def test_unfence_is_linear_in_unclosed_openings():
+    """A file of fake fence openings in a tool result must not stall the trace."""
+    text = "<<<A-12345678\n" * 12_000 + "\nA-87654321>>>"
+    started = time.monotonic()
+    assert unfence(text) == text
+    assert time.monotonic() - started < 1

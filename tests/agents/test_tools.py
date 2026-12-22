@@ -92,6 +92,22 @@ class TestFileTools:
         search = {t.name: t for t in make_file_tools(str(repo))}["search_code"]
         assert "time budget" in search.invoke({"pattern": "def"})
 
+    def test_search_code_checks_its_budget_inside_a_long_file(self, make_repo, monkeypatch):
+        root = make_repo({"big.txt": "filler\n" * 400 + "needle\n"})
+        monkeypatch.setattr(tools_module, "SEARCH_TIME_BUDGET_SECONDS", -1.0)
+        search = {t.name: t for t in make_file_tools(str(root))}["search_code"]
+        out = search.invoke({"pattern": "needle"})
+        assert "time budget" in out
+        assert "needle" not in out.splitlines()[0]
+
+    def test_an_empty_glob_means_no_filter(self, tools):
+        assert (
+            tools["search_code"]
+            .invoke({"pattern": r"os\.system", "glob": ""})
+            .startswith("src/app.py:4")
+        )
+        assert tools["find_files"].invoke({"glob": " "}) == "ERROR: a glob pattern is required"
+
 
 class TestScanTool:
     def test_runs_scanner_on_subpath(self, repo, monkeypatch):

@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [4.0.0] - 2026-12-19
+## [4.0.0] - 2026-12-23
 
 **Upgrading from 3.0.** Breaking changes:
 - DrRepo is now the `drrepo` package (`src/drrepo`, with `recon/`, `agents/`, `interfaces/` and `report/`), installed with uv only and run as `drrepo`. `requirements*.txt`, `app.py` and the helper scripts are gone: use `uv sync`, `drrepo ui` and `drrepo doctor`. Imports from the old `src` modules must change.
@@ -70,7 +70,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - OpenSSF Scorecard: checks a shallow clone can't see (branch protection, code review, signed releases, binary artifacts, fuzzing, SAST) count toward security on the bounded curve. Checks overlapping DrRepo's own are skipped, and a scan of a different commit is noted. Toggle: `ENABLE_SCORECARD`.
 - Language-aware semgrep: registry rulesets for the repository's main languages (up to 3) run alongside `p/security-audit`, in recon and in the investigators' `run_scanner_on_path`. The report records which ran.
 - Opt-in secret history scan: `--scan-history N` (`SCAN_HISTORY_COMMITS`) clones N+1 commits and runs the secret patterns over the lines each commit added, reporting secrets the current tree no longer has with the commit that added them.
-- Clone cache by commit (`CLONE_CACHE_TTL_SECONDS`, off by default): `git ls-remote` resolves the commit, and a cached clone of it is copied out instead of cloning again.
+- The secret scanner recognizes Anthropic, GitLab, npm, PyPI and Hugging Face tokens (an Anthropic key used to be reported as an OpenAI key).
+- Clone cache by commit (`CLONE_CACHE_TTL_SECONDS`, off by default): `git ls-remote` resolves the commit, and a cached clone of it is copied out instead of cloning again. On Linux and macOS the cache directory must belong to you and be writable only by you, so another user of a shared temp directory can't plant a clone.
 - Scanner resource limits: on Linux, scanners and `git log` run under `prlimit` (a file-size cap by default, an opt-in memory cap).
 - Provenance in every report: a hash of each agent instructions file as sent, the provider and model, and each scanner's version. It is also written to the SARIF run properties. `drrepo eval` lists provenance changes since the baseline, treats collector failures (for example GitHub rate limits) as environment problems, and won't baseline a degraded run.
 - `drrepo eval`: an evaluation set of pinned public repositories (`evals/`) compared with a recorded baseline. It reports per-category score drift, findings that appear or disappear, agent precision from human labels, tool calls, tokens and time, and exits 3 on a regression. `drrepo label` walks through the unlabeled agent findings of the last run (saved to `reports/eval/`), with a link to the cited line and the agent's evidence, and records your verdicts in `evals/labels.toml`.
@@ -94,6 +95,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Upgraded FastAPI to 0.165 and refreshed `uv.lock`.
 
 ### Fixed
+- A placeholder on a line (`AKIAEXAMPLE…`) hid a real key later on the same line from the secret scanner.
 - Every category ran twice because of a LangGraph fan-in deferral bug.
 - Dev-only dependency advisories and test-fixture secrets no longer dominate scores.
 - Deep investigations failed on models with native structured output ("json mode cannot be combined with tool/function calling"). Findings are now always submitted as a tool call (`ToolStrategy`), and each model call in the agent loop retries rate limits and 5xx like every other LLM call.

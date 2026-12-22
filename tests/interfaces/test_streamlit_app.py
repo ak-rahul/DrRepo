@@ -151,6 +151,14 @@ def test_failed_job_shows_error(monkeypatch, tmp_path):
     assert any("repository not found" in e.value for e in at.error)
 
 
+def test_an_error_message_is_rendered_as_text(monkeypatch, tmp_path):
+    """Errors can quote a URL, ref or git output: no live image or link from them."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    at = _run_with_job(_job("error", error="CloneError: ![x](https://evil.example/p.png)"))
+    assert any(r"\!\[x\]\(https://evil.example/p.png\)" in e.value for e in at.error)
+
+
 def test_start_job_records_result_and_errors():
     import drrepo.interfaces.streamlit_app as module
 

@@ -37,7 +37,8 @@ NAME = "secret_history"
 MAX_COMMITS = 1000
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 _COMMIT_MARK = "\x00"
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+# "@@ -start[,removed] +start[,added] @@"; an omitted count means one line.
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # A history severity is one level below the tree's: the secret was removed, and
 # may have been rotated, but it stays readable by anyone with the repository.
 _HISTORY_SEVERITY = {"CRITICAL": "HIGH", "HIGH": "MEDIUM", "LOW": "LOW"}
@@ -73,23 +74,43 @@ def git_log_command(root: Path, commits: int) -> list[str]:
 def added_secrets(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     """Secrets on added lines of a `git log -p -U0` stream, newest commit first."""
     commit = date = path = None
-    line_no = 0
+    line_no = removed_left = added_left = 0
     for raw in lines:
         line = raw.rstrip("\n")
+        if removed_left or added_left:
+            # Inside a hunk every line is content, counted off its header. An
+            # added line reading "++ b/x" shows as "+++ b/x" and must not pass
+            # for a file header (it would rename or hide the findings after it).
+            if line.startswith("-") and removed_left:
+                removed_left -= 1
+                continue
+            if line.startswith("+") and added_left:
+                added_left -= 1
+                rule = match_secret(line[1:])
+                if rule and path and commit and is_scannable(path):
+                    yield {
+                        "rule": rule,
+                        "file": path,
+                        "line": line_no,
+                        "commit": commit,
+                        "date": date,
+                    }
+                line_no += 1
+                continue
+            if line.startswith("\\"):  # "\ No newline at end of file"
+                continue
+            removed_left = added_left = 0  # a short hunk: read this line as a header
         if line.startswith(_COMMIT_MARK):
             commit, _, date = line[1:].partition(" ")
             path = None
         elif line.startswith("+++ "):
             target = line[4:]
             path = target[2:] if target.startswith("b/") else None  # /dev/null: a deletion
-        elif line.startswith("@@"):
-            hunk = _HUNK.match(line)
-            line_no = int(hunk.group(1)) if hunk else 0
-        elif line.startswith("+") and path and commit:
-            rule = match_secret(line[1:])
-            if rule and is_scannable(path):
-                yield {"rule": rule, "file": path, "line": line_no, "commit": commit, "date": date}
-            line_no += 1
+        elif hunk := _HUNK.match(line):
+            removed, start, added = hunk.groups()
+            removed_left = 1 if removed is None else int(removed)
+            added_left = 1 if added is None else int(added)
+            line_no = int(start)
 
 
 def _stream(process: subprocess.Popen[str], cap: int, commits: list[str]) -> Iterator[str]:

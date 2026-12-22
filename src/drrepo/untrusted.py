@@ -19,6 +19,7 @@ Pure functions, no I/O.
 
 from __future__ import annotations
 
+import bisect
 import re
 import secrets
 
@@ -39,7 +40,11 @@ _HIDDEN_RE = re.compile(
     "]"
 )
 _LABEL_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
-_FENCE_RE = re.compile(r"<<<([A-Z][A-Z0-9_]{0,31})-([0-9a-f]{8})\n(.*?)\n\1-\2>>>", re.DOTALL)
+# Opening and closing markers, matched separately: one regex with a lazy body
+# and a back-reference rescans to the end of the text for every unclosed
+# opening, which is quadratic in text the repository controls.
+_FENCE_OPEN_RE = re.compile(r"<<<([A-Z][A-Z0-9_]{0,31}-[0-9a-f]{8})\n")
+_FENCE_CLOSE_RE = re.compile(r"\n([A-Z][A-Z0-9_]{0,31}-[0-9a-f]{8})>>>")
 
 
 def sanitize(text: object, max_chars: int | None = None) -> str:
@@ -74,5 +79,27 @@ def fence(label: str, text: object, max_chars: int | None = None) -> str:
 
 
 def unfence(text: str) -> str:
-    """`text` with every `fence` wrapper removed (the content stays)."""
-    return _FENCE_RE.sub(lambda m: m.group(3), text)
+    """`text` with every `fence` wrapper removed (the content stays).
+
+    Each opening pairs with the first matching closing marker after it, and
+    fences nested inside a removed one stay as they are. Linear in `text`.
+    """
+    closings: dict[str, list[int]] = {}
+    for match in _FENCE_CLOSE_RE.finditer(text):
+        closings.setdefault(match.group(1), []).append(match.start())
+    if not closings:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while opening := _FENCE_OPEN_RE.search(text, pos):
+        marker = opening.group(1)
+        starts = closings.get(marker, [])
+        index = bisect.bisect_left(starts, opening.end())
+        if index == len(starts):
+            parts.append(text[pos : opening.end()])
+            pos = opening.end()
+            continue
+        parts += (text[pos : opening.start()], text[opening.end() : starts[index]])
+        pos = starts[index] + len(marker) + 4  # "\n" + marker + ">>>"
+    parts.append(text[pos:])
+    return "".join(parts)
