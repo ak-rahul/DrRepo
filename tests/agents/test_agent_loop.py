@@ -154,6 +154,47 @@ class GreedyChatModel(ScriptedChatModel):
         return super()._generate(messages, stop, run_manager)
 
 
+class ToolUseFailed(Exception):
+    """What Groq raises when a reply that must be a tool call is plain text."""
+
+    status_code = 400
+
+
+class PlainTextChatModel(ScriptedChatModel):
+    """After reading the file, answers in prose (rejected by the provider) until
+    told every reply must be a tool call."""
+
+    def _generate(
+        self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **_: Any
+    ) -> ChatResult:
+        from drrepo.agents.investigator import TOOL_CALL_REQUIRED
+
+        read = any(isinstance(m, ToolMessage) for m in messages)
+        corrected = any(m.content == TOOL_CALL_REQUIRED for m in messages)
+        if read and not corrected:
+            raise ToolUseFailed(
+                "Error code: 400 - {'error': {'message': 'Tool choice is required, but model "
+                "did not call a tool', 'code': 'tool_use_failed'}}"
+            )
+        return super()._generate(messages, stop, run_manager)
+
+
+def test_a_reply_without_a_tool_call_is_corrected_and_resampled(tmp_path):
+    root = _clone(tmp_path)
+    result = investigate(
+        category=Category.SECURITY,
+        system_prompt="Investigate security.",
+        tools=build_tools(("files",), clone_root=str(root), config=Config(), cache=None),
+        llm=LLMRuntime(client=PlainTextChatModel()),
+        recon_data={},
+        known_issues=[],
+        max_tool_calls=4,
+        timeout_seconds=30,
+    )
+    assert result.summary.startswith("Read app.py")
+    assert [step.tool for step in result.trace] == ["read_file"]
+
+
 def test_an_agent_over_its_tool_budget_still_submits_findings(tmp_path):
     root = _clone(tmp_path)
     result = investigate(

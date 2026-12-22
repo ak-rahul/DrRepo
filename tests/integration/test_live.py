@@ -1,7 +1,7 @@
 """Live checks against real services. Run with `uv run pytest -m integration`.
 
-These need network access and (for the LLM tests) a real GROQ_API_KEY/GH_TOKEN
-in the environment or `.env`; each test skips itself when its inputs are missing.
+These need network access (GH_TOKEN optional, for the GitHub rate limit) and no
+LLM key: the LLM paths are covered hermetically in tests/agents/test_agent_loop.py.
 """
 
 from __future__ import annotations
@@ -46,28 +46,3 @@ def test_osv_lookup_finds_known_vulnerability(live_config):
 
     out = lookup_package("jinja2", "PyPI", "2.4.1", live_config)
     assert "GHSA-" in out or "PYSEC-" in out
-
-
-def test_investigator_really_calls_tools(live_config, tmp_path):
-    if live_config.validate_for_llm():
-        pytest.skip("no LLM API key configured")
-    from drrepo.agents.investigator import investigate
-    from drrepo.agents.llm import LLMRuntime, build_chat_model
-    from drrepo.agents.tools import make_file_tools
-    from drrepo.models import Category
-
-    (tmp_path / "app.py").write_text(
-        "import os\n\ndef run(cmd):\n    os.system(cmd)\n", encoding="utf-8"
-    )
-    result = investigate(
-        category=Category.SECURITY,
-        system_prompt="You are investigating security. Read app.py and report command injection risks.",
-        tools=make_file_tools(str(tmp_path)),
-        llm=LLMRuntime(client=build_chat_model(live_config)),
-        recon_data={},
-        known_issues=[],
-        max_tool_calls=4,
-        timeout_seconds=120,
-    )
-    assert result.trace, "the agent should have called at least one tool"
-    assert result.summary

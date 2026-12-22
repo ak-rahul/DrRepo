@@ -211,6 +211,20 @@ _MODEL_OUTPUT_ERRORS = (
 _DAILY_QUOTA_ERRORS = ("tokens per day", "requests per day", "(tpd)", "(rpd)")
 
 
+def _http_status(error: BaseException) -> object:
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    return status
+
+
+def is_model_output_error(error: BaseException) -> bool:
+    """True for a 400 that blames the model's own reply (a malformed or missing
+    tool call), not the request: sampling again, told what went wrong, usually works."""
+    message = str(error).lower()
+    return _http_status(error) == 400 and any(m in message for m in _MODEL_OUTPUT_ERRORS)
+
+
 def is_retryable_llm_error(error: BaseException) -> bool:
     """False for LLM errors that fail identically on every retry.
 
@@ -222,12 +236,10 @@ def is_retryable_llm_error(error: BaseException) -> bool:
     """
     if isinstance(error, (CircuitOpenError, BudgetExhaustedError)):
         return False
-    status = getattr(error, "status_code", None)
-    if status is None:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-    message = str(error).lower()
-    if status == 400 and any(m in message for m in _MODEL_OUTPUT_ERRORS):
+    if is_model_output_error(error):
         return True
+    status = _http_status(error)
+    message = str(error).lower()
     if status == 429 and any(m in message for m in _DAILY_QUOTA_ERRORS):
         return False
     return not (isinstance(status, int) and status in _PERMANENT_HTTP_STATUSES)

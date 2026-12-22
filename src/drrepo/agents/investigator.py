@@ -38,7 +38,7 @@ from drrepo.agents.llm import LLMRuntime, estimate_tokens, extract_actual_tokens
 from drrepo.errors import BudgetExhaustedError, CircuitOpenError, InvestigationError
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
-from drrepo.resilience import is_retryable_llm_error
+from drrepo.resilience import is_model_output_error, is_retryable_llm_error
 from drrepo.untrusted import fence, one_line, sanitize, unfence
 
 MAX_LIST_ITEMS_IN_PROMPT = 15
@@ -56,6 +56,13 @@ _OMITTED_FIELDS = frozenset({"readme_content"})
 # and the investigation's deadline bounds the total wait anyway.
 MODEL_CALL_RETRIES = 5
 MAX_RETRY_WAIT_SECONDS = 60.0
+# Added before resampling a reply the provider rejected for a missing or malformed
+# tool call (Groq: tool_use_failed): with the same request the model repeats it.
+TOOL_CALL_REQUIRED = (
+    "ERROR: your last reply was rejected because it was not a valid tool call. Every "
+    "reply must be a tool call: call a tool, or call InvestigationOutput to submit your "
+    "findings. Do not answer in plain text."
+)
 # How long a timed-out investigation gets to notice its cancel signal and stop.
 CANCEL_GRACE_SECONDS = 5.0
 
@@ -169,6 +176,16 @@ def _is_ai_message(message: Any) -> bool:
     return getattr(message, "type", None) == "ai"
 
 
+def _with_correction(request: Any) -> Any:
+    """`request` with TOOL_CALL_REQUIRED as its last message (added once)."""
+    from langchain_core.messages import HumanMessage
+
+    messages = list(getattr(request, "messages", None) or [])
+    if messages and getattr(messages[-1], "content", None) == TOOL_CALL_REQUIRED:
+        return request
+    return request.override(messages=[*messages, HumanMessage(content=TOOL_CALL_REQUIRED)])
+
+
 def _model_retry_middleware(
     deadline: float | None,
     llm: LLMRuntime | None = None,
@@ -202,6 +219,11 @@ def _model_retry_middleware(
             except Exception as error:
                 if attempt == MODEL_CALL_RETRIES or not is_retryable_llm_error(error):
                     raise
+                if is_model_output_error(error):
+                    # Not a provider fault: resample at once, told what was wrong.
+                    logger.info("model reply was not a valid tool call; asking again")
+                    request = _with_correction(request)
+                    continue
                 hinted = retry_after_seconds(error)
                 if hinted is not None and hinted > MAX_RETRY_WAIT_SECONDS:
                     raise  # the provider asks for a longer wait than is worth it

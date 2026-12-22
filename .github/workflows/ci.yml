@@ -117,7 +117,6 @@ jobs:
       - run: uv tool install "semgrep==${SEMGREP_VERSION}"
       - run: uv run pytest -m integration -v
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
       # Shallow evaluation set vs. evals/baseline.json. The baseline is recorded
       # without semgrep, so semgrep stays off here too; the table goes to the job summary.
