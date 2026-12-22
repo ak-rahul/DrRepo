@@ -1,0 +1,372 @@
+import json
+import time
+from datetime import UTC, datetime
+
+import httpx
+
+from drrepo.config import Config
+from drrepo.recon.dependencies import (
+    DependencyLookupCache,
+    build_vulnerabilities,
+    collect_dependency_audit,
+    import_evidence,
+    query_licenses,
+    query_maintenance,
+    query_osv_ids,
+)
+from tests.conftest import mock_http
+
+VULN_RECORD = {
+    "id": "GHSA-aaaa",
+    "summary": "Bad thing",
+    "aliases": ["CVE-2024-1"],
+    "database_specific": {"severity": "MODERATE"},
+    "affected": [
+        {
+            "package": {"ecosystem": "PyPI", "name": "Requests"},
+            "ranges": [{"events": [{"introduced": "0"}, {"fixed": "2.31.0"}]}],
+        },
+        {
+            "package": {"ecosystem": "PyPI", "name": "other"},
+            "ranges": [{"events": [{"fixed": "9.9"}]}],
+        },
+    ],
+}
+
+
+def _batch_handler(request: httpx.Request) -> httpx.Response:
+    queries = json.loads(request.content)["queries"]
+    results = [
+        {"vulns": [{"id": "GHSA-aaaa"}]} if q["package"]["name"] == "requests" else {}
+        for q in queries
+    ]
+    return httpx.Response(200, json={"results": results})
+
+
+def test_query_osv_ids_uses_and_fills_cache():
+    cache = DependencyLookupCache()
+    cache.set_osv(("PyPI", "cached", "1.0"), ["GHSA-cached"])
+    seen_queries: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_queries.append(len(json.loads(request.content)["queries"]))
+        return _batch_handler(request)
+
+    client = mock_http({"POST querybatch": handler})
+    pkgs = [("PyPI", "requests", "2.0.0"), ("PyPI", "cached", "1.0"), ("PyPI", "clean", "1.0")]
+    ids = query_osv_ids(client, pkgs, cache)
+    assert ids[("PyPI", "requests", "2.0.0")] == ["GHSA-aaaa"]
+    assert ids[("PyPI", "cached", "1.0")] == ["GHSA-cached"]
+    assert ids[("PyPI", "clean", "1.0")] == []
+    assert seen_queries == [2]  # cached package never sent
+    assert cache.get_osv(("PyPI", "clean", "1.0")) == []
+
+
+def test_query_osv_ids_length_mismatch_raises():
+    client = mock_http({"POST querybatch": {"results": []}})
+    try:
+        query_osv_ids(client, [("PyPI", "a", "1")])
+    except ValueError:
+        return
+    raise AssertionError("expected strict zip to raise")
+
+
+def test_build_vulnerabilities_details_and_dev_flag():
+    client = mock_http({"GET /v1/vulns/GHSA-aaaa": VULN_RECORD})
+    pkg = ("PyPI", "requests", "2.0.0")
+    [vuln] = build_vulnerabilities(client, {pkg: ["GHSA-aaaa"]}, dev_packages={pkg})
+    assert vuln["severity"] == "medium"
+    assert vuln["fixed_versions"] == ["2.31.0"]  # only for this package, name-normalized
+    assert vuln["aliases"] == ["CVE-2024-1"]
+    assert vuln["dev"] is True
+
+
+def test_build_vulnerabilities_survives_detail_failure():
+    client = mock_http({"GET /v1/vulns/": httpx.Response(500)})
+    [vuln] = build_vulnerabilities(client, {("npm", "x", "1.0.0"): ["GHSA-x"]})
+    assert vuln["severity"] is None and vuln["summary"] == ""
+
+
+def test_query_licenses_per_package_failure_is_none():
+    client = mock_http(
+        {
+            "GET /packages/requests/versions/2.0.0": {"licenses": ["Apache-2.0"]},
+            "GET /packages/broken/": httpx.Response(500),
+        }
+    )
+    results = query_licenses(
+        client, [("PyPI", "requests", "2.0.0"), ("PyPI", "broken", "1"), ("Go", "x", "1")]
+    )
+    assert [r["license"] for r in results] == ["Apache-2.0", None, None]
+
+
+def test_collect_end_to_end_with_mock_http(make_repo):
+    root = make_repo(
+        {
+            "requirements.txt": "requests==2.0.0\nflask>=2\n",
+            "requirements-dev.txt": "pytest==8.0.0\n",
+        }
+    )
+    client = mock_http(
+        {
+            "POST querybatch": _batch_handler,
+            "GET /v1/vulns/GHSA-aaaa": VULN_RECORD,
+            "GET /packages/requests/": {"licenses": ["Apache-2.0"]},
+        }
+    )
+    result = collect_dependency_audit(str(root), Config(), http_client=client)
+    data = result.data
+    assert result.status.value == "ok"
+    assert data["packages_checked"] == 2
+    assert data["dev_packages"] == 1
+    assert data["unpinned"] == ["flask"]
+    assert [v["package"] for v in data["vulnerabilities"]] == ["requests"]
+    assert [lic["package"] for lic in data["licenses"]] == [
+        "requests"
+    ]  # dev deps not license-checked
+
+
+def test_a_failed_license_or_maintenance_pass_is_reported_not_hidden(make_repo, monkeypatch):
+    root = make_repo({"requirements.txt": "requests==2.0.0\n"})
+    client = mock_http({"POST querybatch": _batch_handler, "GET /v1/vulns/GHSA-aaaa": VULN_RECORD})
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("deps.dev down")
+
+    monkeypatch.setattr("drrepo.recon.dependencies.query_licenses", boom)
+    monkeypatch.setattr("drrepo.recon.dependencies.query_maintenance", boom)
+    result = collect_dependency_audit(str(root), Config(), http_client=client)
+    assert result.status.value == "ok"  # the vulnerability data still stands
+    assert result.detail == (
+        "license audit failed (RuntimeError); maintenance audit failed (RuntimeError)"
+    )
+
+
+def test_collect_osv_failure_is_error(make_repo):
+    root = make_repo({"requirements.txt": "requests==2.0.0\n"})
+    client = mock_http({"POST querybatch": httpx.Response(503)})
+    result = collect_dependency_audit(str(root), Config(), http_client=client)
+    assert result.status.value == "error"
+    assert "OSV.dev lookup failed" in result.detail
+
+
+def test_collect_no_manifests_and_disabled(make_repo):
+    root = make_repo({"main.go": "package main"})
+    assert (
+        collect_dependency_audit(str(root), Config()).detail == "No supported manifest files found"
+    )
+    disabled = collect_dependency_audit(str(root), Config(enable_dependency_audit=False))
+    assert disabled.status.value == "skipped"
+
+
+def test_import_evidence_counts_files_per_package(make_repo):
+    root = make_repo(
+        {
+            "app/main.py": "import requests\nfrom yaml import safe_load\n",
+            "app/util.py": "from requests.adapters import HTTPAdapter\nimport requests_toolbelt\n",
+            "app/notes.md": "import requests\n",  # not source
+            "web/index.ts": "import express from 'express';\nconst x = require(\"@scope/pkg/sub\");\n",
+            "web/other.js": "// express is mentioned, never imported\n",
+        }
+    )
+    counts = import_evidence(
+        root,
+        [
+            ("PyPI", "requests"),
+            ("PyPI", "pyyaml"),
+            ("PyPI", "requests-toolbelt"),
+            ("PyPI", "flask"),
+            ("npm", "express"),
+            ("npm", "@scope/pkg"),
+            ("Go", "golang.org/x/net"),  # no detection: absent, never a false zero
+        ],
+    )
+    assert counts == {
+        ("PyPI", "requests"): 2,  # `requests_toolbelt` is not `requests`
+        ("PyPI", "pyyaml"): 1,  # via the import alias
+        ("PyPI", "requests-toolbelt"): 1,
+        ("PyPI", "flask"): 0,
+        ("npm", "express"): 1,
+        ("npm", "@scope/pkg"): 1,
+    }
+
+
+def test_import_evidence_is_linear_on_a_file_of_blank_lines(make_repo):
+    """A planted file of newlines used to take minutes per package."""
+    root = make_repo({"blank.py": "\n" * 200_000 + "    import requests\n"})
+    started = time.monotonic()
+    assert import_evidence(root, [("PyPI", "requests")]) == {("PyPI", "requests"): 1}
+    assert time.monotonic() - started < 2
+
+
+def test_collect_reports_inventory_policy_and_reachability(make_repo):
+    root = make_repo(
+        {
+            "requirements.txt": "requests==2.0.0\n",
+            "requirements-dev.txt": "pytest==8.0.0\n",
+            "src/app.py": "import requests\n",
+        }
+    )
+    client = mock_http(
+        {
+            "POST querybatch": _batch_handler,
+            "GET /v1/vulns/GHSA-aaaa": VULN_RECORD,
+            "GET /packages/requests/": {"licenses": ["Apache-2.0"]},
+        }
+    )
+    config = Config(license_deny=("GPL-3.0",), license_allow=("MIT", "Apache-2.0"))
+    data = collect_dependency_audit(str(root), config, http_client=client).data
+    assert sorted((p["name"], p["scope"]) for p in data["packages"]) == [
+        ("pytest", "dev"),
+        ("requests", "runtime"),
+    ]
+    assert data["license_policy"] == {"deny": ["GPL-3.0"], "allow": ["MIT", "Apache-2.0"]}
+    [vuln] = data["vulnerabilities"]
+    assert vuln["imported_in"] == 1
+
+
+class TestCache:
+    def test_osv_roundtrip_and_copy_semantics(self):
+        cache = DependencyLookupCache()
+        key = ("PyPI", "requests", "2.0.0")
+        assert cache.get_osv(key) is None
+        cache.set_osv(key, ["GHSA-1"])
+        got = cache.get_osv(key)
+        assert got == ["GHSA-1"]
+        got.append("mutated")
+        assert cache.get_osv(key) == ["GHSA-1"]
+
+    def test_metadata_distinguishes_none_from_miss(self):
+        cache = DependencyLookupCache()
+        key = ("npm", "left-pad", "1.0.0")
+        assert cache.get_version_meta(key) == (False, None)
+        cache.set_version_meta(key, None)
+        assert cache.get_version_meta(key) == (True, None)
+        assert cache.get_package_meta(("npm", "left-pad")) == (False, None)
+        cache.set_package_meta(("npm", "left-pad"), {"last_release": None})
+        assert cache.get_package_meta(("npm", "left-pad")) == (True, {"last_release": None})
+
+    def test_entries_expire_after_the_ttl(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr("drrepo.recon.dependencies.time.monotonic", lambda: clock[0])
+        cache = DependencyLookupCache(ttl_seconds=60)
+        key = ("PyPI", "requests", "2.0.0")
+        cache.set_osv(key, ["GHSA-1"])
+        clock[0] += 59
+        assert cache.get_osv(key) == ["GHSA-1"]
+        clock[0] += 2
+        assert cache.get_osv(key) is None
+        assert cache.stats()["osv_entries"] == 0
+
+    def test_oldest_entries_are_dropped_past_the_cap(self):
+        cache = DependencyLookupCache(max_entries=2)
+        for n in range(3):
+            cache.set_vuln(f"GHSA-{n}", {"id": n})
+        assert cache.get_vuln("GHSA-0") is None
+        assert cache.get_vuln("GHSA-2") == {"id": 2}
+
+    def test_failed_deps_dev_lookups_are_not_cached(self):
+        from drrepo.recon.dependencies import version_metadata
+
+        calls = []
+
+        def flaky(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"licenses": ["MIT"]})
+
+        cache = DependencyLookupCache()
+        client = mock_http({"GET /versions/1.0.0": flaky})
+        key = ("npm", "left-pad", "1.0.0")
+        assert version_metadata(client, key, cache) is None  # 503: not cached
+        assert cache.get_version_meta(key) == (False, None)
+        assert version_metadata(client, key, cache)["license"] == "MIT"
+        assert cache.get_version_meta(key)[0] is True
+
+    def test_unknown_packages_are_cached_as_none(self):
+        from drrepo.recon.dependencies import version_metadata
+
+        cache = DependencyLookupCache()
+        key = ("npm", "nope", "1.0.0")
+        assert version_metadata(mock_http({}), key, cache) is None  # 404
+        assert cache.get_version_meta(key) == (True, None)
+
+    def test_stats(self):
+        cache = DependencyLookupCache()
+        cache.set_vuln("GHSA-1", {"id": "GHSA-1"})
+        assert cache.stats() == {
+            "osv_entries": 0,
+            "vuln_entries": 1,
+            "version_entries": 0,
+            "package_entries": 0,
+        }
+
+
+NOW = datetime(2026, 11, 28, tzinfo=UTC)
+LEFT_PAD = {
+    "GET /packages/left-pad/versions/1.3.0": {
+        "licenses": ["WTFPL"],
+        "isDeprecated": True,
+        "deprecatedReason": "use String.prototype.padStart()",
+    },
+    "GET /packages/left-pad": {
+        "versions": [
+            {"versionKey": {"version": "1.2.0"}, "publishedAt": "2017-01-01T00:00:00Z"},
+            {
+                "versionKey": {"version": "1.3.0"},
+                "publishedAt": "2018-04-09T01:10:45Z",
+                "isDefault": True,
+            },
+        ]
+    },
+}
+
+
+def test_query_maintenance_reads_deprecation_and_the_newest_release():
+    requests_seen = []
+
+    def count(routes):
+        def handler(request):
+            requests_seen.append(request.url.path)
+            for key, value in routes.items():
+                if key.split(" ", 1)[1] in request.url.path:
+                    return httpx.Response(200, json=value)
+            return httpx.Response(404)
+
+        return handler
+
+    client = httpx.Client(transport=httpx.MockTransport(count(LEFT_PAD)))
+    cache = DependencyLookupCache()
+    packages = [("npm", "left-pad", "1.3.0"), ("Go", "x", "1"), ("npm", "gone", "1.0.0")]
+    licenses = query_licenses(client, packages, cache)
+    [entry] = query_maintenance(client, packages, cache, now=NOW)
+    assert licenses[0]["license"] == "WTFPL"
+    assert entry == {
+        "package": "left-pad",
+        "ecosystem": "npm",
+        "version": "1.3.0",
+        "deprecated": True,
+        "deprecated_reason": "use String.prototype.padStart()",
+        "last_release": "2018-04-09T01:10:45Z",
+        "days_since_release": 3154,
+        "latest_version": "1.3.0",
+    }
+    # The license pass's version lookup is reused; failed lookups aren't repeated.
+    assert requests_seen.count("/v3/systems/npm/packages/left-pad/versions/1.3.0") == 1
+    assert requests_seen.count("/v3/systems/npm/packages/gone/versions/1.0.0") == 1
+
+
+def test_collect_reports_maintenance_for_runtime_packages_only(make_repo):
+    root = make_repo(
+        {
+            "package.json": json.dumps(
+                {"dependencies": {"left-pad": "1.3.0"}, "devDependencies": {"jest": "29.0.0"}}
+            )
+        }
+    )
+    client = mock_http({"POST querybatch": {"results": [{}, {}]}, **LEFT_PAD})
+    data = collect_dependency_audit(str(root), Config(), http_client=client).data
+    assert [m["package"] for m in data["maintenance"]] == ["left-pad"]
+    off = Config(enable_maintenance_audit=False)
+    assert collect_dependency_audit(str(root), off, http_client=client).data["maintenance"] == []

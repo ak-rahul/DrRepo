@@ -1,30 +1,23 @@
-services:
-  drrepo:
-    build: .
-    container_name: drrepo
-    ports:
-      - "8501:8501"  # Streamlit UI
-      - "8000:8000"  # Health API (optional)
-    environment:
-      - GROQ_API_KEY=${GROQ_API_KEY}
-      - GH_TOKEN=${GH_TOKEN}
-      - MODEL_PROVIDER=groq
-      - LOG_LEVEL=INFO
-    volumes:
-      - ./logs:/app/logs
-      - ./reports:/app/reports
-    env_file:
-      - .env
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8501/_stcore/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 15s
-    networks:
-      - drrepo-network
+# docker compose up            -> Streamlit UI on http://localhost:8501
+# One-off CLI run:
+#   docker compose run --rm ui drrepo audit https://github.com/psf/requests
+#
+# The port is published on 127.0.0.1 only: the UI has no authentication.
 
-networks:
-  drrepo-network:
-    driver: bridge
+x-drrepo: &drrepo
+  build: .
+  image: drrepo:latest
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - ./reports:/app/reports
+    - ./logs:/app/logs
+  restart: unless-stopped
+
+services:
+  ui:
+    <<: *drrepo
+    container_name: drrepo-ui
+    ports:
+      - "127.0.0.1:8501:8501"

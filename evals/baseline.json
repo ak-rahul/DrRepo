@@ -1,0 +1,312 @@
+{
+  "attrs": {
+    "agent_findings": [],
+    "case": "attrs",
+    "categories": {
+      "code_quality": 73.9,
+      "dependencies": 90.5,
+      "documentation": 64.0,
+      "maintainability": 100.0,
+      "security": 68.5
+    },
+    "collector_errors": {},
+    "commit_sha": "6771a04893780166e4b7826b63599f43ac30d00a",
+    "deep_categories": [],
+    "disputed_agent_findings": [],
+    "elapsed_seconds": 5.7,
+    "findings": [
+      "attrs|code_quality|lizard|high-complexity|src/attr/_make.py",
+      "attrs|code_quality|lizard|long-function|src/attr/_make.py",
+      "attrs|code_quality|lizard|very-high-complexity|src/attr/_make.py",
+      "attrs|code_quality|ruff|B015|bench/test_benchmarks.py",
+      "attrs|code_quality|ruff|B905|src/attr/_make.py",
+      "attrs|code_quality|ruff|F821|src/attr/__init__.pyi",
+      "attrs|dependencies|dependency_audit|unpinned-dependencies|",
+      "attrs|documentation|readme_analyzer|missing-section-contributing|README.md",
+      "attrs|documentation|readme_analyzer|missing-section-documentation|README.md",
+      "attrs|documentation|readme_analyzer|missing-section-features|README.md",
+      "attrs|documentation|readme_analyzer|missing-section-installation|README.md",
+      "attrs|documentation|readme_analyzer|missing-section-license|README.md",
+      "attrs|security|bandit|B112|src/attr/validators.py",
+      "attrs|security|bandit|B307|src/attr/_make.py",
+      "attrs|security|injection_scan|inline-suppression|src/attr/validators.py",
+      "attrs|security|scorecard|Code-Review|",
+      "attrs|security|zizmor|artipacked|.github/workflows/build-docset.yml",
+      "attrs|security|zizmor|cache-poisoning|.github/workflows/codspeed.yml",
+      "attrs|security|zizmor|dependabot-cooldown|.github/dependabot.yml",
+      "attrs|security|zizmor|excessive-permissions|.github/workflows/pypi-package.yml",
+      "attrs|security|zizmor|template-injection|.github/workflows/ci.yml",
+      "attrs|security|zizmor|unpinned-uses|.github/workflows/build-docset.yml"
+    ],
+    "overall": 77.2,
+    "provenance": {
+      "instructions": {
+        "code_quality": "8a69f6e16a67",
+        "dependencies": "d67d526ac0c9",
+        "documentation": "59752a5b2099",
+        "maintainability": "7d20d3ff7a6b",
+        "planner": "76dda68c581a",
+        "security": "46f0b39749f3",
+        "shared": "186e50888702"
+      },
+      "llm": null,
+      "tools": {
+        "bandit": "1.9.4",
+        "git": "2.47.0",
+        "hadolint": "2.15.1",
+        "ruff": "0.17.6",
+        "semgrep": null,
+        "zizmor": "1.33.1"
+      }
+    },
+    "tokens": 0,
+    "tool_calls": 0,
+    "unverified_agent_findings": 0
+  },
+  "click": {
+    "agent_findings": [],
+    "case": "click",
+    "categories": {
+      "code_quality": 92.9,
+      "dependencies": 100.0,
+      "documentation": 48.0,
+      "maintainability": 98.0,
+      "security": 15.5
+    },
+    "collector_errors": {},
+    "commit_sha": "874ca2bc1c30d93a4ac6e36a15ed685eafe89097",
+    "deep_categories": [],
+    "disputed_agent_findings": [],
+    "elapsed_seconds": 5.2,
+    "findings": [
+      "click|code_quality|lizard|high-complexity|src/click/core.py",
+      "click|code_quality|lizard|very-high-complexity|src/click/core.py",
+      "click|code_quality|ruff|B905|src/click/core.py",
+      "click|documentation|readme_analyzer|missing-section-contributing|README.rst",
+      "click|documentation|readme_analyzer|missing-section-documentation|README.rst",
+      "click|documentation|readme_analyzer|missing-section-features|README.rst",
+      "click|documentation|readme_analyzer|missing-section-license|README.rst",
+      "click|maintainability|repo_hygiene|no-security-policy|",
+      "click|security|bandit|B110|src/click/_compat.py",
+      "click|security|bandit|B311|examples/termui/termui.py",
+      "click|security|bandit|B404|src/click/_termui_impl.py",
+      "click|security|bandit|B602|src/click/_termui_impl.py",
+      "click|security|bandit|B603|src/click/_termui_impl.py",
+      "click|security|bandit|B605|src/click/_termui_impl.py",
+      "click|security|bandit|B607|src/click/_termui_impl.py",
+      "click|security|scorecard|Branch-Protection|",
+      "click|security|scorecard|SAST|",
+      "click|security|scorecard|Signed-Releases|",
+      "click|security|zizmor|artipacked|.github/workflows/publish.yaml",
+      "click|security|zizmor|cache-poisoning|.github/workflows/publish.yaml",
+      "click|security|zizmor|dependabot-cooldown|.github/dependabot.yml",
+      "click|security|zizmor|excessive-permissions|.github/workflows/publish.yaml",
+      "click|security|zizmor|template-injection|.github/workflows/publish.yaml",
+      "click|security|zizmor|unpinned-uses|.github/workflows/publish.yaml"
+    ],
+    "overall": 64.8,
+    "provenance": {
+      "instructions": {
+        "code_quality": "8a69f6e16a67",
+        "dependencies": "d67d526ac0c9",
+        "documentation": "59752a5b2099",
+        "maintainability": "7d20d3ff7a6b",
+        "planner": "76dda68c581a",
+        "security": "46f0b39749f3",
+        "shared": "186e50888702"
+      },
+      "llm": null,
+      "tools": {
+        "bandit": "1.9.4",
+        "git": "2.47.0",
+        "hadolint": "2.15.1",
+        "ruff": "0.17.6",
+        "semgrep": null,
+        "zizmor": "1.33.1"
+      }
+    },
+    "tokens": 0,
+    "tool_calls": 0,
+    "unverified_agent_findings": 0
+  },
+  "itsdangerous": {
+    "agent_findings": [],
+    "case": "itsdangerous",
+    "categories": {
+      "code_quality": 96.8,
+      "dependencies": 100.0,
+      "documentation": 24.0,
+      "maintainability": 90.5,
+      "security": 73.1
+    },
+    "collector_errors": {},
+    "commit_sha": "096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
+    "deep_categories": [],
+    "disputed_agent_findings": [],
+    "elapsed_seconds": 5.5,
+    "findings": [
+      "itsdangerous|code_quality|duplication|duplicated-code|src/itsdangerous/serializer.py",
+      "itsdangerous|documentation|readme_analyzer|missing-section-contributing|README.md",
+      "itsdangerous|documentation|readme_analyzer|missing-section-documentation|README.md",
+      "itsdangerous|documentation|readme_analyzer|missing-section-features|README.md",
+      "itsdangerous|documentation|readme_analyzer|missing-section-installation|README.md",
+      "itsdangerous|documentation|readme_analyzer|missing-section-license|README.md",
+      "itsdangerous|documentation|readme_analyzer|short-readme|README.md",
+      "itsdangerous|maintainability|repo_hygiene|inactive|",
+      "itsdangerous|maintainability|repo_hygiene|no-security-policy|",
+      "itsdangerous|security|bandit|B110|src/itsdangerous/timed.py",
+      "itsdangerous|security|bandit|B324|src/itsdangerous/signer.py",
+      "itsdangerous|security|scorecard|Branch-Protection|",
+      "itsdangerous|security|scorecard|Code-Review|",
+      "itsdangerous|security|scorecard|SAST|"
+    ],
+    "overall": 78.3,
+    "provenance": {
+      "instructions": {
+        "code_quality": "8a69f6e16a67",
+        "dependencies": "d67d526ac0c9",
+        "documentation": "59752a5b2099",
+        "maintainability": "7d20d3ff7a6b",
+        "planner": "76dda68c581a",
+        "security": "46f0b39749f3",
+        "shared": "186e50888702"
+      },
+      "llm": null,
+      "tools": {
+        "bandit": "1.9.4",
+        "git": "2.47.0",
+        "hadolint": "2.15.1",
+        "ruff": "0.17.6",
+        "semgrep": null,
+        "zizmor": "1.33.1"
+      }
+    },
+    "tokens": 0,
+    "tool_calls": 0,
+    "unverified_agent_findings": 0
+  },
+  "markupsafe": {
+    "agent_findings": [],
+    "case": "markupsafe",
+    "categories": {
+      "code_quality": 100.0,
+      "dependencies": 100.0,
+      "documentation": 23.0,
+      "maintainability": 98.0,
+      "security": 74.1
+    },
+    "collector_errors": {},
+    "commit_sha": "28ace20b140d15c083e1cbc163ee6b7778ba098c",
+    "deep_categories": [],
+    "disputed_agent_findings": [],
+    "elapsed_seconds": 3.9,
+    "findings": [
+      "markupsafe|documentation|doc_checks|docstring-coverage|src/markupsafe/__init__.py",
+      "markupsafe|documentation|readme_analyzer|missing-section-contributing|README.md",
+      "markupsafe|documentation|readme_analyzer|missing-section-documentation|README.md",
+      "markupsafe|documentation|readme_analyzer|missing-section-features|README.md",
+      "markupsafe|documentation|readme_analyzer|missing-section-installation|README.md",
+      "markupsafe|documentation|readme_analyzer|missing-section-license|README.md",
+      "markupsafe|documentation|readme_analyzer|short-readme|README.md",
+      "markupsafe|maintainability|repo_hygiene|no-security-policy|",
+      "markupsafe|security|bandit|B404|bench.py",
+      "markupsafe|security|bandit|B603|bench.py",
+      "markupsafe|security|scorecard|Branch-Protection|",
+      "markupsafe|security|scorecard|Code-Review|",
+      "markupsafe|security|scorecard|SAST|",
+      "markupsafe|security|zizmor|artipacked|.github/workflows/pre-commit.yaml",
+      "markupsafe|security|zizmor|cache-poisoning|.github/workflows/publish.yaml",
+      "markupsafe|security|zizmor|excessive-permissions|.github/workflows/pre-commit.yaml",
+      "markupsafe|security|zizmor|template-injection|.github/workflows/publish.yaml",
+      "markupsafe|security|zizmor|unpinned-uses|.github/workflows/publish.yaml"
+    ],
+    "overall": 80.4,
+    "provenance": {
+      "instructions": {
+        "code_quality": "8a69f6e16a67",
+        "dependencies": "d67d526ac0c9",
+        "documentation": "59752a5b2099",
+        "maintainability": "7d20d3ff7a6b",
+        "planner": "76dda68c581a",
+        "security": "46f0b39749f3",
+        "shared": "186e50888702"
+      },
+      "llm": null,
+      "tools": {
+        "bandit": "1.9.4",
+        "git": "2.47.0",
+        "hadolint": "2.15.1",
+        "ruff": "0.17.6",
+        "semgrep": null,
+        "zizmor": "1.33.1"
+      }
+    },
+    "tokens": 0,
+    "tool_calls": 0,
+    "unverified_agent_findings": 0
+  },
+  "requests": {
+    "agent_findings": [],
+    "case": "requests",
+    "categories": {
+      "code_quality": 59.2,
+      "dependencies": 97.5,
+      "documentation": 61.0,
+      "maintainability": 100.0,
+      "security": 37.6
+    },
+    "collector_errors": {},
+    "commit_sha": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "deep_categories": [],
+    "disputed_agent_findings": [],
+    "elapsed_seconds": 6.9,
+    "findings": [
+      "requests|code_quality|lizard|high-complexity|src/requests/models.py",
+      "requests|code_quality|ruff|B004|src/requests/hooks.py",
+      "requests|code_quality|ruff|B010|src/requests/models.py",
+      "requests|code_quality|ruff|B018|src/requests/auth.py",
+      "requests|code_quality|ruff|B028|src/requests/__init__.py",
+      "requests|code_quality|ruff|B904|src/requests/adapters.py",
+      "requests|code_quality|ruff|E402|src/requests/__init__.py",
+      "requests|code_quality|ruff|F401|src/requests/__init__.py",
+      "requests|dependencies|dependency_audit|unpinned-dependencies|",
+      "requests|documentation|readme_analyzer|missing-section-contributing|README.md",
+      "requests|documentation|readme_analyzer|missing-section-examples|README.md",
+      "requests|documentation|readme_analyzer|missing-section-license|README.md",
+      "requests|documentation|readme_analyzer|missing-section-usage|README.md",
+      "requests|security|bandit|B102|setup.py",
+      "requests|security|bandit|B324|src/requests/auth.py",
+      "requests|security|bandit|B605|setup.py",
+      "requests|security|bandit|B607|setup.py",
+      "requests|security|scorecard|Signed-Releases|",
+      "requests|security|secret_scan|Private Key Block|tests/certs/expired/ca/ca-private.key",
+      "requests|security|zizmor|artipacked|.github/workflows/codeql-analysis.yml",
+      "requests|security|zizmor|dependabot-cooldown|.github/dependabot.yml",
+      "requests|security|zizmor|excessive-permissions|.github/workflows/close-issues.yml"
+    ],
+    "overall": 64.9,
+    "provenance": {
+      "instructions": {
+        "code_quality": "8a69f6e16a67",
+        "dependencies": "d67d526ac0c9",
+        "documentation": "59752a5b2099",
+        "maintainability": "7d20d3ff7a6b",
+        "planner": "76dda68c581a",
+        "security": "46f0b39749f3",
+        "shared": "186e50888702"
+      },
+      "llm": null,
+      "tools": {
+        "bandit": "1.9.4",
+        "git": "2.47.0",
+        "hadolint": "2.15.1",
+        "ruff": "0.17.6",
+        "semgrep": null,
+        "zizmor": "1.33.1"
+      }
+    },
+    "tokens": 0,
+    "tool_calls": 0,
+    "unverified_agent_findings": 0
+  }
+}

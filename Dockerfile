@@ -1,59 +1,62 @@
-# DrRepo Dockerfile
-# Pinned to a specific patch release (not the floating `3.11-slim` tag) so
-# rebuilds are reproducible; `apt-get upgrade` below still pulls latest
-# security patches for installed OS packages on every build.
-FROM python:3.11.15-slim-bookworm
+# syntax=docker/dockerfile:1.7
+# DrRepo image: Streamlit UI by default; the same image runs the CLI by
+# overriding the command (see docker-compose.yml).
+
+# ---- build stage: resolve and install dependencies with uv -------------------
+FROM ghcr.io/astral-sh/uv:python3.12-trixie-slim AS builder
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
 
 WORKDIR /app
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+# Dependencies first (cached layer), then the project itself.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    uv sync --frozen --no-dev --no-install-project
 
-# `git` is a runtime dependency: the repo_clone collector shells out to it to
-# shallow-clone repositories for analysis. `curl` is only for the healthcheck.
-# `apt-get upgrade` applies OS security patches released since the base image
-# was built -- rebuild periodically even without a Dockerfile change.
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    git \
-    curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && apt-get clean
+COPY pyproject.toml uv.lock README.md LICENSE.md ./
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-editable
 
-# Copy requirements first (for better caching)
-COPY requirements.txt .
+# semgrep lives in its own tool environment: as a project dependency it would
+# pin mcp/opentelemetry/wcmatch to vulnerable versions. Bump it deliberately.
+ARG SEMGREP_VERSION=1.187.0
+ENV UV_TOOL_DIR=/opt/uv-tools \
+    UV_TOOL_BIN_DIR=/opt/uv-tools/bin
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv tool install "semgrep==${SEMGREP_VERSION}"
 
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+# ---- runtime stage ------------------------------------------------------------
+FROM python:3.12-slim-trixie
 
-# Copy application code
-COPY src/ ./src/
-COPY app.py .
-COPY scripts/ ./scripts/
+LABEL org.opencontainers.image.title="DrRepo"       org.opencontainers.image.description="Agentic health check for public GitHub repositories"       org.opencontainers.image.source="https://github.com/ak-rahul/DrRepo"       org.opencontainers.image.licenses="MIT"
 
-# Create necessary directories
-RUN mkdir -p logs reports
+# git: the clone collector shells out to it. Versions track the pinned Debian
+# release (security updates via `apt-get upgrade`), so they aren't pinned here.
+# hadolint ignore=DL3008
+RUN apt-get update     && apt-get upgrade -y     && apt-get install -y --no-install-recommends git     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user for security
-RUN useradd -m -u 1000 drrepo && \
-    chown -R drrepo:drrepo /app
+RUN useradd --create-home --uid 1000 --user-group drrepo
+WORKDIR /app
+# Code and tools stay root-owned (read-only for the app user); only the output
+# directories are writable.
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /opt/uv-tools /opt/uv-tools
+RUN install -d -o 1000 -g 1000 /app/reports /app/logs
 
-USER drrepo
+ENV PATH="/app/.venv/bin:/opt/uv-tools/bin:$PATH"     PYTHONUNBUFFERED=1     PYTHONDONTWRITEBYTECODE=1
 
-# 8501: Streamlit UI
-# 8000: Health Check API (optional)
-EXPOSE 8501 8000
+USER 1000:1000
 
-# Health check using Streamlit's built-in health endpoint
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD curl --fail http://localhost:8501/_stcore/health || exit 1
+# 8501 Streamlit UI
+EXPOSE 8501
 
-# Real credentials must be supplied at runtime (--env-file .env or
-# docker-compose's env_file) -- no .env is baked into the image.
-CMD ["streamlit", "run", "app.py", \
-     "--server.port=8501", \
-     "--server.address=0.0.0.0", \
-     "--server.headless=true", \
-     "--server.enableCORS=false", \
-     "--server.enableXsrfProtection=false"]
+# Python instead of curl: one less package (and CVE surface) in the image.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=5)"]
+
+# Credentials are supplied at runtime (--env-file / compose env_file); none are baked in.
+CMD ["drrepo", "ui", "--host", "0.0.0.0", "--port", "8501", "--headless"]

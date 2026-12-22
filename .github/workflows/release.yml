@@ -1,0 +1,86 @@
+name: Release
+
+# Automatic: when a push to main changes pyproject.toml's version to one that has
+# no `v<version>` tag yet, this workflow tests that commit, builds the sdist and
+# wheel, then creates the tag and the GitHub Release, with notes taken from the
+# version's CHANGELOG.md section. Pushes that don't change the version skip every
+# job after `detect`.
+#
+# Don't tag or create Releases by hand. To release: bump `version` in
+# pyproject.toml, run `uv lock`, give the CHANGELOG.md section that version and
+# a date, and merge to main. Logic: scripts/release.py (tested).
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two releases at once, and never cancel one that's in flight.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    # Releases come from main only: "Run workflow" on another branch must not
+    # tag and release that branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # all tags, for the version comparison
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false # no shared cache in the release path
+      # Skips the release if tag v<version> exists; fails if the version isn't
+      # higher than the latest tag.
+      - id: check
+        run: uv run --locked python scripts/release.py check
+      # The release gate: fails unless CHANGELOG.md has a dated, non-empty section.
+      - if: steps.check.outputs.release == 'true'
+        run: uv run --locked python scripts/release.py notes
+
+  release:
+    needs: detect
+    if: needs.detect.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the tag and the Release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: false
+      - run: uv sync --locked
+      # Hermetic, like CI's test job: no secrets, no network.
+      - run: uv run pytest
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - run: uv run --locked python scripts/release.py notes --output release-notes.md
+      - name: Create tag and Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          flags=()
+          if [[ "${VERSION}" =~ [a-zA-Z] ]]; then
+            flags+=(--prerelease) # e.g. 4.2.0rc1
+          fi
+          gh release create "v${VERSION}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "v${VERSION}" \
+            --notes-file release-notes.md \
+            "${flags[@]}"
