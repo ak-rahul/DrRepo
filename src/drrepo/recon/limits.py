@@ -45,6 +45,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from drrepo.config import Config
 from drrepo.log import logger
@@ -274,6 +275,14 @@ def sandboxed(argv: list[str], config: Config, *, root: Path | None, cwd: Path |
     return Command(run, None, _runtime_env(), container=name, runtime=runtime)
 
 
+def new_process_group() -> dict[str, Any]:
+    """`Popen` keyword arguments that start the child as a process-group leader,
+    so `kill_tree` can stop everything it starts."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
 def run_capped(
     argv: list[str],
     *,
@@ -286,10 +295,7 @@ def run_capped(
     non-zero exits returned, environment `env` or else `scanner_env()`. On a
     timeout the whole process tree is killed, then `cleanup` runs (it removes a
     container), before `subprocess.TimeoutExpired` is raised."""
-    if sys.platform == "win32":
-        group: dict[str, object] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    else:
-        group = {"start_new_session": True}
+    group = new_process_group()
     with subprocess.Popen(
         argv,
         cwd=cwd,
@@ -300,7 +306,7 @@ def run_capped(
         text=True,
         encoding="utf-8",
         errors="replace",
-        **group,  # type: ignore[call-overload]
+        **group,
     ) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)

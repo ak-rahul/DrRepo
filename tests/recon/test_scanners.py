@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from drrepo.config import Config
-from drrepo.recon import scanners
+from drrepo.recon import limits, scanners
 from drrepo.recon.scanners import (
     collect_security,
     collect_static_analysis,
@@ -30,6 +30,8 @@ def fake_run(monkeypatch):
 
     monkeypatch.setattr(scanners, "find_executable", lambda name: f"/bin/{name}")
     monkeypatch.setattr(scanners, "run_capped", run)
+    # On Linux, prlimit would prefix argv and hide the tool name from argv[0].
+    monkeypatch.setattr(limits, "_prlimit", lambda: None)
     return SimpleNamespace(calls=calls, outputs=outputs)
 
 
