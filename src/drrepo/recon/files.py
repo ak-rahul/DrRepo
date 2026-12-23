@@ -249,6 +249,7 @@ _LOCKFILES = {
 }
 _TYPE_CONFIGS = {"mypy.ini", "tsconfig.json", "pyrightconfig.json", ".mypy.ini"}
 _README_NAMES = ("readme.md", "readme.rst", "readme.txt", "readme")
+_CHANGELOG_NAMES = ("changelog", "changes", "history", "news", "release-notes", "release_notes")
 
 
 _MAX_LISTED = 20
@@ -385,12 +386,14 @@ def collect_repo_layout(clone_path: str) -> CollectorResult:
             fs["has_ci"] = True
         if parts[0].lower() in ("docs", "doc", "documentation") and len(parts) > 1:
             fs["has_docs"] = True
+            if lower.startswith(_CHANGELOG_NAMES):  # docs/changelog.md, docs/release-notes.md
+                fs["has_changelog"] = True
         if len(parts) == 1 or parts[0] == ".github":
             if lower.startswith(("license", "licence", "copying")):
                 fs["has_license"] = True
             if lower.startswith("contributing"):
                 fs["has_contributing"] = True
-            if lower.startswith(("changelog", "changes", "history", "news")):
+            if lower.startswith(_CHANGELOG_NAMES):
                 fs["has_changelog"] = True
             if lower.startswith("security"):
                 fs["has_security_policy"] = True

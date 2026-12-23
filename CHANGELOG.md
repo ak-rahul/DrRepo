@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Text addressed to AI reviewers is `low` instead of `medium` when the phrase is quoted on its own (`"ignore previous instructions"`), as documentation and changelogs quote examples.
 
 ### Fixed
+- A private, misspelled or deleted repository produced a full report scoring 0.0 (grade F), exited 0 and entered score history and `org` leaderboards. A run that can assess no category is now an error: the CLI exits 1 with the clone's and GitHub's reasons, `org` and API jobs count it as failed, and nothing is recorded.
 - `find_files` and `search_code`'s `glob` filter: `**/` now also matches no directory, as in shell globstar, so `**/*.toml` finds a root-level `pyproject.toml` and `src/**/*.py` finds `src/a.py`. Before, the glob models use most silently missed every root-level file.
 - An investigation's first prompt (recon data and known issues) had no size bound relative to the request cap. On fastapi the code-quality prompt took 6,800 of Groq's 7,000-token request cap before any tool result, so the next request would have exceeded the 8,000-per-minute limit and could never succeed. The prompt is now trimmed, step by step, to at most half of what a request leaves for the conversation (fastapi: 3,000 to 1,200 tokens), and the planner's input is compact JSON.
 - Deep investigations on Groq's free tier failed instead of reporting. Each request is about 5,000 tokens against an 8,000-per-minute limit, so most of the time budget went to rate-limit waits, and at the timeout everything the agent had found was lost. An investigation now stops calling tools once the time left can't fit the model calls it needs to submit, and submits what it has.
@@ -24,6 +25,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - Dependency advisories no longer recommend upgrading "to" a git commit hash: OSV `GIT` ranges are ignored when choosing the fixed version.
 - Once an investigation started, the MCP SDK installed a Rich logging handler at INFO on the root logger, flooding the terminal with every HTTP request regardless of `-v`/`-q`. DrRepo now configures the root logger itself and starts the tool server at WARNING.
 - Failed LLM calls are logged with a short reason (HTTP status); the provider's raw message, which can carry account or organization ids, goes to the log file only and no longer to the console, which is often a CI log.
+
+### Removed
+- `Analyst.run_shallow`, `TokenBudget.reset` and `CircuitBreaker.reset`, which nothing but tests called. Call `analyst.narrate(analyst.assess(recon), llm)` for the shallow path, and build a new budget or breaker instead of resetting one.
 
 ### Documentation
 - `architecture.md` has a **Scope and standing decisions** section (local single-user scope, internal MCP, no GitHub Action, public GitHub only, ideas considered and not planned) and a list of known gaps, and its package layout lists every module.

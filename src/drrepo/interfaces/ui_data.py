@@ -16,6 +16,7 @@ import re
 from typing import Any
 
 from drrepo.report.links import help_url, issue_permalink
+from drrepo.report.synthesis import count_suffix
 
 SEVERITIES = ("critical", "high", "medium", "low")
 SEVERITY_ICON = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}
@@ -56,8 +57,7 @@ def location(issue: dict[str, Any]) -> str:
 
 def issue_heading(issue: dict[str, Any]) -> str:
     """An escaped one-line heading: icon, title, occurrence count, location."""
-    times = issue.get("occurrences", 1)
-    count = f" ×{times}" if times > 1 and "occurrence" not in issue["title"] else ""
+    count = count_suffix(issue)
     where = location(issue)
     return (
         f"{SEVERITY_ICON.get(issue['severity'], '⚪')} {escape_markdown(issue['title'])}{count}"

@@ -42,7 +42,7 @@ drrepo audit https://github.com/owner/repo \
 | `-q` / `-v` | quiet / debug logs on the console |
 | `--env-file`, `--log-file` | alternative `.env` / log path (`''` disables) |
 
-Exit codes (also in `drrepo --help`): `0` ok, `1` runtime error (including a clone that failed under a gate, and `org` when any repository failed), `2` usage or configuration error, `3` a failed gate (`--fail-under` or `--fail-on`, or `--fail-on-new`/`--max-score-drop` for `diff`), `130` interrupted.
+Exit codes (also in `drrepo --help`): `0` ok, `1` runtime error (including a run that could assess nothing, such as a private or misspelled repository, which is not recorded in history; a clone that failed under a gate; and `org` when any repository failed), `2` usage or configuration error, `3` a failed gate (`--fail-under` or `--fail-on`, or `--fail-on-new`/`--max-score-drop` for `diff`), `130` interrupted.
 
 ### Comparing two commits
 

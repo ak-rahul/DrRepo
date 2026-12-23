@@ -154,6 +154,9 @@ class AnalysisService:
         Raises:
             ValueError: a non-GitHub URL or an invalid ref.
             SuppressionError: the suppressions file is unreadable or malformed.
+            CloneFailedError: not one category could be assessed (the repository
+                could not be cloned and GitHub knew nothing of it, as for a private
+                or misspelled one). Such a run is not recorded in score history.
         """
         repo = RepoRef.parse(repo_url)
         if ref is not None:
@@ -187,6 +190,10 @@ class AnalysisService:
             self._record_daily_usage(config, context, reserved)
         if daily and isinstance(report.get("llm_usage"), dict):
             report["llm_usage"]["daily"] = daily
+        if not any(c.get("assessed") for c in report.get("category_scores", {}).values()):
+            # A report that assessed nothing would read as a score of 0 (grade F).
+            reason = unassessed_reason(report)
+            raise CloneFailedError(f"{repo.full_name} could not be analyzed: {reason}")
 
         if use_history:
             report = attach_history(report, self.store)
@@ -235,11 +242,18 @@ class AnalysisService:
 
         common: dict[str, Any] = {"record_history": False, "suppressions": suppressions}
         fixed: dict[str, Any] = {**common, "deep": False, "llm": False}
-        before = self.analyze(repo_url, description, ref=base, progress=step("base"), **fixed)
-        after = self.analyze(repo_url, description, ref=head, progress=step("head"), **fixed)
-        for label, report in (("base", before), ("head", after)):
+
+        def run(label: str, ref: str | None) -> dict[str, Any]:
+            try:
+                report = self.analyze(repo_url, description, ref=ref, progress=step(label), **fixed)
+            except CloneFailedError as e:
+                raise CloneFailedError(f"{label} commit could not be analyzed: {e}") from e
             if reason := clone_failure(report):
                 raise CloneFailedError(f"{label} commit could not be analyzed: {reason}")
+            return report
+
+        before = run("base", base)
+        after = run("head", head)
         diff = diff_reports(before, after)
         worse = worsened_categories(diff)
         if deep and worse and self.llm_client is not None:
@@ -384,6 +398,17 @@ def clone_failure(report: dict[str, Any]) -> str | None:
     if not status or status.get("status") == "ok":
         return None  # cloned, or a report from elsewhere that doesn't record it
     return str(status.get("detail") or status.get("status"))
+
+
+def unassessed_reason(report: dict[str, Any]) -> str:
+    """Why a report assessed nothing: the clone's and GitHub's failures, as recorded."""
+    status = report.get("collector_status", {})
+    reasons = [
+        str(entry.get("detail") or entry.get("status"))
+        for name in ("repo_clone", "github_metadata")
+        if (entry := status.get(name)) and entry.get("status") != "ok"
+    ]
+    return "; ".join(reasons) or "no category could be assessed"
 
 
 def save_report(

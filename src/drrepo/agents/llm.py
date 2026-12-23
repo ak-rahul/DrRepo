@@ -140,13 +140,6 @@ class TokenBudget:
         with self._lock:
             return self._by_label.get(label, 0)
 
-    def reset(self) -> None:
-        """Zero the running total. Runs never share a budget (`AnalysisService`
-        builds a fresh one per run), so this is only for reusing an instance."""
-        with self._lock:
-            self._used = 0
-            self._by_label.clear()
-
     def usage(self) -> dict[str, Any]:
         with self._lock:
             return {

@@ -107,7 +107,20 @@ def _fetch(full_name: str, token: str) -> dict[str, Any]:
         "archived": bool(repo.archived),
         "readme_content": _readme(repo),
         "file_structure": _file_structure(repo),
+        "latest_release_at": _latest_release_at(repo),
     }
+
+
+def _latest_release_at(repo: Any) -> str | None:
+    """When the latest GitHub release was published; None without one (or unknown)."""
+    try:
+        release = repo.get_latest_release()
+    except GithubException as e:
+        if e.status in (403, 404):  # rate limited, or no release
+            return None
+        raise
+    when = release.published_at or release.created_at
+    return when.isoformat() if when else None
 
 
 def _error_detail(status: int, full_name: str) -> str:

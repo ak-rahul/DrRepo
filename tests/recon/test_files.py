@@ -1,6 +1,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from drrepo.recon.files import (
     candidate_lines,
     collect_repo_layout,
@@ -69,6 +71,20 @@ def test_layout_detects_nested_tests_ci_and_lines(make_repo):
 def test_layout_type_config_from_pyproject(make_repo):
     root = make_repo({"pyproject.toml": "[tool.mypy]\nstrict = true\n"})
     assert collect_repo_layout(str(root)).data["file_structure"]["has_type_config"]
+
+
+@pytest.mark.parametrize(
+    ("path", "found"),
+    [
+        ("CHANGES.rst", True),
+        ("docs/en/docs/release-notes.md", True),
+        ("docs/changelog.md", True),
+        ("src/changelog.py", False),
+    ],
+)
+def test_layout_finds_changelogs_at_the_root_and_in_docs(make_repo, path, found):
+    root = make_repo({path: "x\n"})
+    assert collect_repo_layout(str(root)).data["file_structure"]["has_changelog"] is found
 
 
 def test_layout_missing_clone(tmp_path):

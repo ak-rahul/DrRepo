@@ -368,6 +368,20 @@ def test_a_failed_clone_never_passes_the_score_gate(fake_service, capsys, gate):
         assert code == cli.EXIT_OK  # without a gate, the degraded report is still printed
 
 
+@pytest.mark.parametrize("command", [[], ["baseline", "--output", "b.toml"]])
+def test_a_run_that_assessed_nothing_is_an_error(fake_service, capsys, tmp_path, command):
+    from drrepo.errors import CloneFailedError
+
+    fake_service.return_value.analyze.side_effect = CloneFailedError(
+        "octo/demo could not be analyzed: Repository not found"
+    )
+    argv = [*command[:1], "https://github.com/octo/demo", *command[1:]]
+    if command:
+        argv[-1] = str(tmp_path / "b.toml")
+    assert cli.main([*argv, "--log-file", ""]) == cli.EXIT_ERROR
+    assert "error: octo/demo could not be analyzed" in capsys.readouterr().err
+
+
 def test_diff_with_a_failed_clone_is_an_error(fake_service, capsys):
     from drrepo.errors import CloneFailedError
 

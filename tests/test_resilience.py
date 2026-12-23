@@ -120,15 +120,14 @@ def test_concurrent_failures_are_all_counted():
     assert breaker.failure_count == 400
 
 
-def test_reset_and_state_snapshot():
+def test_state_snapshot():
     breaker = CircuitBreaker(failure_threshold=1, timeout=60, name="llm")
     with pytest.raises(ValueError):
         breaker.call(_fail)
-    breaker.reset()
     assert breaker.get_state() == {
         "name": "llm",
-        "state": "closed",
-        "failure_count": 0,
+        "state": "open",
+        "failure_count": 1,
         "failure_threshold": 1,
         "timeout": 60,
     }

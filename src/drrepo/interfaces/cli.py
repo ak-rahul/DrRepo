@@ -39,13 +39,15 @@ from drrepo.errors import CloneFailedError, ConfigurationError
 from drrepo.log import configure_logging, logger
 from drrepo.report.exporters import FORMATS
 from drrepo.report.suppressions import SuppressionError
+from drrepo.report.synthesis import count_suffix
 from drrepo.untrusted import one_line
 from drrepo.version import __version__
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FAIL_UNDER = 0, 1, 2, 3
 EXIT_CODES = """exit codes:
   0  success
-  1  runtime error (also: the repository could not be cloned for a gate;
+  1  runtime error (also: nothing could be assessed, as for a private or
+     misspelled repository; the repository could not be cloned for a gate;
      `org`: some repositories failed)
   2  usage or configuration error
   3  a gate failed: --fail-under or --fail-on (audit, quick), --fail-on-new,
@@ -145,7 +147,7 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
             if issue.get("file")
             else ""
         )
-        times = f" x{issue['occurrences']}" if issue.get("occurrences", 1) > 1 else ""
+        times = count_suffix(issue, mark="x")
         print(
             f"  {i:>2}. [{issue['severity'].upper():<8}] {one_line(issue['title'])}{times}{where}"
         )
@@ -230,6 +232,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     except (ValueError, SuppressionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
+    except CloneFailedError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ERROR
 
     if args.json:
         print(json.dumps(report, indent=2))
@@ -723,6 +728,9 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
+    except CloneFailedError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ERROR
     today = datetime.now(UTC).date()
     expires = today + timedelta(days=args.expires_days) if args.expires_days else None
     issues = report.get("issues", [])

@@ -167,6 +167,7 @@ def _fake_repo(**overrides):
     repo.created_at = repo.updated_at = repo.pushed_at = when
     repo.get_topics.return_value = ["x"]
     repo.get_readme.return_value = SimpleNamespace(decoded_content=b"# Demo")
+    repo.get_latest_release.return_value = SimpleNamespace(published_at=when, created_at=when)
     repo.get_contents.return_value = [
         SimpleNamespace(name=n) for n in ("tests", ".github", "LICENSE", "CHANGELOG.md")
     ]
@@ -185,6 +186,7 @@ class TestGithub:
         data = result.data
         assert data["language"] == "Unknown" and data["description"] == ""
         assert data["license_spdx_id"] == "MIT" and data["readme_content"] == "# Demo"
+        assert data["latest_release_at"] == "2026-01-01T00:00:00+00:00"
         assert data["file_structure"] == {
             "has_tests": True,
             "has_ci": True,
@@ -198,10 +200,12 @@ class TestGithub:
         repo = _fake_repo()
         repo.get_readme.side_effect = GithubException(404, {}, None)
         repo.get_contents.side_effect = GithubException(404, {}, None)
+        repo.get_latest_release.side_effect = GithubException(404, {}, None)
         client = MagicMock(get_repo=MagicMock(return_value=repo))
         monkeypatch.setattr(github, "make_github_client", lambda _t: client)
         data = collect_github_metadata("https://github.com/octo/demo", config).data
         assert data["readme_content"] == "" and not any(data["file_structure"].values())
+        assert data["latest_release_at"] is None
 
     @pytest.mark.parametrize(
         ("status", "fragment"),

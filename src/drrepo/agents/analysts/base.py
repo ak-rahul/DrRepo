@@ -221,10 +221,6 @@ class Analyst(ABC):
     def unassessed(self, reason: str) -> Assessment:
         return Assessment(issues=[], score=0.0, summary=reason, assessed=False)
 
-    def run_shallow(self, recon: Recon, llm: LLMRuntime | None) -> CategoryFinding:
-        """`assess` + `narrate`: the complete shallow path."""
-        return self.narrate(self.assess(recon), llm)
-
     def narrate(self, assessment: Assessment, llm: LLMRuntime | None) -> CategoryFinding:
         """Turn an assessment into a finding, with one LLM-written summary if possible."""
         summary = assessment.summary

@@ -36,3 +36,18 @@ class TestSynthesizer:
     )
     def test_grade(self, score, letter):
         assert grade(score) == letter
+
+
+@pytest.mark.parametrize(
+    ("title", "occurrences", "suffix"),
+    [
+        ("Hardcoded password", 3, " ×3"),
+        ("Hardcoded password", 1, ""),
+        ("ruff E501 (4 occurrences)", 4, ""),
+        ("2 functions above cyclomatic complexity 15", 2, ""),
+    ],
+)
+def test_count_suffix_never_repeats_a_count_the_title_states(title, occurrences, suffix):
+    from drrepo.report.synthesis import count_suffix
+
+    assert count_suffix({"title": title, "occurrences": occurrences}) == suffix

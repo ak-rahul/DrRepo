@@ -110,6 +110,16 @@ def dependency_inventory(audit: dict[str, Any] | None) -> list[dict[str, Any]]:
     ]
 
 
+def count_suffix(issue: dict[str, Any], mark: str = "×") -> str:
+    """` ×N` for an aggregated issue, unless its title already states the count
+    ("ruff E501 (4 occurrences)", "2 functions above cyclomatic complexity 15")."""
+    n = issue.get("occurrences", 1)
+    title = str(issue.get("title", ""))
+    if n <= 1 or "occurrence" in title or title.startswith(f"{n} "):
+        return ""
+    return f" {mark}{n}"
+
+
 def grade(score: float) -> str:
     """Letter grade for display."""
     for threshold, letter in ((90, "A"), (80, "B"), (70, "C"), (60, "D")):

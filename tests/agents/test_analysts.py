@@ -503,6 +503,15 @@ class TestMaintainability:
             "no-security-policy",
         } <= rules
 
+    def test_github_releases_count_as_a_changelog(self, github_data):
+        github_data.update(stars=1000, latest_release_at="2026-11-01T00:00:00+00:00")
+        recon = {
+            "github_metadata": ok(github_data),
+            "repo_layout": ok({"file_structure": {"has_changelog": False}}),
+        }
+        rules = {i.rule_id for i in MaintainabilityAnalyst().assess(recon).issues}
+        assert "no-changelog" not in rules and "no-contributing" in rules
+
     def test_falls_back_to_github_structure(self, github_data):
         result = MaintainabilityAnalyst().assess(
             {"github_metadata": ok(github_data), "repo_layout": skipped()}
@@ -543,7 +552,7 @@ class TestRunShallow:
                 }
             )
         }
-        finding = CodeQualityAnalyst().run_shallow(recon, llm)
+        finding = _shallow(CodeQualityAnalyst(), recon, llm)
         assert finding.summary == "A concise LLM narrative."
 
     def test_llm_failure_falls_back_with_note(self):
@@ -559,13 +568,15 @@ class TestRunShallow:
                 }
             )
         }
-        finding = CodeQualityAnalyst().run_shallow(recon, broken)
+        finding = _shallow(CodeQualityAnalyst(), recon, broken)
         assert finding.summary.startswith("ruff reported 1 findings")
         assert "CircuitOpenError" in finding.notes[0]
 
     def test_no_llm_configured(self):
-        finding = SecurityAnalyst().run_shallow(
-            {"security": ok({"findings": [], "tool_status": {}})}, LLMRuntime(client=None)
+        finding = _shallow(
+            SecurityAnalyst(),
+            {"security": ok({"findings": [], "tool_status": {}})},
+            LLMRuntime(client=None),
         )
         assert finding.score == 100
 
@@ -601,3 +612,8 @@ def test_agent_issues_lower_a_score_by_at_most_the_bound():
     many, bounded = analyst.rescore(assessment, [agent] * 12)
     assert bounded and many == 90.0 - MAX_AGENT_PENALTY
     assert analyst.rescore(assessment, []) == (90.0, False)
+
+
+def _shallow(analyst, recon, llm):
+    """The shallow path the pipeline runs: `assess`, then `narrate`."""
+    return analyst.narrate(analyst.assess(recon), llm)

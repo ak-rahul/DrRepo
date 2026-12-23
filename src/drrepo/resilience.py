@@ -132,13 +132,6 @@ class CircuitBreaker:
                     logger.error(f"CircuitBreaker '{self.name}': opening circuit")
                 self.state = CircuitState.OPEN
 
-    def reset(self) -> None:
-        with self._lock:
-            self.failure_count = 0
-            self.last_failure_time = None
-            self.state = CircuitState.CLOSED
-            self._probe_in_flight = False
-
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             return {

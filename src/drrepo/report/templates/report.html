@@ -139,7 +139,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
   <div class="body">
   {% for issue in group %}
     <div class="issue">
-      <h3 class="text">{{ issue.title }}{% if issue.occurrences > 1 %} <span class="badge">×{{ issue.occurrences }}</span>{% endif %}</h3>
+      <h3 class="text">{{ issue.title }}{% if issue | count_suffix %} <span class="badge">×{{ issue.occurrences }}</span>{% endif %}</h3>
       <div class="meta">
         {{ label(issue.category) }} · {{ issue.source }}{% if issue.rule_id %} · {{ issue.rule_id }}{% endif %}
         {% if location(issue) %} · {% set link = permalink(issue.file, issue.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{{ location(issue) }}</a>{% else %}<span class="mono">{{ location(issue) }}</span>{% endif %}{% endif %}

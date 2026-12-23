@@ -207,3 +207,29 @@ def test_save_diff_leaves_out_the_head_report(tmp_path):
     assert json_path.name.startswith("octo__demo_diff_") and md_path.suffix == ".md"
     assert "head_report" not in json.loads(json_path.read_text(encoding="utf-8"))
     assert md_path.read_text(encoding="utf-8").startswith("### DrRepo diff: octo/demo: -10.0")
+
+
+def test_a_run_that_assessed_nothing_is_an_error_not_a_zero_score(tmp_path):
+    """A private or misspelled repository must not read as grade F, or enter history."""
+    nothing = dict(
+        REPORT,
+        overall_score=0.0,
+        category_scores={"security": {"score": 0.0, "assessed": False}},
+        collector_status={
+            "repo_clone": {"status": "error", "detail": "repository does not exist"},
+            "github_metadata": {"status": "error", "detail": "Repository not found"},
+            "doc_checks": {"status": "skipped", "detail": "no clone"},
+        },
+    )
+    workflow = MagicMock()
+    workflow.run.return_value = nothing
+    store = JsonFileStore(tmp_path / "h.json")
+    service = AnalysisService(Config(), workflow=workflow, store=store)
+    with pytest.raises(
+        CloneFailedError,
+        match="octo/demo could not be analyzed: repository does not exist; Repository not found",
+    ):
+        service.analyze("https://github.com/octo/demo", record_history=True)
+    assert not (tmp_path / "h.json").exists() and service.latest_report("octo/demo") is None
+    with pytest.raises(CloneFailedError, match=r"^base commit could not be analyzed: octo/demo"):
+        service.compare("https://github.com/octo/demo", "main")

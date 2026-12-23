@@ -15,7 +15,7 @@ from urllib.parse import quote
 from drrepo.models import rule_key
 from drrepo.report.html import to_html
 from drrepo.report.links import help_url, issue_permalink, permalink
-from drrepo.report.synthesis import grade
+from drrepo.report.synthesis import count_suffix, grade
 from drrepo.untrusted import one_line, sanitize
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -52,12 +52,6 @@ def _linked(code: str, url: str | None) -> str:
 
 def _issue_location(report: dict[str, Any], issue: dict[str, Any]) -> str:
     return _linked(_location(issue), issue_permalink(report, issue))
-
-
-def _count(issue: dict[str, Any]) -> str:
-    """` ×N` for an aggregated issue, unless its title already states the count."""
-    n = issue.get("occurrences", 1)
-    return f" ×{n}" if n > 1 and "occurrence" not in issue["title"] else ""
 
 
 def to_markdown(report: dict[str, Any]) -> str:
@@ -108,7 +102,7 @@ def to_markdown(report: dict[str, Any]) -> str:
     for issue in issues:
         sev = issue["severity"]
         lines.append(
-            f"### {_SEVERITY_ICON.get(sev, '')} [{sev.upper()}] {_inert(issue['title'])}{_count(issue)}"
+            f"### {_SEVERITY_ICON.get(sev, '')} [{sev.upper()}] {_inert(issue['title'])}{count_suffix(issue)}"
         )
         lines.append("")
         meta = [f"category: {issue['category']}", f"source: {_inert(issue.get('source'))}"]
@@ -271,7 +265,7 @@ def to_summary(report: dict[str, Any], max_issues: int = 10) -> str:
         for issue in issues[:max_issues]:
             sev = issue["severity"]
             lines.append(
-                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{_count(issue)} "
+                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{count_suffix(issue)} "
                 f"| {_cell(_issue_location(report, issue)) or '-'} |"
             )
         if len(issues) > max_issues:
@@ -321,7 +315,7 @@ def diff_to_markdown(diff: dict[str, Any], max_issues: int = 10) -> str:
             sev = issue["severity"]
             extra = f" ({note[n]})" if note else ""
             lines.append(
-                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{_count(issue)}"
+                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{count_suffix(issue)}"
                 f"{extra} | {_inert(_location(issue)) or '-'} |"
             )
         if len(issues) > max_issues:

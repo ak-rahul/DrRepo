@@ -135,7 +135,12 @@ class MaintainabilityAnalyst(Analyst):
                     "Add CONTRIBUTING.md explaining setup, tests, and the PR process.",
                 )
             )
-        if not structure.get("has_changelog") and stars > 100:
+        # GitHub releases are a changelog too (the recommendation says so).
+        if (
+            not structure.get("has_changelog")
+            and not github.get("latest_release_at")
+            and stars > 100
+        ):
             issues.append(
                 _issue(
                     Severity.LOW,

@@ -35,5 +35,6 @@ class InvestigationError(DrRepoError):
 
 
 class CloneFailedError(DrRepoError):
-    """A commit could not be cloned, so a comparison or a score gate over it would
-    be meaningless (every finding of the other side would look fixed or new)."""
+    """A repository or commit could not be analyzed: nothing could be assessed at
+    all, or a comparison or score gate needs a clone it didn't get (every finding
+    of the other side would look fixed or new)."""
