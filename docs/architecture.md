@@ -94,6 +94,7 @@ These decisions shape the trade-offs everywhere else. Each says when it is worth
 - `diff --deep` clones and scans the head commit again instead of reusing its first pass.
 - There is no Postgres store, and the OSV/deps.dev lookup cache lives in memory per process.
 - Clones go to the ordinary temporary directory, not a size-limited filesystem; `prlimit`'s file-size cap bounds single files only.
+- Collectors run on threads, so the pure-Python scans (injection, secrets, layout, docs, complexity) share one core; on fastapi recon takes about 40 s, against about 20 s for the same scans run one at a time. Processes would need picklable collectors and a second start-up per run.
 - Container isolation (`SCANNER_ISOLATION=container`) is tested against mocks and the offline `doctor` smoke test, not yet against a live Docker daemon in CI.
 
 ## Stage 1: recon (`recon/`)

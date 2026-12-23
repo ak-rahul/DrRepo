@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix, repo_relative
 
 NAME = "doc_checks"
 MAX_MARKDOWN_FILES = 200
@@ -285,7 +285,7 @@ def docstring_coverage(root: Path) -> dict[str, Any]:
     for path in iter_repo_files(root):
         if path.suffix != ".py":
             continue
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         if not _is_package_code(rel):
             continue
         files += 1

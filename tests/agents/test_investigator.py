@@ -211,6 +211,24 @@ def test_prompt_lists_known_issues_and_context():
     assert "Known thing" in prompt and "payments code" in prompt
 
 
+def test_a_big_recon_prompt_is_trimmed_to_fit_its_share():
+    """The first message is never cleared, so it must leave room for tool results:
+    a large repository's recon is trimmed harder until the prompt fits."""
+    from drrepo.agents.llm import estimate_tokens
+
+    recon = {"complexity": {"functions": [{"name": f"f{i}", "file": "x" * 200} for i in range(40)]}}
+    known = [
+        Issue(Severity.LOW, Category.CODE_QUALITY, f"Low {i}", "", "", "ruff") for i in range(30)
+    ] + [Issue(Severity.CRITICAL, Category.CODE_QUALITY, "Critical one", "", "", "ruff")]
+    untrimmed = build_prompt(recon, known)
+    trimmed = build_prompt(recon, known, max_tokens=800)
+    assert estimate_tokens(untrimmed) > 800 >= estimate_tokens(trimmed)
+    # The most severe known issue survives, and the list says how many were left out.
+    assert "Critical one" in trimmed and "more, less severe" in trimmed
+    # Room enough: untrimmed (fence nonces differ between builds, so compare sizes).
+    assert len(build_prompt(recon, known, max_tokens=100_000)) == len(untrimmed)
+
+
 def test_extract_trace_ignores_unmatched_messages():
     assert extract_trace([ToolMessage(content="orphan", tool_call_id="zzz")]) == []
 

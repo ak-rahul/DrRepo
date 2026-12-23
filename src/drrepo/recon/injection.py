@@ -33,7 +33,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import is_test_path, iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import (
+    candidate_lines,
+    is_test_path,
+    iter_repo_files,
+    read_text_file,
+    repo_relative,
+)
 
 NAME = "injection_scan"
 TOOL = "injection_scan"
@@ -103,10 +109,26 @@ class Hit(NamedTuple):
     quoted: bool = False  # llm-directive only: see `is_quoted`
 
 
+# Prefilters: the same matches, found faster over a whole file. Python's `re` has
+# no literal fast path for a case-insensitive alternation, so a lookahead on the
+# letters a match can start with skips most positions at once.
+_PREFILTERS = (
+    _BIDI,
+    _TAG_RUN,
+    re.compile(f"(?=[idfrognam])(?:{_DIRECTIVES.pattern})", re.IGNORECASE),
+    re.compile(f"(?=[#n])(?:{_SUPPRESSIONS.pattern})", re.IGNORECASE),
+)
+
+
 def scan_text(text: str) -> list[Hit]:
     """Every hit in `text`, in line order."""
     hits: list[Hit] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    indexes = sorted({i for p in _PREFILTERS for i in candidate_lines(p, text)})
+    lines = text.splitlines() if indexes else []
+    for index in indexes:
+        if index >= len(lines):
+            continue
+        number, line = index + 1, lines[index]
         bidi, tags = len(_BIDI.findall(line)), hidden_tags(line)
         if bidi:
             hits.append(Hit(number, "hidden-unicode", f"{bidi} bidirectional control character(s)"))
@@ -145,7 +167,7 @@ def collect_injection_scan(clone_path: str) -> CollectorResult:
         if text is None:
             continue
         scanned += 1
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         in_tests = is_test_path(rel)
         for hit in scan_text(text):
             counts[hit.rule] += 1

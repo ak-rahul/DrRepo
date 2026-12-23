@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import candidate_lines, iter_repo_files, read_text_file, repo_relative
 
 # (name, regex, entropy threshold). Provider-specific prefixes are precise
 # enough on their own; the generic assignment rule needs an entropy floor on
@@ -41,12 +41,52 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
     (
         "Generic Secret Assignment",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd)\b"
-            r"\s*[:=]\s*['\"]([A-Za-z0-9_\-+/=]{16,})['\"]"
+            r"\b(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd)\b"
+            r"\s*[:=]\s*['\"]([A-Za-z0-9_\-+/=]{16,})['\"]",
+            re.IGNORECASE,
         ),
         3.5,
     ),
 ]
+# Literals each provider pattern requires: a pattern runs on a file only if one
+# occurs in it (a substring test is far cheaper than a regex that starts with \b).
+_LITERALS: dict[str, tuple[str, ...]] = {
+    "AWS Access Key": ("AKIA", "ASIA"),
+    "GitHub Token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    "GitHub Fine-Grained Token": ("github_pat_",),
+    "Slack Token": ("xox",),
+    "Google API Key": ("AIza",),
+    "GitLab Token": ("glpat-",),
+    "Stripe Live Key": ("k_live_",),
+    "npm Token": ("npm_",),
+    "PyPI Token": ("pypi-AgEIcHlwaS5vcmc",),
+    "Hugging Face Token": ("hf_",),
+    "Anthropic API Key": ("sk-ant-",),
+    "OpenAI API Key": ("sk-",),
+    "Groq API Key": ("gsk_",),
+    "Private Key Block": ("-----BEGIN ",),
+}
+# The case-insensitive generic rule has no literal; a lookahead on the letters
+# its keywords start with makes the regex skip most positions instead.
+_GENERIC = "Generic Secret Assignment"
+_PREFILTERS: dict[str, re.Pattern[str]] = {
+    name: re.compile(f"(?=[apcs])(?:{pattern.pattern})", re.IGNORECASE)
+    if name == _GENERIC
+    else pattern
+    for name, pattern, _ in _SECRET_PATTERNS
+}
+
+
+def _candidate_lines(text: str) -> list[int]:
+    """Lines of `text` that any secret pattern matches (see files.candidate_lines)."""
+    lines: set[int] = set()
+    for name, prefilter in _PREFILTERS.items():
+        literals = _LITERALS.get(name)
+        if literals is None or any(literal in text for literal in literals):
+            lines.update(candidate_lines(prefilter, text))
+    return sorted(lines)
+
+
 _PLACEHOLDER_RE = re.compile(r"(?i)(your|example|sample|dummy|changeme|placeholder|xxxx|test|fake)")
 _SKIP_SUFFIXES = {".lock", ".min.js", ".map", ".svg", ".snap"}
 
@@ -106,13 +146,18 @@ def is_scannable(rel_path: str) -> bool:
 def scan_secrets(root: Path) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for path in iter_repo_files(root):
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         if not is_scannable(rel):
             continue
         text = read_text_file(path)
         if text is None:
             continue
-        for line_no, line in enumerate(text.splitlines(), start=1):
+        indexes = _candidate_lines(text)
+        lines = text.splitlines() if indexes else []
+        for index in indexes:
+            if index >= len(lines):
+                continue
+            line_no, line = index + 1, lines[index]
             name = match_secret(line)
             if name is None:
                 continue  # one finding per line at most

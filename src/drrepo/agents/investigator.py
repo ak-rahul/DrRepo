@@ -13,7 +13,8 @@ Bounds on every investigation:
 - wall clock: `timeout_seconds`, enforced with a daemon thread so a stuck
   provider call can't hang the process at interpreter shutdown;
 - prompt size: recon data is trimmed by `summarize_recon_data` (a single
-  untrimmed prompt was once observed requesting ~112k tokens);
+  untrimmed prompt was once observed requesting ~112k tokens), harder until the
+  first prompt takes at most half of the conversation's share of a request;
 - tokens: every model call is recorded against the run's budget as it happens;
   with the budget enforced, an investigation that can't afford its first
   request is skipped, and one that runs out stops calling tools and submits.
@@ -106,24 +107,43 @@ class InvestigationResult:
     over_cap: int = 0  # findings dropped past the per-category limit
 
 
-def _summarize_value(value: Any) -> Any:
-    if isinstance(value, str) and len(value) > MAX_TEXT_FIELD_CHARS:
-        return value[:MAX_TEXT_FIELD_CHARS] + f"... [truncated, {len(value)} chars total]"
+# Tighter (text characters, list items) limits, tried in turn until the first
+# prompt fits its share of the request (see build_prompt).
+_TRIM_LEVELS = ((MAX_TEXT_FIELD_CHARS, MAX_LIST_ITEMS_IN_PROMPT), (600, 8), (250, 4), (100, 2))
+# Known issues listed in the prompt at each level.
+_KNOWN_ISSUES_IN_PROMPT = (25, 15, 8, 4)
+
+
+def _summarize_value(
+    value: Any, text_chars: int = MAX_TEXT_FIELD_CHARS, list_items: int = MAX_LIST_ITEMS_IN_PROMPT
+) -> Any:
+    if isinstance(value, str) and len(value) > text_chars:
+        return value[:text_chars] + f"... [truncated, {len(value)} chars total]"
     if isinstance(value, list):
-        kept = [_summarize_value(v) for v in value[:MAX_LIST_ITEMS_IN_PROMPT]]
-        if len(value) > MAX_LIST_ITEMS_IN_PROMPT:
-            kept.append(f"... and {len(value) - MAX_LIST_ITEMS_IN_PROMPT} more")
+        kept = [_summarize_value(v, text_chars, list_items) for v in value[:list_items]]
+        if len(value) > list_items:
+            kept.append(f"... and {len(value) - list_items} more")
         return kept
     if isinstance(value, dict):
-        return {k: _summarize_value(v) for k, v in value.items() if k not in _OMITTED_FIELDS}
+        return {
+            k: _summarize_value(v, text_chars, list_items)
+            for k, v in value.items()
+            if k not in _OMITTED_FIELDS
+        }
     return value
 
 
-def summarize_recon_data(recon_data: dict[str, Any]) -> dict[str, Any]:
+def summarize_recon_data(
+    recon_data: dict[str, Any],
+    text_chars: int = MAX_TEXT_FIELD_CHARS,
+    list_items: int = MAX_LIST_ITEMS_IN_PROMPT,
+) -> dict[str, Any]:
     """Bound every long string and list (recursively) before it enters a prompt, and
     drop fields the agent can read itself (the README). The investigator can still
     `read_file`/`search_code` for anything trimmed."""
-    return {name: _summarize_value(data) for name, data in recon_data.items()}
+    return {
+        name: _summarize_value(data, text_chars, list_items) for name, data in recon_data.items()
+    }
 
 
 class _Cancelled(Exception):
@@ -267,21 +287,47 @@ def _model_retry_middleware(
 
 
 def build_prompt(
-    recon_data: dict[str, Any], known_issues: list[Issue], user_context: str = ""
+    recon_data: dict[str, Any],
+    known_issues: list[Issue],
+    user_context: str = "",
+    max_tokens: int | None = None,
 ) -> str:
-    known = (
-        "\n".join(
-            f"- [{i.severity.value}] {one_line(i.title)} ({one_line(i.file) or 'n/a'})"
-            for i in known_issues[:25]
+    """The investigation's first message. With `max_tokens`, recon data and the
+    known-issue list are trimmed harder, level by level, until the prompt fits
+    (the tightest level is used even if it doesn't): the first message is never
+    cleared from the conversation, so it must leave room for tool results."""
+    known_issues = sorted(known_issues, key=lambda i: i.severity.rank)  # most severe first
+    prompt = ""
+    for (text_chars, list_items), known_count in zip(
+        _TRIM_LEVELS, _KNOWN_ISSUES_IN_PROMPT, strict=True
+    ):
+        prompt = _render_prompt(
+            summarize_recon_data(recon_data, text_chars, list_items),
+            known_issues[:known_count],
+            len(known_issues),
+            user_context,
         )
-        or "- none"
+        if max_tokens is None or estimate_tokens(prompt) <= max_tokens:
+            break
+    return prompt
+
+
+def _render_prompt(
+    recon: dict[str, Any], known_issues: list[Issue], known_total: int, user_context: str
+) -> str:
+    known = "\n".join(
+        f"- [{i.severity.value}] {one_line(i.title)} ({one_line(i.file) or 'n/a'})"
+        for i in known_issues
     )
+    if known_total > len(known_issues):
+        known += f"\n- ... and {known_total - len(known_issues)} more, less severe"
+    known = known.strip() or "- none"
     # Compact JSON: indentation would cost about a quarter more tokens. Its default
     # ensure_ascii also escapes invisible characters, so they can't hide in it.
-    recon = json.dumps(summarize_recon_data(recon_data), separators=(",", ":"), default=str)
+    recon_json = json.dumps(recon, separators=(",", ":"), default=str)
     return (
         "Recon data already collected for this repository (trimmed):\n"
-        f"{fence('RECON', recon)}\n\n"
+        f"{fence('RECON', recon_json)}\n\n"
         "Issues already reported by automated tools (do not repeat these):\n"
         f"{fence('KNOWN_ISSUES', known)}\n\n"
         + (f"User context: {user_context.strip()}\n\n" if user_context.strip() else "")
@@ -498,8 +544,15 @@ def investigate(
     from langchain.agents.structured_output import ToolStrategy
 
     deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
-    prompt = build_prompt(recon_data, known_issues, user_context)
     fixed = _fixed_tokens(system_prompt, tools)
+    message_tokens = context_tokens - reserve_tokens - fixed if context_tokens else None
+    # Half the conversation's share at most: the rest is for tool results and replies.
+    prompt = build_prompt(
+        recon_data,
+        known_issues,
+        user_context,
+        max_tokens=max(MIN_MESSAGE_TOKENS // 2, message_tokens // 2) if message_tokens else None,
+    )
     try:
         # The first request alone must fit what is left of the run's budget.
         llm.check_budget(fixed + llm.call_estimate(prompt))
@@ -512,8 +565,8 @@ def investigate(
         # Outside the output cap below, so a cut never removes the closing marker.
         _spotlight_middleware(),
     ]
-    if context_tokens:
-        middleware += _context_middleware(context_tokens - reserve_tokens - fixed)
+    if message_tokens:
+        middleware += _context_middleware(message_tokens)
     if provider == "anthropic":
         middleware += _prompt_cache_middleware()
 

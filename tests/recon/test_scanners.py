@@ -174,6 +174,32 @@ def test_provider_keys_are_named_by_their_provider():
     assert match_secret("k = 'npm_" + body[:36] + "'") == "npm Token"
 
 
+def test_every_provider_pattern_has_the_literals_it_needs():
+    """A pattern runs on a file only if one of its literals occurs: a missing or
+    wrong literal would silently stop it from ever matching."""
+    from drrepo.recon import secrets
+
+    names = {name for name, _, _ in secrets._SECRET_PATTERNS}
+    assert set(secrets._LITERALS) | {secrets._GENERIC} == names
+    body = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6" * 3
+    samples = {
+        "Anthropic API Key": "sk-ant-api03-" + body,
+        "GitLab Token": "glpat-" + body[:20],
+        "npm Token": "npm_" + body[:36],
+        "AWS Access Key": AWS_KEY,
+    }
+    for name, sample in samples.items():
+        assert any(literal in sample for literal in secrets._LITERALS[name]), name
+
+
+def test_scan_finds_secrets_on_any_line(make_repo):
+    """Only lines the prefilter picks are checked: keys on the first, a middle and
+    the last line, across line endings, are all found."""
+    text = f'a = "{AWS_KEY}"\r\nx = 1\n\nb = "{AWS_KEY}"\rc = 2\nd = "{AWS_KEY}"'
+    root = make_repo({"keys.py": text.encode()})  # bytes: no newline translation
+    assert [f["line"] for f in scan_secrets(root)] == [1, 4, 6]
+
+
 def test_collect_security_combines_and_reports_tool_status(make_repo, monkeypatch):
     root = make_repo({"a.py": f'k = "{AWS_KEY}"'})
     monkeypatch.setattr(

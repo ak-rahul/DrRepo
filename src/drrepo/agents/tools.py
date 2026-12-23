@@ -32,7 +32,13 @@ from langchain_core.tools import tool
 from drrepo.agents.symbols import NAME_RE, Symbol, SymbolIndex
 from drrepo.config import Config
 from drrepo.recon.dependencies import DependencyLookupCache, build_vulnerabilities, query_osv_ids
-from drrepo.recon.files import SKIP_DIRS, iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import (
+    SKIP_DIRS,
+    iter_repo_files,
+    read_text_file,
+    relative_posix,
+    repo_relative,
+)
 from drrepo.recon.github import make_github_client
 from drrepo.recon.manifests import normalize_pypi_name
 from drrepo.recon.scanners import SCANNERS, semgrep_rulesets
@@ -78,10 +84,28 @@ def _safe_glob(glob: str | None) -> str | None:
     return glob
 
 
+# `**/` segments expanded to "no directory" in every combination, up to this many.
+_MAX_GLOBSTARS = 3
+
+
+@functools.lru_cache(maxsize=256)
+def _glob_variants(glob: str) -> tuple[str, ...]:
+    """`glob` plus each way of letting its `**/` segments match no directory, so
+    "**/*.toml" also matches a root-level "pyproject.toml" (fnmatch alone needs a
+    slash there) and "src/**/*.py" matches "src/a.py", as in shell globstar."""
+    parts = glob.split("**/")
+    if len(parts) == 1 or len(parts) - 1 > _MAX_GLOBSTARS:
+        return (glob,)
+    variants = [parts[0]]
+    for part in parts[1:]:
+        variants = [v + sep + part for v in variants for sep in ("**/", "")]
+    return tuple(dict.fromkeys(variants))
+
+
 def _matches(rel: str, glob: str) -> bool:
-    return fnmatch.fnmatch(rel, glob) or (
-        "/" not in glob and fnmatch.fnmatch(rel.rsplit("/", 1)[-1], glob)
-    )
+    if any(fnmatch.fnmatch(rel, variant) for variant in _glob_variants(glob)):
+        return True
+    return "/" not in glob and fnmatch.fnmatch(rel.rsplit("/", 1)[-1], glob)
 
 
 def make_file_tools(clone_root: str) -> list[Any]:
@@ -174,7 +198,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
             return "ERROR: a glob pattern is required"
         matches = []
         for path in iter_repo_files(root, max_bytes=None):
-            rel = relative_posix(path, root)
+            rel = repo_relative(path, root)
             if _matches(rel, pattern):
                 matches.append(rel)
                 if len(matches) >= MAX_LIST_ENTRIES:
@@ -208,7 +232,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
         deadline = time.monotonic() + SEARCH_TIME_BUDGET_SECONDS
         matches: list[str] = []
         for path in iter_repo_files(root):
-            rel = relative_posix(path, root)
+            rel = repo_relative(path, root)
             if file_glob and not _matches(rel, file_glob):
                 continue
             text = read_text_file(path)

@@ -78,6 +78,16 @@ def _load_config(env_file: str | None) -> Config:
 # ---------------------------------------------------------------- output ---
 
 
+def _timing_line(timings: dict[str, Any]) -> str:
+    """Total time, then the slowest collector and category (they run in parallel)."""
+    parts = [f"{timings.get('total_seconds', 0):.0f}s"]
+    for label, group in (("slowest collector", "collectors"), ("slowest category", "categories")):
+        if stages := timings.get(group):
+            name, seconds = max(stages.items(), key=lambda kv: kv[1])
+            parts.append(f"{label} {one_line(name)} {seconds:.0f}s")
+    return ", ".join(parts)
+
+
 def print_summary(report: dict[str, Any], top: int = 10) -> None:
     from drrepo.report.synthesis import grade
 
@@ -101,6 +111,8 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
         print(f" Trend:    {delta:+.1f} since {since}")
     counts = report.get("issue_counts", {})
     print(" Issues:   " + ", ".join(f"{n} {sev}" for sev, n in counts.items()))
+    if timings := report.get("timings"):
+        print(f" Took:     {_timing_line(timings)}")
 
     print("\n Categories")
     for name, cs in report.get("category_scores", {}).items():

@@ -62,6 +62,20 @@ def fake_service(monkeypatch):
     return service
 
 
+def test_timing_line_names_the_slowest_stages():
+    from drrepo.interfaces.cli import _timing_line
+
+    timings = {
+        "total_seconds": 41.4,
+        "collectors": {"security": 29.8, "readme": 0.0},
+        "categories": {"security": 120.2, "documentation": 3.0},
+    }
+    assert _timing_line(timings) == (
+        "41s, slowest collector security 30s, slowest category security 120s"
+    )
+    assert _timing_line({"total_seconds": 2.0, "collectors": {}, "categories": {}}) == "2s"
+
+
 def test_analyze_prints_summary_and_writes_reports(fake_service, tmp_path, capsys):
     code = cli.main(
         [

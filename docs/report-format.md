@@ -6,7 +6,7 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
 
 ```jsonc
 {
-  "schema_version": "1.2",
+  "schema_version": "1.3",
   "repository": {"name", "full_name", "url", "description", "language", "stars", "forks", "license",
                  "commit_sha",   // full SHA of the exact commit analyzed (null if the clone failed)
                  "ref"},         // requested branch/tag/SHA, else the default branch
@@ -46,7 +46,9 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
                 "deep_estimate": {"tokens": 11000, "source": "history"},   // or "config"
                 "daily": {"limit", "used_before_run", "note"}},  // since 1.2: with LLM_DAILY_TOKEN_LIMIT
   "score_history": {"previous_timestamp", "previous_commit_sha", "overall_score_delta",
-                    "category_score_deltas"}  // when a previous run exists
+                    "category_score_deltas"},  // when a previous run exists
+  "timings": {"total_seconds": 41.4, "clone_seconds": 9.9, "planner_seconds": 1.8,  // since 1.3
+              "collectors": {"security": 29.8, …}, "categories": {"security": 120.2, …}}
 }
 ```
 
@@ -100,7 +102,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 ```jsonc
 {
-  "diff_schema_version": "1.0", "report_schema_version": "1.2",
+  "diff_schema_version": "1.0", "report_schema_version": "1.3",
   "repository": {"name", "full_name", "url"},
   "base": {"ref": "main", "commit_sha": "…", "overall_score": 81.0},
   "head": {"ref": "…", "commit_sha": "…", "overall_score": 76.5},

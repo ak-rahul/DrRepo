@@ -1,6 +1,14 @@
+import re
 from pathlib import Path
 
-from drrepo.recon.files import collect_repo_layout, iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import (
+    candidate_lines,
+    collect_repo_layout,
+    iter_repo_files,
+    read_text_file,
+    relative_posix,
+    repo_relative,
+)
 
 
 def test_iter_skips_vendored_dirs_relative_to_root(tmp_path, make_repo):
@@ -65,3 +73,20 @@ def test_layout_type_config_from_pyproject(make_repo):
 
 def test_layout_missing_clone(tmp_path):
     assert collect_repo_layout(str(tmp_path / "nope")).status.value == "skipped"
+
+
+def test_candidate_lines_are_the_lines_a_match_touches():
+    text = "zero\none KEY\ntwo\r\nthree\rfour KEY\u2028five"
+    assert candidate_lines(re.compile("KEY"), text) == [1, 4]
+    # A match spanning lines marks each line it touches, as splitlines() counts them.
+    assert candidate_lines(re.compile(r"one KEY\s+two"), text) == [1, 2]
+    assert candidate_lines(re.compile("absent"), text) == []
+    lines = text.splitlines()
+    assert [lines[i] for i in candidate_lines(re.compile("KEY"), text)] == ["one KEY", "four KEY"]
+
+
+def test_repo_relative_matches_relative_posix(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "a.py").write_text("x = 1\n")
+    for path in iter_repo_files(tmp_path):
+        assert repo_relative(path, tmp_path) == relative_posix(path, tmp_path) == "pkg/a.py"

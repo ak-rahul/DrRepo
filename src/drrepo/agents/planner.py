@@ -69,8 +69,10 @@ class LeadInvestigator:
         if max_units <= 0:
             return InvestigationPlan.all_shallow("token budget allows no investigations this run")
 
+        # Compact JSON, as for investigations: indentation costs about a quarter more.
+        signals = json.dumps(recon_summary, separators=(",", ":"), default=str)
         prompt = (
-            f"Recon signals:\n{fence('SIGNALS', json.dumps(recon_summary, indent=2, default=str))}\n\n"
+            f"Recon signals:\n{fence('SIGNALS', signals)}\n\n"
             + (f"User context: {user_context.strip()}\n\n" if user_context.strip() else "")
             + f"Budget: {max_units} units (deep costs 2, lite costs 1, shallow is free)."
         )

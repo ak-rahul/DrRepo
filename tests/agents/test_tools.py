@@ -67,6 +67,19 @@ class TestFileTools:
         assert tools["find_files"].invoke({"glob": "docs/*"}) == "docs/guide.md"
         assert tools["find_files"].invoke({"glob": "../*"}).startswith("ERROR")
 
+    def test_globstar_matches_no_directory_too(self, make_repo):
+        """`**/` matches zero or more directories, as in shell globstar: the glob
+        models use most must find root-level files too."""
+        root = make_repo({"pyproject.toml": "", "src/a.py": "", "src/pkg/b.py": "x = 1"})
+        tools = {t.name: t for t in make_file_tools(str(root))}
+        assert tools["find_files"].invoke({"glob": "**/*.toml"}) == "pyproject.toml"
+        assert tools["find_files"].invoke({"glob": "src/**/*.py"}).splitlines() == [
+            "src/a.py",
+            "src/pkg/b.py",
+        ]
+        out = tools["search_code"].invoke({"pattern": "x = 1", "glob": "**/b.py"})
+        assert out.startswith("src/pkg/b.py:1:")
+
     def test_search_code_skips_vendored_and_filters(self, tools):
         out = tools["search_code"].invoke({"pattern": r"os\.system"})
         assert out == "src/app.py:4: os.system('ls')"

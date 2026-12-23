@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import threading
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -108,6 +109,40 @@ def _no_progress(_message: str) -> None:
 
 
 @dataclass
+class RunTimings:
+    """Wall-clock seconds of one run's stages, recorded from the graph's threads.
+    In the report as `timings`."""
+
+    started: float = field(default_factory=time.monotonic)
+    stages: dict[str, float] = field(default_factory=dict)
+    collectors: dict[str, float] = field(default_factory=dict)
+    categories: dict[str, float] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @contextlib.contextmanager
+    def measure(self, group: dict[str, float], name: str) -> Any:
+        """Record the time the `with` block takes as `group[name]` (also on error)."""
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            with self._lock:
+                group[name] = time.monotonic() - start
+
+    def to_dict(self) -> dict[str, Any]:
+        def rounded(group: dict[str, float]) -> dict[str, float]:
+            return {name: round(seconds, 1) for name, seconds in sorted(group.items())}
+
+        with self._lock:
+            return {
+                "total_seconds": round(time.monotonic() - self.started, 1),
+                **{f"{name}_seconds": round(s, 1) for name, s in sorted(self.stages.items())},
+                "collectors": rounded(self.collectors),
+                "categories": rounded(self.categories),
+            }
+
+
+@dataclass
 class RunContext:
     """Everything one run needs besides graph state. Built by `AnalysisService`."""
 
@@ -126,6 +161,8 @@ class RunContext:
     # The clone's symbol index, shared by every investigation of this run (built
     # lazily on the first symbol tool call). Set by `Workflow.run`.
     symbol_index: SymbolIndex | None = None
+    # Stage durations for the report's `timings`. Restarted by `Workflow.run`.
+    timings: RunTimings = field(default_factory=RunTimings)
     # Built from `config.llm_max_parallel_investigations`; None means unlimited.
     _slots: threading.BoundedSemaphore | None = field(init=False, default=None, repr=False)
 
@@ -322,7 +359,8 @@ class Workflow:
                 if spec.progress:
                     ctx.emit(spec.progress)
                 try:
-                    result = spec.run(state, ctx)
+                    with ctx.timings.measure(ctx.timings.collectors, spec.name):
+                        result = spec.run(state, ctx)
                 except Exception as e:
                     # Collectors report expected failures as skipped/error results; this
                     # is the safety net for unexpected ones, so one bad signal can never
@@ -369,12 +407,13 @@ class Workflow:
             max_units = min(max_units, ctx.llm.budget.affordable_count(unit_cost, reserve))
 
         ctx.emit("Lead Investigator is planning the investigation")
-        plan = LeadInvestigator(ctx.llm.for_role("planner")).plan(
-            recon_summary(state["collector_results"]),
-            max_units,
-            state["description"],
-            allowed=ctx.deep_allowed,
-        )
+        with ctx.timings.measure(ctx.timings.stages, "planner"):
+            plan = LeadInvestigator(ctx.llm.for_role("planner")).plan(
+                recon_summary(state["collector_results"]),
+                max_units,
+                state["description"],
+                allowed=ctx.deep_allowed,
+            )
         for name, p in plan.plans.items():
             logger.info(f"Plan for {name}: {p.depth.value} ({p.rationale})")
         return {"investigation_plan": plan}
@@ -383,7 +422,10 @@ class Workflow:
         self, category: Category
     ) -> Callable[[State, Runtime[RunContext]], dict[str, Any]]:
         def node(state: State, runtime: Runtime[RunContext]) -> dict[str, Any]:
-            finding = self.analyze_category(category, state, runtime.context)
+            ctx = runtime.context
+            # Wall time, so a wait for an investigation slot counts too.
+            with ctx.timings.measure(ctx.timings.categories, category.value):
+                finding = self.analyze_category(category, state, ctx)
             return {"category_findings": {category.value: finding}}
 
         return node
@@ -675,10 +717,12 @@ class Workflow:
     ) -> dict[str, Any]:
         """Clone (at `ref`, or the default branch), run the graph, clean up.
 
-        Returns `Report.to_dict()` (+ `llm_usage`).
+        Returns `Report.to_dict()` (+ `llm_usage`, `timings`).
         """
+        ctx.timings = RunTimings()
         ctx.emit(f"Cloning {repo.full_name}" + (f" at {ref}" if ref else ""))
-        cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
+        with ctx.timings.measure(ctx.timings.stages, "clone"):
+            cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
         try:
             if cloned:
                 ctx.symbol_index = SymbolIndex(Path(cloned.path))
@@ -710,6 +754,7 @@ class Workflow:
                 **ctx.llm.budget.usage(),
                 "deep_estimate": {"tokens": estimate, "source": source},
             }
+        report["timings"] = ctx.timings.to_dict()
         ctx.emit("Analysis complete")
         return report
 

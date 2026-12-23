@@ -39,7 +39,7 @@ from typing import Any
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import iter_repo_files, read_text_file, repo_relative
 
 NAME = "complexity"
 
@@ -214,7 +214,7 @@ def collect_complexity(clone_path: str, config: Config) -> CollectorResult:
     nloc = 0
 
     for path in iter_repo_files(root, max_bytes=MAX_FILE_BYTES):
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         if not is_product_source(rel):
             continue
         if len(normalized) >= MAX_FILES or time.monotonic() > deadline:

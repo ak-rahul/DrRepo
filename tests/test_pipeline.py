@@ -142,6 +142,18 @@ def test_every_node_runs_exactly_once(collectors):
     assert all(n == 1 for n in collectors["calls"].values())
 
 
+def test_a_run_reports_its_stage_timings(collectors):
+    from drrepo.report.schema import validate
+
+    report = Workflow().run(REPO, _ctx(SHALLOW))
+    timings = report["timings"]
+    assert set(timings["categories"]) == {c.value for c in Category}
+    assert set(timings["collectors"]) >= {"security", "repo_layout"}
+    assert timings["total_seconds"] >= max(timings["collectors"].values())
+    assert "clone_seconds" in timings
+    validate(report)
+
+
 def test_defer_is_derived_from_topology():
     depths = _depths(COLLECTORS)
     assert depths["readme"] == 2 and depths["security"] == 1

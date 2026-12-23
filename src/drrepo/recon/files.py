@@ -24,6 +24,7 @@ code-quality findings.
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -61,6 +62,40 @@ SKIP_DIRS = frozenset(
     }
 )
 DEFAULT_MAX_FILE_BYTES = 512_000
+
+
+def repo_relative(path: Path, root: str | Path) -> str:
+    """`relative_posix` for a path `iter_repo_files` yielded: it is lexically under
+    `root` (no symlink is followed), so no filesystem call is needed. That
+    matters on Windows, where resolving a path costs a system call per file."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return relative_posix(path, root)
+
+
+# Where str.splitlines() breaks lines, so offsets map to its line numbers.
+_LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def candidate_lines(pattern: re.Pattern[str], text: str) -> list[int]:
+    """Indexes (0-based, as in `text.splitlines()`) of the lines that any match of
+    `pattern` in the whole of `text` touches, in order.
+
+    A prefilter for per-line scanners: one pass of the regex engine over the text
+    instead of one call per line. Every line on which `pattern` matches by itself
+    is included (a match spanning lines adds each of them), so scanning only these
+    lines finds what scanning every line would."""
+    spans = [(m.start(), m.end()) for m in pattern.finditer(text)]
+    if not spans:
+        return []
+    starts = [0, *(m.end() for m in _LINE_BREAK.finditer(text))]
+    lines: set[int] = set()
+    for start, end in spans:
+        first = bisect.bisect_right(starts, start) - 1
+        last = bisect.bisect_right(starts, max(start, end - 1)) - 1
+        lines.update(range(first, last + 1))
+    return sorted(lines)
 
 
 def relative_posix(path: str | Path, root: str | Path) -> str:
@@ -337,7 +372,7 @@ def collect_repo_layout(clone_path: str) -> CollectorResult:
 
     for path in iter_repo_files(root, max_bytes=2_000_000):
         total_files += 1
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         parts = rel.split("/")
         name = parts[-1]
         lower = name.lower()

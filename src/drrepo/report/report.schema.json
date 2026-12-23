@@ -130,6 +130,19 @@
         }
       }
     },
+    "timings": {
+      "type": "object",
+      "description": "Since 1.3: wall-clock seconds of the run's stages. Collectors and categories run in parallel, so their times overlap and don't add up to the total; a category's time includes waiting for an investigation slot.",
+      "additionalProperties": false,
+      "required": ["total_seconds", "collectors", "categories"],
+      "properties": {
+        "total_seconds": {"type": "number", "minimum": 0},
+        "clone_seconds": {"type": "number", "minimum": 0},
+        "planner_seconds": {"type": "number", "minimum": 0},
+        "collectors": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+        "categories": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}}
+      }
+    },
     "score_history": {
       "type": "object",
       "additionalProperties": false,
