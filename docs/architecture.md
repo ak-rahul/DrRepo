@@ -1,6 +1,6 @@
 # Architecture
 
-DrRepo runs one pipeline per analysis (`pipeline.Workflow`): recon collectors gather facts on a thread pool, a planner agent decides where to look harder, the five categories each run shallow or deep in parallel, and a synthesizer builds the report. Every interface (CLI, terminal UI, Streamlit, Python) goes through one `AnalysisService`.
+DrRepo runs one pipeline per analysis (`pipeline.Workflow`): recon collectors gather facts on a thread pool, a planner agent decides where to look harder, the five categories each run shallow or deep in parallel, and a synthesizer builds the report. Every interface (CLI, terminal UI, Python) goes through one `AnalysisService`.
 
 ```
 AnalysisService (one per process)
@@ -53,14 +53,14 @@ src/drrepo/
                     reports), suppressions, diff, exporters (JSON/MD/SARIF/CycloneDX/summary),
                     html (+ templates/), links (validated permalinks), provenance, schema
                     (+ report.schema.json, diff.schema.json)
-  interfaces/       cli, tui (Textual terminal UI) + tui_data (view logic) + tui_px (pixel renderer and scenes) + tui_fx (cell canvas, EKG), streamlit_app + ui_data (pure view logic), health (connectivity checks)
+  interfaces/       cli, tui (Textual terminal UI) + tui_data (view logic) + tui_px (pixel renderer and scenes) + tui_fx (cell canvas, EKG), ui_data (pure report views shared with the CLI), health (connectivity checks)
 ```
 
-Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.py` also has `default_analysts()`). Import from the submodule you need, so importing `drrepo.models` doesn't load LangChain or Streamlit.
+Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.py` also has `default_analysts()`). Import from the submodule you need, so importing `drrepo.models` doesn't load LangChain or Textual.
 
 ## Key design decisions
 
-1. **Built once, run many times.** `Workflow` holds no per-run state. Everything run-specific travels in a `RunContext` passed to every stage: the config (with per-run overrides), an `LLMRuntime` with a fresh `TokenBudget`, the dependency cache, and the progress callback. One `Workflow` therefore serves concurrent Streamlit sessions and threads (see `test_one_workflow_serves_concurrent_runs`). The stages are plain method calls on thread pools, not a graph framework: the flow is fixed (recon, plan, categories, synthesis), and an earlier LangGraph version needed `defer` flags whose misuse once ran every category twice.
+1. **Built once, run many times.** `Workflow` holds no per-run state. Everything run-specific travels in a `RunContext` passed to every stage: the config (with per-run overrides), an `LLMRuntime` with a fresh `TokenBudget`, the dependency cache, and the progress callback. One `Workflow` therefore serves concurrent runs on threads (`drrepo org`, the terminal UI) (see `test_one_workflow_serves_concurrent_runs`). The stages are plain method calls on thread pools, not a graph framework: the flow is fixed (recon, plan, categories, synthesis), and an earlier LangGraph version needed `defer` flags whose misuse once ran every category twice.
 2. **Declarative recon.** `pipeline.COLLECTORS` is a tuple of `CollectorSpec(name, run, progress, needs_clone, after)`. Each collector starts on the recon thread pool as soon as the collectors named in its `after` have finished, and gets a snapshot of the results so far. `needs_clone` specs are skipped uniformly when there is no clone. `Workflow()` checks the order when it is built: an unknown name in `after`, a duplicate or a cycle raises `ValueError` instead of hanging a run.
 3. **Typed state.** Stages exchange `CollectorResult` and `CategoryFinding` objects. Only the final `Report` is converted with `to_dict()`, for exporters and interfaces.
 4. **Deterministic first, bounded judgment second.** Analysts compute issues and scores in code. The LLM narrates, or adds evidence it verified with tools (the analyst contract below). Where a heuristic is weak, an analyst's optional `judge()` may add bounded LLM judgment: today that is only the documentation rubric, at most ±25 points. Judgment adds issues or downgrades a heuristic's false positive; it never removes a deterministic finding.
@@ -70,7 +70,7 @@ Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.
 
 These decisions shape the trade-offs everywhere else. Each says when it is worth revisiting.
 
-- **A local, single-user tool** (decided 2026-11-28). DrRepo runs on one machine for its owner and is not deployed. Streamlit stays the interactive UI (its weak points, logins, several users and shareable links, only matter for a deployment), and every report is also a self-contained HTML file. The deployment pieces built earlier were removed: API keys, per-key isolation and rate limits, the shields.io badge, the Compose API service, Prometheus metrics and OpenTelemetry tracing. The local API (`drrepo serve`) and its job queue went too (scripts use the CLI or `AnalysisService`); the SQLite store and `LOG_FORMAT=json` stay.
+- **A local, single-user tool** (decided 2026-11-28). DrRepo runs on one machine for its owner and is not deployed. The terminal UI is the interactive interface, and every report is also a self-contained HTML file. The Streamlit web UI was removed (2026-12-23): the terminal UI covers its features, and it carried about 260 MB of dependencies (pandas, pyarrow, numpy, pillow), a local web server with no authentication, and the last open dependency advisory. The deployment pieces built earlier were removed: API keys, per-key isolation and rate limits, the shields.io badge, the Compose API service, Prometheus metrics and OpenTelemetry tracing. The local API (`drrepo serve`) and its job queue went too (scripts use the CLI or `AnalysisService`); the SQLite store and `LOG_FORMAT=json` stay.
 - **No MCP.** DrRepo is not an MCP server, and its investigators call their tools as plain functions (an earlier in-memory MCP server added a dependency, a fallback path and a thread per investigation, and gave nothing a local tool needs). Assistants that want DrRepo can run the CLI.
 - **No GitHub Action.** CI use is the CLI and its exit codes (`--fail-under`, `--fail-on`, `diff --fail-on-new`, `--max-score-drop`).
 - **Public GitHub repositories only.** Private repositories would send their code to the LLM provider, and other forges touch `RepoRef`, cloning, the metadata collector, Scorecard, the git-history tool, the API routes and the batch listing. Revisit for a concrete need: a private repository of your own (an opt-in flag, with the token passed through the environment, never the URL), or a GitLab project.
@@ -202,7 +202,7 @@ The breaker wraps the retry loop. Investigators follow the same layering per mod
 
 **Links and file names from report data are checked.** Validators anchor at the true end of the text (`\Z`; `$` also matches before a final newline). Report file names keep only `[A-Za-z0-9._-]` (`service.report_slug`). The `org` leaderboard renders cells with `exporters._inert` and links only checked GitHub URLs.
 
-**Exposed services:** only the web UI, which has no authentication and binds to localhost; `docker-compose.yml` publishes its port on `127.0.0.1` only. Put an authenticating proxy in front before exposing it.
+**Exposed services:** none. DrRepo opens no port: the interfaces are the CLI and the terminal UI.
 
 **Scanner limits:** besides its timeout, each scanner and `git log` runs under `prlimit` on Linux (`recon/limits.py`): a file-size cap, and an opt-in address-space cap. The prefix replaces `preexec_fn`, which is unsafe with collectors running on threads.
 
@@ -215,8 +215,8 @@ The breaker wraps the retry loop. Investigators follow the same layering per mod
 ## Interfaces (`interfaces/`)
 
 - **cli**: argparse subcommands. Progress goes to stderr and the report to stdout, so `--json` can be piped.
-- **streamlit_app**: runs the analysis on a worker thread that writes to a plain `AnalysisJob` object. `st.fragment(run_every=1)` shows progress and reruns once when the job finishes. `main()` runs only under `__main__`.
-- **health**: token-free connectivity checks for `drrepo health`, `doctor` and the UI.
+- **tui**: the Textual app. Runs go on a daemon thread that posts progress back with `call_from_thread`; `tui_data` (commands, themes, rows) and `ui_data` (dependency, trace, provenance and comparison tables) are pure and tested without a terminal.
+- **health**: token-free connectivity checks for `drrepo health` and `doctor`.
 
 There is no HTTP API: for a single local user, scripts call the CLI (its exit codes and `--json`) or `AnalysisService` from Python. An earlier `drrepo serve` (FastAPI, a job queue and stored jobs) was removed for that reason.
 

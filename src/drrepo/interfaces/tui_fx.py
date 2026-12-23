@@ -1,8 +1,9 @@
 """Character-cell effects for the terminal UI (`interfaces/tui.py`).
 
 `Canvas` is a grid of (character, Rich style) cells that the app turns into
-`rich.text.Text`; pixel scenes (`tui_px.py`) are drawn into it as half blocks.
-Here: the EKG sweep in braille, the progress curve and a shine band. Every
+line-API strips (`runs` merges a row's neighbouring cells of one style); pixel
+scenes (`tui_px.py`) are drawn into it as half blocks. Here: the EKG sweep in
+braille and the progress curve. Every
 effect is a function of a frame number, so a frame can be rebuilt and tested
 without a terminal. Nothing here touches report data.
 """
@@ -34,20 +35,6 @@ class Canvas:
         for i, char in enumerate(text):
             self.put(x + i, y, char, style)
         return x + len(text)
-
-    def blit(self, x: int, y: int, cells: list[list[Cell | None]]) -> None:
-        """Draw a sprite; None cells are transparent."""
-        for dy, row in enumerate(cells):
-            for dx, cell in enumerate(row):
-                if cell is not None:
-                    self.put(x + dx, y + dy, *cell)
-
-    def char_at(self, x: int, y: int) -> str:
-        return self.cells[y][x][0] if 0 <= x < self.width and 0 <= y < self.height else ""
-
-    def runs(self) -> list[list[tuple[str, Any]]]:
-        """Each row as runs of (text, style), neighbouring cells of one style merged."""
-        return [runs(row) for row in self.cells]
 
 
 def runs(row: list[Cell]) -> list[tuple[str, Any]]:
@@ -149,11 +136,3 @@ def progress(steps: int, scale: float = 12.0) -> float:
 
 
 # ---------------------------------------------------------------- shine ---
-
-
-def shimmer(x: int, frame: int, span: int, speed: float = 1.5, band: float = 2.5) -> float:
-    """0-1 brightness of a highlight band sweeping across `span` columns."""
-    if span <= 0:
-        return 0.0
-    centre = (frame * speed) % (span + 3 * band) - band
-    return max(0.0, 1.0 - abs(x - centre) / band)

@@ -103,7 +103,7 @@ def test_clone_repo_uses_the_cache_when_enabled(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(clone.shutil, "which", lambda _n: "/usr/bin/git")
-    monkeypatch.setattr(clone.subprocess, "run", fake_run)
+    monkeypatch.setattr(clone, "run_capped", fake_run)
     monkeypatch.setattr(clone_cache.subprocess, "run", fake_run)
     config = dataclasses.replace(
         Config(), clone_cache_ttl_seconds=600, clone_cache_dir=str(tmp_path / "cache")

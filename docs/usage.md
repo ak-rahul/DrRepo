@@ -3,7 +3,7 @@
 ## Install
 
 ```bash
-uv tool install --editable .   # `drrepo` on PATH, running this checkout (incl. ruff, bandit)
+uv run poe install             # `drrepo` on PATH, running this checkout at uv.lock's versions
 uv tool install semgrep        # optional: the semgrep scanner, in its own isolated environment
 cp .env.example .env           # set GROQ_API_KEY; GH_TOKEN recommended (other settings: src/drrepo/defaults.toml)
 drrepo doctor                  # verifies git, scanners, config, connectivity
@@ -19,9 +19,11 @@ drrepo                         # the terminal UI; `drrepo --help` lists every co
 
 Without a clone, `uv tool install git+https://github.com/ak-rahul/DrRepo` installs the latest `main` (`@v4.0.0` for a release). Edit settings in a `.env` of your own then, since there is no `.env.example` beside it.
 
-**Where it reads and writes.** `drrepo` reads `.env` and `.env.local` from the current folder and writes `reports/` and `logs/` there. Run it from the folder that holds your `.env` (the checkout, after `cp .env.example .env`). Started elsewhere, it finds no API key and runs deterministically (the terminal UI's top bar says "no LLM key"), and it creates `reports/` and `logs/` in that folder. To run from anywhere with your keys, set them as real environment variables (`GROQ_API_KEY`, `GH_TOKEN`), which win over any `.env`, or pass `--env-file` with an absolute path.
+**Where it reads and writes.** `drrepo` reads `.env` and `.env.local` from the current folder and writes `reports/` and `logs/` there. Run it from the folder that holds your `.env` (the checkout, after `cp .env.example .env`). Started elsewhere, it finds no API key and runs deterministically (the terminal UI's top bar says "no LLM key"), and it creates `reports/` and `logs/` in that folder. To run from anywhere with your keys, set them as real environment variables (`GROQ_API_KEY`, `GH_TOKEN`), which win over any `.env`, or pass `--env-file` with an absolute path. Don't start `drrepo` inside a folder you don't trust, such as a repository you downloaded: its `.env` would be loaded, and a setting like `OPENAI_BASE_URL` sends your API key to whatever server it names. DrRepo's own clones go to a temporary folder and are never read as configuration.
 
-**Keeping it current.** With `--editable`, code changes in the checkout apply at once. A change to dependencies (a `git pull` that touches `pyproject.toml` or `uv.lock`) needs `uv tool install --editable . --reinstall`; until then a command can fail with `ModuleNotFoundError`. A git install updates with `uv tool upgrade drrepo`. `uv tool uninstall drrepo` removes it.
+`uv run poe install` runs `uv tool install --editable . --reinstall` with the versions in `uv.lock` as constraints (`build/drrepo-pins.txt`). A bare `uv tool install` ignores the lockfile and resolves the newest release of every dependency, which no test has run against. Close every running `drrepo` first: Windows locks the files of a running program, and the reinstall stops halfway with "Access is denied".
+
+**Keeping it current.** With `--editable`, code changes in the checkout apply at once. A change to dependencies (a `git pull` that touches `pyproject.toml` or `uv.lock`) needs `uv run poe install` again; until then a command can fail with `ModuleNotFoundError`. A git install updates with `uv tool upgrade drrepo`. `uv tool uninstall drrepo` removes it.
 
 For development, `uv sync` creates `.venv` with the dev tools too; there, `uv run drrepo ...` runs the same commands without the tool install.
 
@@ -73,7 +75,6 @@ Other commands:
 
 ```bash
 uv run drrepo                                       # terminal UI (also `drrepo tui [--theme T]`)
-uv run drrepo ui [--port 8501] [--headless] [--env-file F]   # Streamlit UI
 uv run drrepo health [--json]                       # LLM provider / GitHub / OSV connectivity
 uv run drrepo doctor [--offline]                    # local diagnostics: scanners where runs use them, store, connectivity
 uv run drrepo history owner/repo [--json]           # recorded scores, overall and per category
@@ -91,37 +92,24 @@ uv run drrepo config [--json]                       # every setting, its value a
 | `/audit <repo> [--ref R] [--shallow]` | full audit (what pasting a URL does) |
 | `/quick <repo> [--ref R]` | deterministic audit, no LLM call |
 | `/diff <repo> <base> [head]` | new, worse and fixed issues between commits |
+| `/compare <repo> <repo> [--fresh]` | two repositories side by side (below) |
 | `/history <repo>` | recorded scores, with a sparkline |
 | `/reports` | recent reports from the store; pick one to reopen it |
+| `/find [text]` | show only issues whose title, file, category, tool or rule contains the text; `/find` alone clears |
+| `/deps [vulnerable]` | the open report's dependencies (scope, license, advisories) and runtime license counts |
+| `/trace [category]` | every tool call the investigators made, with its input and output |
+| `/details` | the Lead Investigator's plan, LLM token use per step, the model per role, scanner versions, collector status and suppressed findings |
+| `/suppress <reason>` | mark the selected issue a false positive for 90 days (see Suppressions) |
 | `/export [html,md,json,sarif,cdx,summary]` | write the open report to `reports/` (default `html`) |
 | `/theme [name]` | `phosphor`, `amber`, `synthwave`, `ice`, `paper`, or the next one |
 
-Tab completes commands, theme names and recently audited repositories. While a run goes, a pixel heart beats with an EKG sweep, a readout shows the elapsed time and step count, a beam of light grows with each step, and each finished step is ticked off with its time; esc cancels at the run's next step (the clone is still removed), and a failed run flatlines. The report view counts the score up in pixel digits and stamps in the grade (confetti at 80 and above, a glint from 60, fire under 60), and shows issue counts, a bar per category, and the issues in a table: tab moves to it, `0`-`4` filter by severity, `o` opens the issue on GitHub at the analyzed commit, `e` writes the HTML report. ctrl+t cycles themes, f1 lists every key, ctrl+q quits (twice while a run goes; it then waits up to 20 s for the run to stop at its next step, so the clone is still removed). The default theme is `TUI_THEME`; `TEXTUAL_ANIMATIONS=none` turns the animations off (every view shows its final frame). The analysis engine takes a few seconds to load, so it loads in the background while the start screen plays, or as soon as you start typing.
+Tab completes commands, theme names and recently audited repositories. While a run goes, a pixel heart beats with an EKG sweep, a readout shows the elapsed time and step count, a beam of light grows with each step, and each finished step is ticked off with its time; esc cancels at the run's next step (the clone is still removed), and a failed run flatlines. The report view counts the score up in pixel digits and stamps in the grade (confetti at 80 and above, a glint from 60, fire under 60), and shows issue counts, a bar per category, and the issues in a table: tab moves to it, `0`-`4` filter by severity, `o` opens the issue on GitHub at the analyzed commit, `e` writes the HTML report, `f` and `s` start a `/find` or `/suppress`. The detail pane under the table shows an issue's location, rule, description, fix and evidence, and for an agent's finding, the tool calls that read the cited file before the agent reported it. ctrl+t cycles themes, f1 lists every key, ctrl+q quits (twice while a run goes; it then waits up to 20 s for the run to stop at its next step, so the clone is still removed). The default theme is `TUI_THEME`; `TEXTUAL_ANIMATIONS=none` turns the animations off (every view shows its final frame). The analysis engine takes a few seconds to load, so it loads in the background while the start screen plays, or as soon as you start typing.
+
+`/compare` shows two repositories side by side: overall and per-category scores with the difference, issue counts by severity, the dependencies both use (with each one's version and advisories) and the rules that fire in both. It reuses each repository's latest report (this session's, else the store's) and audits only one that has none; `--fresh` audits both again.
+
+Every value a report contains is shown as plain text: a title, file name or tool output that holds markup or escape codes is displayed literally, never styled or followed.
 
 Logs go to `logs/app.log` only (`--log-file`): a warning on stderr would tear the screen.
-
-## Web UI
-
-`uv run drrepo ui` opens http://localhost:8501. Choose **Audit a commit** (a URL and an optional branch, tag or SHA), **Compare two commits** (a base and a head, like `drrepo diff`) or **Compare two repositories**. Add optional context, and toggle tool-calling investigations in the sidebar. While the analysis runs you see live progress. **Recent analyses** in the sidebar reopens a report: this server's, and the latest report of each recently analyzed repository from the store, so the list survives a restart.
-
-**Compare two repositories** audits two repositories one after the other (or reuses each one's latest report, the default) and shows their overall and per-category scores side by side with the difference, issue counts by severity, the rules that fire in both, the dependencies they share (with versions and advisories), both score histories on one chart, and each full report in a tab.
-
-An audit's results page has:
-
-- the overall score and grade, with deltas against the previous analysis of the same repository, and a score-over-time chart once there are two or more recorded runs (with a **Per category** toggle)
-- per-category scores (🕵️ deep and 🔎 lite investigations; `n/a` marks unassessable categories)
-- tabs:
-  - **Summary**: narratives, notes, quick wins;
-  - **Issues**: filter by severity, category and source, search title, file or rule, show only scanner or agent findings, hide `[unverified]`/`[disputed]` ones; 50 per page;
-  - **Suppressed**, when a suppression file applied: each finding with its rule, reason, origin and expiry;
-  - **Dependencies**: every package with scope, license and advisories, plus runtime license counts;
-  - **How it investigated**: the planner's plan, every tool call with its input and output, and token usage per step with the budget estimate;
-  - **Details**: the model per role, scanner versions, collector status, instruction hashes and the raw JSON;
-- JSON, Markdown, SARIF, CycloneDX SBOM, summary and HTML downloads.
-
-A comparison shows the head score and its change, new, worse and fixed issue counts, per-category deltas, the issues in each group, diff JSON and Markdown downloads, and the full head-commit report below.
-
-Everything a report contains that came from the analyzed repository (titles, descriptions, file names, agent output) is escaped before display, so it can't render images, links, HTML or LaTeX.
 
 ## Python
 
@@ -142,8 +130,8 @@ Reuse one `AnalysisService` for many analyses. The circuit breaker and dependenc
 ## Docker
 
 ```bash
-docker compose up                                   # UI on :8501
-docker compose run --rm ui drrepo audit https://github.com/psf/requests --format md
+docker compose run --rm drrepo                      # the terminal UI
+docker compose run --rm drrepo drrepo audit https://github.com/psf/requests --format md
 ```
 
 The image runs as a non-root user, contains `git` and semgrep, and reads credentials from `.env` at runtime. None are baked in. `reports/` and `logs/` are mounted volumes. On Linux, make them writable by uid 1000 (`sudo chown 1000:1000 reports logs`); if history can't be written, analyses still complete.
@@ -163,7 +151,7 @@ It writes `<owner>_leaderboard.md` and `.json` (score, change since the previous
 
 ## Suppressions and baselines
 
-Accept a reviewed finding without disabling the check. In the web UI, each issue has a **Mark as false positive** form that appends the entry below to `SUPPRESSIONS_FILE` (default `.drrepo.toml`) with your reason and an expiry; it applies from the next analysis.
+Accept a reviewed finding without disabling the check. In the terminal UI, select the issue and type `/suppress <reason>` (or press `s`): it appends the entry below to `SUPPRESSIONS_FILE`, or to `.drrepo.toml` in the current folder when that setting is empty, with your reason and a 90-day expiry. Audits apply the file named by `SUPPRESSIONS_FILE`, so set it to `.drrepo.toml` for those entries to take effect.
 
 ```toml
 # .drrepo.toml
@@ -181,7 +169,7 @@ drrepo audit https://github.com/owner/repo --suppressions .drrepo.toml
 
 Suppressed issues are excluded from scores, issue counts and quick wins. They are still listed under `suppressed` in the report, in a Markdown section, and in SARIF as native `suppressions`, which GitHub code scanning hides from its default view. An expired suppression stops applying, and the category notes say so.
 
-A `path` suppression covers only the locations it matches: when one issue groups a rule's findings across several files, the matching ones are suppressed and the rest still count. The web UI and `drrepo baseline` therefore write one entry per file (with `[`, `*` and `?` escaped), or a rule-wide entry when the report doesn't list every location.
+A `path` suppression covers only the locations it matches: when one issue groups a rule's findings across several files, the matching ones are suppressed and the rest still count. `/suppress` and `drrepo baseline` therefore write one entry per file (with `[`, `*` and `?` escaped), or a rule-wide entry when the report doesn't list every location.
 
 The documentation score is a README metric rather than an issue penalty, so suppressing a documentation issue hides the issue but doesn't change that score.
 
@@ -204,8 +192,8 @@ Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports,
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `drrepo: command not found` / `'drrepo' is not recognized` | not installed as a tool, or uv's tool folder isn't on `PATH` | `uv tool install --editable .` in the checkout, then `uv tool update-shell` and open a new terminal. `uv run drrepo` in the checkout works meanwhile |
-| `drrepo` exits with `ModuleNotFoundError` (e.g. `textual`) | the tool install predates a new dependency | `uv tool install --editable . --reinstall` |
+| `drrepo: command not found` / `'drrepo' is not recognized` | not installed as a tool, or uv's tool folder isn't on `PATH` | `uv run poe install` in the checkout, then `uv tool update-shell` and open a new terminal. `uv run drrepo` in the checkout works meanwhile |
+| `drrepo` exits with `ModuleNotFoundError` (e.g. `textual`) | the tool install predates a new dependency | `uv run poe install` |
 | bare `drrepo` prints a usage error instead of the terminal UI | stdin or stdout isn't a terminal (piped, redirected, CI) | run it in an interactive terminal, or name a command (`drrepo audit <url>`) |
 | the terminal UI says "no LLM key" though `.env` has one | `drrepo` was started in another folder; `.env` is read from the current one | `cd` to the folder with `.env`, set the key as an environment variable, or pass `--env-file` |
 | `configuration error: X=... is not a boolean` | a malformed value in `.env` | use `true`/`false`; numbers must be plain integers |
@@ -221,7 +209,6 @@ Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports,
 | plan rationale says `downgraded ... token budget` | the per-run budget allows fewer deep dives than the planner wanted | raise `LLM_TOKEN_BUDGET_PER_RUN` or lower `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION` |
 | Groq `413` / `tokens per day` | daily quota exhausted | wait for the reset, switch `MODEL_NAME`, or run `--shallow` |
 | `attempted to call tool ' _Something'` | a pydantic output class name starts with `_` | rename it (see the planner section in [architecture.md](architecture.md)) |
-| Streamlit stuck on "Analyzing…" | the worker thread died | the error is shown on the next rerun and in `logs/app.log` |
 | `uv sync` fails behind a proxy | network | set `HTTPS_PROXY`; uv honors it |
 | Docker: `failed to connect to the docker API` | the Docker daemon isn't running | start Docker Desktop / `dockerd` |
 

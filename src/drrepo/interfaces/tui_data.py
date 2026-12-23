@@ -12,6 +12,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any
 
+from drrepo.interfaces.ui_data import matches
 from drrepo.models import RepoRef
 from drrepo.report.synthesis import count_suffix, grade
 from drrepo.untrusted import one_line
@@ -253,8 +254,21 @@ COMMANDS = {
     "diff": CommandSpec(
         "/diff <repo> <base> [head]", "new, worse and fixed issues between commits"
     ),
+    "compare": CommandSpec(
+        "/compare <repo> <repo> [--fresh]",
+        "two repositories side by side (their latest reports, or new audits)",
+    ),
     "history": CommandSpec("/history <repo>", "recorded scores of a repository"),
     "reports": CommandSpec("/reports", "recent reports; pick one to reopen"),
+    "find": CommandSpec(
+        "/find [text]", "show issues matching text (title, file, rule); /find clears"
+    ),
+    "deps": CommandSpec("/deps [vulnerable]", "the open report's dependencies and licenses"),
+    "trace": CommandSpec("/trace [category]", "every tool call the investigators made"),
+    "details": CommandSpec("/details", "plan, LLM usage, models, scanner versions, collectors"),
+    "suppress": CommandSpec(
+        "/suppress <reason>", "mark the selected issue a false positive (90 days)"
+    ),
     "export": CommandSpec(
         "/export [html,md,json,sarif,cdx]", "write the open report (default html)"
     ),
@@ -338,6 +352,28 @@ def parse_command(text: str) -> Command:
             if len(rest) != 1:
                 return Command("error", error=f"Usage: {usage}")
             return Command(name, {"repo": _repo(rest[0])})
+        if name == "compare":
+            fresh = "--fresh" in rest
+            repos = [r for r in rest if r != "--fresh"]
+            if len(repos) != 2 or any(r.startswith("-") for r in repos):
+                return Command("error", error=f"Usage: {usage}")
+            return Command(name, {"a": _repo(repos[0]), "b": _repo(repos[1]), "fresh": fresh})
+        if name == "find":
+            return Command(name, {"query": " ".join(rest)})
+        if name == "deps":
+            if rest not in ([], ["vulnerable"], ["--vulnerable"]):
+                return Command("error", error=f"Usage: {usage}")
+            return Command(name, {"vulnerable": bool(rest)})
+        if name == "trace":
+            if len(rest) > 1:
+                return Command("error", error=f"Usage: {usage}")
+            category = rest[0].lower().replace("-", "_") if rest else None
+            return Command(name, {"category": category})
+        if name == "suppress":
+            reason = " ".join(rest).strip()
+            if not reason:
+                return Command("error", error=f"Say why it doesn't apply. Usage: {usage}")
+            return Command(name, {"reason": reason})
         if name == "export":
             formats = tuple(f for f in ",".join(rest).split(",") if f) or ("html",)
             unknown = [f for f in formats if f not in EXPORT_FORMATS]
@@ -369,7 +405,13 @@ def suggest(text: str, recent: list[str]) -> str | None:
         names = [*COMMANDS, *[a for a in ALIASES if len(a) > 2]]
         match = next((n for n in names if n.startswith(head.lower()) and n != head), None)
         return f"/{match} " if match else None
-    if head in ("audit", "quick", "diff", "history") and " " not in tail:
+    if head == "compare" and tail.count(" ") == 1:  # the second repository
+        first, _, second = tail.partition(" ")
+        match = next(
+            (r for r in recent if r.lower().startswith(second.lower()) and r != second), None
+        )
+        return f"/compare {first} {match}" if match else None
+    if head in ("audit", "quick", "diff", "history", "compare") and " " not in tail:
         match = next((r for r in recent if r.lower().startswith(tail.lower()) and r != tail), None)
         return f"/{head} {match}" if match else None
     if head == "theme" and " " not in tail:
@@ -465,12 +507,15 @@ class IssueRow:
     where: str
 
 
-def issue_rows(report: dict[str, Any], severity: str | None = None) -> list[IssueRow]:
-    """The report's issues, worst first as the report orders them; `severity` filters."""
+def issue_rows(
+    report: dict[str, Any], severity: str | None = None, query: str = ""
+) -> list[IssueRow]:
+    """The report's issues, worst first as the report orders them; `severity` and
+    `query` (text in the title, file, category, source or rule) filter them."""
     rows = []
     for i, issue in enumerate(report.get("issues") or []):
         sev = str(issue.get("severity", "low"))
-        if severity and sev != severity:
+        if (severity and sev != severity) or not matches(issue, query):
             continue
         rows.append(
             IssueRow(

@@ -1,7 +1,7 @@
 """A short-lived cache of clones by commit, so repeat runs and diff mode don't clone twice.
 
-Off by default (`CLONE_CACHE_TTL_SECONDS=0`); worth it for the long-running
-web UI and for `drrepo diff --deep`, which analyzes the
+Off by default (`CLONE_CACHE_TTL_SECONDS=0`); worth it for repeat
+audits in one terminal UI session and for `drrepo diff --deep`, which analyzes the
 head commit twice. A clone is keyed by repository, commit SHA and depth (a
 history scan fetches more commits). Before cloning, `resolve_commit` asks the
 remote which commit a ref names (`git ls-remote`, nothing downloaded); a hit is

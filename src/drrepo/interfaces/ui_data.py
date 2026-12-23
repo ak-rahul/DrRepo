@@ -1,47 +1,21 @@
-"""Pure view helpers for the Streamlit UI: escaping, filtering, and table rows.
+"""Pure views of a report for the terminal UI and the CLI: issue filters, the
+dependency, usage, provenance and trace tables, an agent finding's evidence, and
+two repositories side by side.
 
-Kept free of Streamlit so they are unit-tested directly. Everything a report
-contains that came from the analyzed repository (titles, descriptions, file
-names, agent output) is untrusted: `escape_markdown` makes it inert before it
-reaches any widget that renders Markdown (markdown, caption, expander and
-metric labels), so a planted `![](https://...)` can't load a remote image and
-`$...$` can't render as LaTeX. Tables (`st.dataframe`) show plain text and need
-no escaping.
+Values come back as found in the report. Everything that came from the analyzed
+repository (titles, file names, agent output) is untrusted: the terminal UI
+sanitizes every cell (`untrusted.one_line`) and renders it as `rich.text.Text`.
 """
 
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from drrepo.report.links import help_url, issue_permalink
-from drrepo.report.synthesis import count_suffix
 
 SEVERITIES = ("critical", "high", "medium", "low")
-SEVERITY_ICON = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}
-DEPTH_ICON = {"deep": "🕵️", "lite": "🔎", "shallow": ""}
 AGENT_PREFIX = "investigator:"
-ORIGINS = ("All", "Scanners and checks", "Agents")
-MARKS = ("[unverified]", "[disputed]")
-
-# Characters that open a link, image, emphasis, code span, HTML tag, heading,
-# table, strikethrough or math block (Streamlit renders `$...$` as LaTeX) anywhere
-# in a line. Escaped with a backslash (valid CommonMark), they render literally.
-_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
-# Markers that only matter at the start of a line: bullets, rules, setext
-# underlines, block quotes (`>` is escaped above) and ordered lists ("1.").
-# `[ \t]*`, not `\s*`: under MULTILINE, `\s*` runs across line breaks, which is
-# both wrong (it isn't indentation) and quadratic on a run of blank lines.
-_LINE_START = re.compile(r"^([ \t]*)([-=])", re.MULTILINE)
-_ORDERED = re.compile(r"^([ \t]*\d{1,9})([.)])", re.MULTILINE)
-
-
-def escape_markdown(text: Any) -> str:
-    """`text` rendered literally by any Streamlit Markdown widget."""
-    escaped = _MARKDOWN_SPECIAL.sub(r"\\\1", str(text or ""))
-    escaped = _LINE_START.sub(r"\1\\\2", escaped)
-    return _ORDERED.sub(r"\1\\\2", escaped)
 
 
 def label(name: str) -> str:
@@ -55,59 +29,16 @@ def location(issue: dict[str, Any]) -> str:
     return f"{issue['file']}:{issue['line']}" if issue.get("line") else str(issue["file"])
 
 
-def issue_heading(issue: dict[str, Any]) -> str:
-    """An escaped one-line heading: icon, title, occurrence count, location."""
-    count = count_suffix(issue)
-    where = location(issue)
-    return (
-        f"{SEVERITY_ICON.get(issue['severity'], '⚪')} {escape_markdown(issue['title'])}{count}"
-        + (f" — {escape_markdown(where)}" if where else "")
-    )
-
-
-def filter_issues(
-    issues: list[dict[str, Any]],
-    *,
-    severities: list[str] | None = None,
-    categories: list[str] | None = None,
-    sources: list[str] | None = None,
-    origin: str = "All",
-    query: str = "",
-    hide_marked: bool = False,
-) -> list[dict[str, Any]]:
-    """Issues matching every given filter. `query` matches title, file, source or rule,
-    case-insensitively; `hide_marked` drops [unverified]/[disputed] agent findings."""
+def matches(issue: dict[str, Any], query: str) -> bool:
+    """True if `query` (case-insensitive) is in the issue's title, file, category,
+    source or rule; an empty query matches everything."""
     needle = query.strip().lower()
-    out = []
-    for issue in issues:
-        if severities is not None and issue["severity"] not in severities:
-            continue
-        if categories is not None and issue["category"] not in categories:
-            continue
-        if sources is not None and issue.get("source") not in sources:
-            continue
-        is_agent = str(issue.get("source", "")).startswith(AGENT_PREFIX)
-        if origin == "Agents" and not is_agent:
-            continue
-        if origin == "Scanners and checks" and is_agent:
-            continue
-        if hide_marked and issue["title"].startswith(MARKS):
-            continue
-        if needle:
-            haystack = " ".join(
-                str(issue.get(k) or "") for k in ("title", "file", "source", "rule_id")
-            ).lower()
-            if needle not in haystack:
-                continue
-        out.append(issue)
-    return out
-
-
-def page(items: list[Any], number: int, size: int) -> tuple[list[Any], int]:
-    """Items on 1-based page `number`, and the page count (at least 1)."""
-    pages = max(1, -(-len(items) // size))
-    number = min(max(1, number), pages)
-    return items[(number - 1) * size : number * size], pages
+    if not needle:
+        return True
+    haystack = " ".join(
+        str(issue.get(k) or "") for k in ("title", "file", "category", "source", "rule_id")
+    )
+    return needle in haystack.lower()
 
 
 def dependency_rows(report: dict[str, Any], vulnerable_only: bool = False) -> list[dict[str, Any]]:
@@ -182,29 +113,6 @@ def provenance_rows(report: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     }
 
 
-def history_points(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Chart rows (one per recorded run) from score-history records, oldest first:
-    the overall score and each category's (labelled; None where a run did not
-    assess it)."""
-    categories = list(dict.fromkeys(c for r in runs for c in r.get("category_scores") or {}))
-    return [
-        {
-            "run": r["timestamp"][:16].replace("T", " "),
-            "overall": r["overall_score"],
-            **{label(c): (r.get("category_scores") or {}).get(c) for c in categories},
-        }
-        for r in runs
-        if r.get("timestamp") and r.get("overall_score") is not None
-    ]
-
-
-def category_delta_rows(diff: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        {"category": label(name), "base": c["base"], "head": c["head"], "change": c["delta"]}
-        for name, c in diff.get("category_deltas", {}).items()
-    ]
-
-
 def issue_links(issue: dict[str, Any], report: dict[str, Any] | None) -> list[tuple[str, str]]:
     """(label, checked URL) pairs for an issue: its line on GitHub at the analyzed
     commit, and the rule's documentation."""
@@ -217,7 +125,7 @@ def issue_links(issue: dict[str, Any], report: dict[str, Any] | None) -> list[tu
 
 
 def is_agent_finding(issue: dict[str, Any]) -> bool:
-    return str(issue.get("source", "")).startswith("investigator:")
+    return str(issue.get("source", "")).startswith(AGENT_PREFIX)
 
 
 def evidence_steps(issue: dict[str, Any], report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -360,14 +268,16 @@ def rule_overlap(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda r: (SEVERITIES.index(r["severity"]), r["rule"]))
 
 
-def history_overlay(
-    runs_a: list[dict[str, Any]], runs_b: list[dict[str, Any]], names: tuple[str, str]
-) -> list[dict[str, Any]]:
-    """Both repositories' overall scores on one time axis (None where a repository
-    has no run at that time), oldest first."""
-    rows: dict[str, dict[str, Any]] = {}
-    for runs, name in ((runs_a, names[0]), (runs_b, names[1])):
-        for point in history_points(runs):
-            rows.setdefault(point["run"], {"run": point["run"], names[0]: None, names[1]: None})
-            rows[point["run"]][name] = point["overall"]
-    return [rows[run] for run in sorted(rows)]
+def trace_rows(report: dict[str, Any], category: str | None = None) -> list[dict[str, Any]]:
+    """Every tool call of the investigations (or one category's), in order."""
+    return [
+        {
+            "category": name,
+            "tool": step.get("tool", ""),
+            "input": json.dumps(step.get("tool_input", {}), sort_keys=True),
+            "observation": str(step.get("observation", "")),
+        }
+        for name, cs in (report.get("category_scores") or {}).items()
+        if category is None or name == category
+        for step in cs.get("investigation_trace") or []
+    ]

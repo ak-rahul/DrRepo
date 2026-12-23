@@ -57,6 +57,13 @@ def test_falls_back_to_a_user_and_reports_errors():
         list_repositories("octo", Config(), http_client=limited)
 
 
+@pytest.mark.parametrize("owner", ["../../user", "octo/repos", "a b", "-octo", "x" * 40, ""])
+def test_an_owner_that_isnt_a_github_login_is_refused_before_any_request(owner):
+    unreachable = mock_http({})  # any request would fail the test
+    with pytest.raises(RepositoryListError, match="not a GitHub user or organization"):
+        list_repositories(owner, Config(), http_client=unreachable)
+
+
 def test_batch_survives_a_failure_and_ranks_by_score(report_dict):  # noqa: F811
     class Service:
         def analyze(self, url, deep=False):

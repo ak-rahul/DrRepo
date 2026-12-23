@@ -243,3 +243,31 @@ def test_run_capped_calls_cleanup_on_timeout(tmp_path):
             cleanup=lambda: cleaned.append(True),
         )
     assert cleaned == [True]
+
+
+def test_run_capped_stops_a_process_that_goes_over_its_limit(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    checks = []
+
+    def over_limit():
+        checks.append(True)
+        return len(checks) >= 2
+
+    started = time.monotonic()
+    with pytest.raises(limits.OverLimit):
+        limits.run_capped(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            timeout=30,
+            over_limit=over_limit,
+            check_every=0.1,
+        )
+    assert time.monotonic() - started < 10 and len(checks) == 2
+    done = limits.run_capped(
+        [sys.executable, "-c", "print('ok')"], cwd=tmp_path, timeout=30, over_limit=lambda: False
+    )
+    assert done.returncode == 0 and done.stdout.strip() == "ok"
+    assert issubclass(limits.OverLimit, subprocess.SubprocessError)

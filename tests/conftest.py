@@ -57,7 +57,7 @@ def _block_http(monkeypatch: pytest.MonkeyPatch, attempts: list[str]) -> None:
 
 @pytest.fixture(autouse=True)
 def _reset_drrepo_logger():
-    """Tests that call configure_logging() (CLI, Streamlit) must not leak handlers."""
+    """Tests that call configure_logging() (CLI, terminal UI) must not leak handlers."""
     from drrepo.log import logger
 
     before = list(logger.handlers)

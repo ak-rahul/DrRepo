@@ -16,6 +16,7 @@ leaderboard shows each repository's change since the previous run.
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
     from drrepo.service import AnalysisService
 
 GITHUB_API = "https://api.github.com"
+# A GitHub user or organization login: it goes into an API path (with the token)
+# and into output file names, so nothing else is let through.
+GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 MAX_REPOSITORIES = 200
 _PAGE_SIZE = 100
 
@@ -95,6 +99,8 @@ def list_repositories(
     http_client: httpx.Client | None = None,
 ) -> list[str]:
     """Public repository URLs of an organization (or, failing that, a user), newest push first."""
+    if not GITHUB_OWNER_RE.match(owner):
+        raise RepositoryListError(f"not a GitHub user or organization name: {owner!r}")
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "drrepo"}
     if config.github_token:
         headers["Authorization"] = f"Bearer {config.github_token}"

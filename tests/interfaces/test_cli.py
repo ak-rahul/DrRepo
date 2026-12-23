@@ -177,20 +177,6 @@ def test_health_command(monkeypatch, capsys):
     assert "github_api" in capsys.readouterr().out
 
 
-def test_ui_builds_streamlit_command(monkeypatch):
-    calls: list[list[str]] = []
-
-    def fake_call(cmd: list[str]) -> int:
-        calls.append(cmd)
-        return 0
-
-    monkeypatch.setattr(cli.subprocess, "call", fake_call)
-    assert cli.main(["ui", "--port", "9000", "--headless"]) == 0
-    cmd = calls[0]
-    assert cmd[1:4] == ["-m", "streamlit", "run"] and cmd[4].endswith("streamlit_app.py")
-    assert "--server.port=9000" in cmd and "--server.headless=true" in cmd
-
-
 def test_doctor_offline(monkeypatch, capsys, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_load_config", lambda _e: Config(groq_api_key="k", github_token="t"))
@@ -459,18 +445,6 @@ def test_config_shows_each_setting_and_its_source(monkeypatch, tmp_path, capsys)
     assert rows["GH_TOKEN/GITHUB_TOKEN"]["source"] in ("not set", "environment")
 
 
-def test_ui_passes_the_env_file_to_the_app(monkeypatch):
-    calls = []
-    monkeypatch.setattr(cli.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
-    assert cli.main(["ui", "--env-file", "prod.env"]) == 0
-    assert calls[0][-3:] == ["--", "--env-file", "prod.env"]
-
-    from drrepo.interfaces.streamlit_app import env_file
-
-    assert env_file(["--env-file", "prod.env"]) == "prod.env"
-    assert env_file([]) == ".env"
-
-
 def test_help_lists_exit_codes_and_hides_the_deprecated_alias(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--help"])
@@ -511,6 +485,13 @@ def test_org_writes_reports_and_fails_on_a_partial_failure(org_batch, tmp_path, 
     assert "failed: https://github.com/octo/bad: boom" in capsys.readouterr().err
     assert len(list((tmp_path / "octo").glob("octo__demo_*.json"))) == 1
     assert org_batch["config"].suppressions_file == str(rules)
+
+
+def test_org_refuses_an_owner_that_would_escape_the_output_folder(tmp_path, capsys):
+    code = cli.main(["org", "../evil", "--output-dir", str(tmp_path / "out")])
+    assert code == cli.EXIT_USAGE
+    assert "not a GitHub user or organization" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists() and not (tmp_path / "evil_leaderboard.md").exists()
 
 
 def test_org_rejects_a_bad_suppressions_file(org_batch, tmp_path, capsys):

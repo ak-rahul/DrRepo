@@ -9,7 +9,7 @@ not in the file; they come from the environment only.
 Deliberately NOT a module-level singleton. Every collector/agent takes a
 `Config` instance via constructor injection, so tests can build one with fake
 values and never touch `os.environ` or real credentials. Call `Config.from_env()`
-exactly once at a real entrypoint (CLI, Streamlit app). `Config()`
+exactly once at a real entrypoint (CLI, terminal UI). `Config()`
 alone gives the file's defaults without any provider table.
 
 `Config` is frozen (one instance is shared by concurrent runs) and validated on

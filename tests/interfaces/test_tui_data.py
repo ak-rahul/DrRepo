@@ -48,6 +48,24 @@ def test_gradient_endpoints_and_theme_cycle():
         ("/diff psf/requests v1 v2", "diff", {"repo": "psf/requests", "base": "v1", "head": "v2"}),
         ("/diff psf/requests v1", "diff", {"base": "v1", "head": None}),
         ("/history psf/requests", "history", {"repo": "psf/requests"}),
+        (
+            "/compare psf/requests pallets/flask",
+            "compare",
+            {"a": "psf/requests", "b": "pallets/flask", "fresh": False},
+        ),
+        (
+            "/compare psf/requests --fresh pallets/flask",
+            "compare",
+            {"b": "pallets/flask", "fresh": True},
+        ),
+        ("/find shell injection", "find", {"query": "shell injection"}),
+        ("/find", "find", {"query": ""}),
+        ("/deps", "deps", {"vulnerable": False}),
+        ("/deps vulnerable", "deps", {"vulnerable": True}),
+        ("/trace", "trace", {"category": None}),
+        ("/trace Code-Quality", "trace", {"category": "code_quality"}),
+        ("/details", "details", {}),
+        ("/suppress test fixture only", "suppress", {"reason": "test fixture only"}),
         ("/export", "export", {"formats": ("html",)}),
         ("/export md,sarif", "export", {"formats": ("md", "sarif")}),
         ("/theme amber", "theme", {"theme": "amber"}),
@@ -78,6 +96,13 @@ def test_parse_command(text, name, args):
         "/export pdf",
         "/theme nope",
         "/help extra",
+        "/compare a/b",
+        "/compare a/b c/d e/f",
+        "/compare a/b --newest c/d",
+        "/deps all",
+        "/trace a b",
+        "/details now",
+        "/suppress",
         '/audit "unterminated',
     ],
 )
@@ -92,6 +117,8 @@ def test_suggest():
     assert td.suggest("/quick ps", recent) == "/quick psf/requests"
     assert td.suggest("/theme sy", recent) == "/theme synthwave"
     assert td.suggest("pal", recent) == "pallets/flask"
+    assert td.suggest("/compare ps", recent) == "/compare psf/requests"
+    assert td.suggest("/compare psf/requests pa", recent) == "/compare psf/requests pallets/flask"
     assert td.suggest("/quick psf/requests --", recent) is None
     assert td.suggest("/zzz", recent) is None
 
@@ -149,6 +176,8 @@ def test_issue_rows_sanitize_and_filter():
     assert "\x1b" not in rows[0].title and "\u202e" not in rows[0].title
     assert "[bold red]" in rows[0].title  # kept literally: the app renders it as Text
     assert [r.index for r in td.issue_rows(_report(), "medium")] == [1]
+    assert [r.index for r in td.issue_rows(_report(), query="SRC/A.PY")] == [0]  # any case
+    assert td.issue_rows(_report(), "medium", query="src/a.py") == []  # both filters apply
 
 
 def test_issue_detail():

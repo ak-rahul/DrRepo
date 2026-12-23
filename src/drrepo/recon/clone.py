@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus, RepoRef
 from drrepo.recon.clone_cache import CloneCache, resolve_commit
 from drrepo.recon.files import dir_size_mb, remove_tree
-from drrepo.recon.limits import scanner_env
+from drrepo.recon.limits import OverLimit, run_capped, scanner_env
 
 NAME = "repo_clone"
 
@@ -81,16 +82,20 @@ def git_env() -> dict[str, str]:
     return env
 
 
-def _git(args: list[str], cwd: Path | None, timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+def _git(
+    args: list[str],
+    cwd: Path | None,
+    timeout: float,
+    over_limit: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run git; on a timeout (or `over_limit`) its whole process tree is killed:
+    `git-remote-https` and `index-pack` would otherwise keep downloading."""
+    return run_capped(
         ["git", "-c", "credential.helper=", *args],
         cwd=cwd,
-        capture_output=True,
-        text=True,
         timeout=timeout,
         env=git_env(),
-        stdin=subprocess.DEVNULL,
-        check=False,  # return codes are inspected by the caller
+        over_limit=over_limit,
     )
 
 
@@ -209,9 +214,21 @@ def clone_repo(
         if cache.checkout(repo.full_name, cached_sha, depth, dest):
             return _cloned(repo, dest, cached_sha, ref, dir_size_mb(dest), cached=True)
         dest.mkdir()
+
+    def too_big() -> bool:
+        return dir_size_mb(dest) > config.clone_max_size_mb
+
     for args in _clone_commands(repo.clone_url, dest, ref, depth):
         try:
-            result = _git(args, cwd=None, timeout=config.clone_timeout_seconds)
+            result = _git(args, cwd=None, timeout=config.clone_timeout_seconds, over_limit=too_big)
+        except OverLimit:
+            logger.warning(f"Clone of {target} stopped at the {config.clone_max_size_mb}MB cap")
+            return _failed(
+                f"Repository clone grew past the {config.clone_max_size_mb}MB analysis limit;"
+                " the download was stopped",
+                CollectorStatus.SKIPPED,
+                dest,
+            )
         except subprocess.TimeoutExpired:
             logger.warning(f"Clone of {target} timed out after {config.clone_timeout_seconds}s")
             return _failed(f"Clone timed out after {config.clone_timeout_seconds}s", dest=dest)

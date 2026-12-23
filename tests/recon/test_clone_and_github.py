@@ -27,7 +27,7 @@ class TestClone:
             return SimpleNamespace(returncode=0, stderr="", stdout=stdout)
 
         monkeypatch.setattr(clone.shutil, "which", lambda _n: "/usr/bin/git")
-        monkeypatch.setattr(clone.subprocess, "run", fake_run)
+        monkeypatch.setattr(clone, "run_capped", fake_run)
         return calls
 
     def test_hardened_command_records_commit_and_cleans_up(self, config, monkeypatch):
@@ -42,7 +42,7 @@ class TestClone:
             assert cmd[-3] == "--"
             assert "core.symlinks=false" in cmd and "credential.helper=" in cmd
             assert calls[0]["env"]["GIT_TERMINAL_PROMPT"] == "0"
-            assert calls[0]["stdin"] is subprocess.DEVNULL
+            assert callable(calls[0]["over_limit"])  # the size cap is watched during the clone
             assert "rev-parse" in calls[-1]["cmd"]
         finally:
             assert cloned is not None
@@ -83,8 +83,8 @@ class TestClone:
     def test_abbreviated_sha_gets_a_precise_hint(self, config, monkeypatch):
         monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
         monkeypatch.setattr(
-            clone.subprocess,
-            "run",
+            clone,
+            "run_capped",
             lambda cmd, **_k: SimpleNamespace(
                 returncode=128 if "fetch" in cmd else 0,
                 stderr="fatal: couldn't find remote ref abc1234",
@@ -106,8 +106,8 @@ class TestClone:
         monkeypatch.setattr(clone.tempfile, "mkdtemp", mkdtemp)
         monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
         monkeypatch.setattr(
-            clone.subprocess,
-            "run",
+            clone,
+            "run_capped",
             lambda *_a, **_k: SimpleNamespace(
                 returncode=128, stderr="fatal: could not read Username", stdout=""
             ),
@@ -123,7 +123,7 @@ class TestClone:
         def boom(*_a, **_k):
             raise subprocess.TimeoutExpired("git", 1)
 
-        monkeypatch.setattr(clone.subprocess, "run", boom)
+        monkeypatch.setattr(clone, "run_capped", boom)
         assert "timed out" in clone_repo("https://github.com/a/b", config)[1].detail
 
     def test_a_hung_rev_parse_leaves_the_commit_unknown(self, config, monkeypatch):
@@ -134,16 +134,30 @@ class TestClone:
                 raise subprocess.TimeoutExpired("git", 30)
             return SimpleNamespace(returncode=0, stderr="", stdout="")
 
-        monkeypatch.setattr(clone.subprocess, "run", run)
+        monkeypatch.setattr(clone, "run_capped", run)
         cloned, result = clone_repo("https://github.com/a/b", config)
         assert result.ok and result.data["commit_sha"] is None
         cloned.cleanup()
 
+    def test_a_clone_growing_past_the_cap_is_stopped(self, monkeypatch):
+        monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
+        monkeypatch.setattr(clone, "dir_size_mb", lambda _p: 999.0)
+
+        def run(cmd, **kwargs):
+            if kwargs["over_limit"]():  # what run_capped does while git downloads
+                raise clone.OverLimit("git stopped")
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+        monkeypatch.setattr(clone, "run_capped", run)
+        cloned, result = clone_repo("https://github.com/a/b", Config(clone_max_size_mb=10))
+        assert cloned is None and result.status.value == "skipped"
+        assert "download was stopped" in result.detail
+
     def test_size_cap(self, monkeypatch):
         monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
         monkeypatch.setattr(
-            clone.subprocess,
-            "run",
+            clone,
+            "run_capped",
             lambda *_a, **_k: SimpleNamespace(returncode=0, stderr="", stdout="f" * 40),
         )
         monkeypatch.setattr(clone, "dir_size_mb", lambda _p: 999.0)

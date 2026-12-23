@@ -86,19 +86,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - run: uv export --frozen --no-dev --all-extras --no-emit-project -o requirements.audit.txt
-      # Ignored until upstream ships a fix (no fixed release exists yet); drop each
-      # entry once Dependabot proposes the patched version.
-      # - orjson 3.13.0 (PYSEC-2026-4403..4406): transitive via langsmith and
-      #   langgraph-sdk; DrRepo never calls orjson itself.
-      # - pillow 13.0.0 (CVE-2026-137940, ImageMath divide/modulo crash):
-      #   transitive via streamlit; DrRepo never uses ImageMath.
-      - run: >-
-          uvx pip-audit -r requirements.audit.txt --disable-pip
-          --ignore-vuln PYSEC-2026-4403
-          --ignore-vuln PYSEC-2026-4404
-          --ignore-vuln PYSEC-2026-4405
-          --ignore-vuln PYSEC-2026-4406
-          --ignore-vuln CVE-2026-137940
+      # When an advisory has no fixed release yet, ignore it here with
+      # `--ignore-vuln <id>` and a comment saying why, until one ships.
+      - run: uvx pip-audit -r requirements.audit.txt --disable-pip
 
   integration:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository

@@ -1,5 +1,5 @@
 """Connectivity checks (LLM provider, GitHub, OSV.dev) for `drrepo health`,
-`drrepo doctor` and the web UI.
+`drrepo doctor`.
 
 No check spends LLM tokens: provider health is probed via the `/models` listing
 endpoint, which validates the key without running a completion. Checks take an

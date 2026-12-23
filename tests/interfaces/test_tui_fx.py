@@ -10,10 +10,10 @@ def test_canvas_clips_and_merges_runs():
     assert canvas.write(3, 0, "abcd", "red") == 7  # the overflow is dropped
     canvas.put(-1, 0, "x", "red")
     canvas.put(0, 9, "x", "red")
-    assert canvas.char_at(4, 0) == "b" and canvas.char_at(9, 9) == ""
-    assert canvas.runs()[0] == [("   ", ""), ("ab", "red")]
-    canvas.blit(0, 1, [[("q", "blue"), None, ("r", "blue")]])
-    assert canvas.runs()[1] == [("q", "blue"), (" ", ""), ("r", "blue"), ("  ", "")]
+    assert fx.runs(canvas.cells[0]) == [("   ", ""), ("ab", "red")]
+    canvas.put(0, 1, "q", "blue")
+    canvas.put(2, 1, "r", "blue")
+    assert fx.runs(canvas.cells[1]) == [("q", "blue"), (" ", ""), ("r", "blue"), ("  ", "")]
 
 
 def test_ekg_has_its_spike_after_the_p_wave():
@@ -47,10 +47,3 @@ def test_beat_and_progress():
     assert fx.progress(0) == 0
     values = [fx.progress(n) for n in range(100)]
     assert values == sorted(values) and values[-1] < 1  # never claims done
-
-
-def test_shimmer_is_a_moving_band():
-    assert fx.shimmer(0, 0, 0) == 0
-    lit = [max(fx.shimmer(x, f, 20) for f in range(30)) for x in range(20)]
-    assert all(v > 0.5 for v in lit)  # the band passes every column
-    assert fx.shimmer(5, 0, 20) == 0 and fx.shimmer(5, 5, 20) == 1

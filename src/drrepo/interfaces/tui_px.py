@@ -88,11 +88,6 @@ def out_expo(x: float) -> float:
     return 1.0 if x >= 1 else 1 - 2 ** (-10 * x)
 
 
-def out_back(x: float) -> float:
-    x = clamp01(x) - 1
-    return 1 + 2.70158 * x**3 + 1.70158 * x**2
-
-
 def smooth(x: float) -> float:
     x = clamp01(x)
     return x * x * (3 - 2 * x)

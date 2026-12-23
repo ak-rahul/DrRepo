@@ -27,7 +27,7 @@ Requires [uv](https://docs.astral.sh/uv/) and `git`.
 
 ```bash
 git clone https://github.com/ak-rahul/DrRepo && cd DrRepo
-uv tool install --editable .   # puts `drrepo` on your PATH (tracks this checkout)
+uv run poe install             # puts `drrepo` on your PATH (this checkout, at uv.lock's versions)
 cp .env.example .env           # optional: GROQ_API_KEY, GH_TOKEN (a .env.local next to it wins)
                                # every other setting: src/drrepo/defaults.toml, overridable in .env
 ```
@@ -40,7 +40,6 @@ Then open a new terminal and type `drrepo`: the terminal UI opens, like `claude`
 | `drrepo quick <url>` | fast, deterministic audit (no LLM) |
 | `drrepo diff <url> <base> [head]` | what a change made better or worse |
 | `drrepo` | terminal UI: paste a URL, browse the report (also `drrepo tui`) |
-| `drrepo ui` | web UI on http://localhost:8501 |
 | `drrepo doctor` | check the setup |
 
 `drrepo <url>` is short for `drrepo audit <url>`, and `drrepo --help` lists every command. Without the tool install, prefix commands with `uv run` inside the checkout. semgrep is optional: `uv tool install semgrep` (the Docker image includes it).
@@ -50,7 +49,7 @@ Providers: Groq (default), OpenAI, Anthropic (`uv sync --extra anthropic`), or l
 ## Interfaces
 
 - **CLI**: `drrepo audit <url> [--format json,md,sarif,cdx,summary,html] [--fail-under 70]`, or `drrepo quick <url>` without LLM investigations. The exit code makes it usable as a CI gate. `drrepo diff <url> main <sha>` reports what a change made better or worse.
-- **Web UI**: audit a commit or compare two, with live progress, issue search and filters, one-click "mark as false positive" (writes a suppression), what the agent read for each of its findings, dependencies, suppressions, the tool-call trace and token use, a score trend, and every export.
+- **Terminal UI**: bare `drrepo`. Audit or compare commits and repositories with live progress, then browse the report: issue filters and search, "mark as false positive" (writes a suppression), what the agent read for each of its findings, dependencies and licenses, the tool-call trace and token use, score history, and every export.
 - **Organizations**: `drrepo org <owner>` audits an organization's repositories and writes a leaderboard and one SARIF log. See [docs/usage.md](docs/usage.md#auditing-an-organization).
 - **Python**: `AnalysisService(Config.from_env()).analyze(url)`. See [examples/](examples/).
 

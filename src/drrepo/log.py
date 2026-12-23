@@ -2,7 +2,7 @@
 
 Importing this module has no side effects beyond creating the named logger:
 no directories are created and no handlers are attached. Entrypoints (CLI,
-Streamlit app, REST API) call `configure_logging()` once with the configured
+terminal UI) call `configure_logging()` once with the configured
 level and format. Library code just does `from drrepo.log import logger`.
 
 `LOG_FORMAT=json` writes one JSON object per line (`timestamp`, `level`,
@@ -60,7 +60,7 @@ def configure_logging(
 
     `level` applies to the file; `console_level` (default: same as `level`) lets
     the CLI keep the terminal quiet while still logging everything to disk.
-    Safe to call repeatedly (e.g. on every Streamlit rerun): handlers are
+    Safe to call repeatedly: handlers are
     replaced, never duplicated. Console output goes to stderr, which keeps
     stdout clean for `--json` output. `console=False` attaches no console handler,
     for the terminal UI, where stray stderr lines would tear the screen.

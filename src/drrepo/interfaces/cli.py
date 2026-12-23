@@ -4,7 +4,6 @@
     drrepo quick <url>                        fast deterministic audit (no LLM)
     drrepo diff  <url> <base> [head]          new, worse and fixed issues between commits
     drrepo             (no arguments, in a terminal)   the terminal UI; also `drrepo tui`
-    drrepo ui          [--port 8501]          Streamlit web UI
     drrepo org   <owner> [--limit 20]         audit an organization's repositories, write a leaderboard
     drrepo health      [--json]               connectivity of LLM provider, GitHub, OSV.dev
     drrepo doctor                             full local diagnostics
@@ -58,7 +57,6 @@ SUBCOMMANDS = {
     "analyze",
     "quick",
     "diff",
-    "ui",
     "tui",
     "health",
     "doctor",
@@ -354,25 +352,6 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return EXIT_FAIL_UNDER if reasons else EXIT_OK
 
 
-def cmd_ui(args: argparse.Namespace) -> int:
-    app_path = Path(__file__).with_name("streamlit_app.py")
-    cmd = [
-        sys.executable,
-        "-m",
-        "streamlit",
-        "run",
-        str(app_path),
-        f"--server.port={args.port}",
-        f"--server.address={args.host}",
-    ]
-    if args.headless:
-        cmd.append("--server.headless=true")
-    cmd += ["--browser.gatherUsageStats=false", *args.streamlit_args]
-    # After `--`, arguments go to the app's own sys.argv (streamlit_app.env_file()).
-    cmd += ["--", "--env-file", args.env_file]
-    return subprocess.call(cmd)
-
-
 TUI_STARTING = "Starting DrRepo..."
 
 
@@ -440,7 +419,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "langchain_groq",
         "github",
         "httpx",
-        "streamlit",
         "lizard",
     ):
         try:
@@ -651,6 +629,7 @@ def _doctor_store(line: Callable[..., None], config: Config) -> None:
 def cmd_org(args: argparse.Namespace) -> int:
     """Audit an organization's (or user's) public repositories and write a leaderboard."""
     from drrepo.batch import (
+        GITHUB_OWNER_RE,
         RepositoryListError,
         aggregate_sarif,
         leaderboard,
@@ -661,6 +640,12 @@ def cmd_org(args: argparse.Namespace) -> int:
     from drrepo.report.suppressions import load_file as load_suppression_file
     from drrepo.service import AnalysisService, save_report
 
+    if not GITHUB_OWNER_RE.match(args.owner):  # it names the output files too
+        print(
+            f"error: not a GitHub user or organization name: {one_line(args.owner, 80)!r}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     config = _load_config(args.env_file)
     if args.no_history:
         config = dataclasses.replace(config, enable_score_history=False)
@@ -1016,16 +1001,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quiet", action="store_true", help="no progress or summary output")
     p.add_argument("-v", "--verbose", action="store_true", help="print debug logs to stderr")
     p.set_defaults(func=cmd_diff)
-
-    p = sub.add_parser("ui", help="launch the Streamlit web UI")
-    p.add_argument("--env-file", default=".env", help="dotenv file the UI loads (default: .env)")
-    p.add_argument("--port", type=int, default=8501)
-    p.add_argument("--host", default="localhost")
-    p.add_argument("--headless", action="store_true", help="don't open a browser")
-    p.add_argument(
-        "streamlit_args", nargs=argparse.REMAINDER, help="extra args passed to streamlit"
-    )
-    p.set_defaults(func=cmd_ui)
 
     p = sub.add_parser(
         "tui", parents=[common], help="the terminal UI (also: `drrepo` with no arguments)"

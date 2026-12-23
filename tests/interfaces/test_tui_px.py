@@ -26,7 +26,6 @@ def test_colour_helpers():
 
 def test_easing_and_noise():
     assert px.out_expo(0) == 0 and px.out_expo(1) == 1 and px.out_expo(0.3) > 0.8
-    assert px.out_back(1) == pytest.approx(1) and max(px.out_back(i / 50) for i in range(51)) > 1
     assert px.smooth(-1) == 0 and px.smooth(0.5) == 0.5
     values = [px.noise(i / 10, 3) for i in range(100)]
     assert all(0 <= v < 1 for v in values)

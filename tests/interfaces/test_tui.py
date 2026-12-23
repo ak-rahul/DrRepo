@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -107,12 +108,14 @@ def _app(service: FakeService, **kwargs: Any) -> DrRepoApp:
     )
 
 
-async def _until(pilot, condition, timeout: float = 5.0) -> None:
-    for _ in range(int(timeout / 0.02)):
-        if condition():
-            return
+async def _until(pilot, condition, timeout: float = 20.0) -> None:
+    # Generous: on a loaded machine a background thread (an export, a fake
+    # run) can take seconds. A condition that holds returns at once.
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached")
         await pilot.pause(0.02)
-    raise AssertionError("condition not reached")
 
 
 async def _submit(pilot, app: DrRepoApp, text: str) -> None:
@@ -120,6 +123,10 @@ async def _submit(pilot, app: DrRepoApp, text: str) -> None:
     prompt.focus()
     prompt.value = text
     await pilot.press("enter")
+    # The handler clears the prompt, then runs the command in the same call:
+    # once it is empty the command has run (a loaded machine delays the key).
+    await _until(pilot, lambda: prompt.value != text or not text)
+    await pilot.pause()
 
 
 def _current(app: DrRepoApp) -> str | None:
@@ -226,7 +233,8 @@ def test_diff_history_help_render_as_plain_text():
             await _submit(pilot, app, "/diff o/r v1 v2")
             await _until(pilot, lambda: _current(app) == "text" and not app.running)
             log = app.query_one("#text", RichLog)
-            assert any(HOSTILE in line.text for line in log.lines)
+            # RichLog renders a write once it knows its size: wait for the lines.
+            await _until(pilot, lambda: any(HOSTILE in line.text for line in log.lines))
             await _submit(pilot, app, "/history o/r")
             await _until(pilot, lambda: service.store.asked == ["https://github.com/o/r"])
             await _until(pilot, lambda: log.border_title == "history: o/r")
@@ -485,5 +493,169 @@ def test_frames_follow_the_clock_not_the_tick_count(monkeypatch):
             now[0] += 60  # never more than half a second at once
             ticker._tick()
             assert ticker.frame == 4 + ticker.FPS // 2
+
+    _run(scenario())
+
+
+def _rich_report(name: str = "o/r") -> dict[str, Any]:
+    """A report with everything the report views read, hostile text included."""
+    report = _report(name)
+    report["dependencies"] = [
+        {
+            "ecosystem": "PyPI",
+            "name": HOSTILE,
+            "version": "1.0",
+            "scope": "runtime",
+            "license": "MIT",
+            "vulnerabilities": ["GHSA-1"],
+        },
+        {"ecosystem": "PyPI", "name": "jinja2", "version": "3.1", "scope": "dev"},
+    ]
+    report["category_scores"]["security"]["investigation_trace"] = [
+        {"tool": "read_file", "tool_input": {"path": "src/app.py"}, "observation": HOSTILE}
+    ]
+    report["issues"].append(
+        {
+            "severity": "low",
+            "category": "security",
+            "title": "Token in a test fixture",
+            "file": "src/app.py",
+            "line": 2,
+            "source": "investigator:security",
+            "rule_id": "agent-finding",
+        }
+    )
+    report["investigation_plan"] = {"security": {"depth": "lite", "rationale": HOSTILE}}
+    report["llm_usage"] = {"used_tokens": 1200, "max_tokens": 50000, "by_label": {"plan": 1200}}
+    report["collector_status"] = {"bandit": {"status": "ok", "detail": HOSTILE}}
+    return report
+
+
+def _text(app: DrRepoApp) -> str:
+    return "\n".join(line.text for line in app.query_one("#text", RichLog).lines)
+
+
+def test_report_views_show_hostile_text_as_plain_text():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test(size=(160, 45)) as pilot:
+            await _submit(pilot, app, "/deps")  # no report open: a warning, no crash
+            assert _current(app) == "home"
+            app.open_report(_rich_report())
+            for command, expected in (
+                ("/deps", "with advisories"),
+                ("/deps vulnerable", "GHSA-1"),
+                ("/trace security", "read_file"),
+                ("/details", "Lead Investigator"),
+            ):
+                await _submit(pilot, app, command)
+                await _until(pilot, lambda e=expected: e in _text(app) and "boom" in _text(app))
+                assert "[bold" in _text(app)  # the markup shows as literal text
+            await _submit(pilot, app, "/deps vulnerable")
+            await _until(pilot, lambda: "GHSA-1" in _text(app))
+            assert "jinja2" not in _text(app)  # only packages with advisories
+            await _submit(pilot, app, "/trace nonsense")
+            assert "nonsense" not in app.query_one("#text", RichLog).border_title
+
+    _run(scenario())
+
+
+def test_find_filters_the_issue_table_and_clears():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test(size=(160, 45)) as pilot:
+            app.open_report(_rich_report())
+            table = app.query_one("#issues", IssueTable)
+            assert table.row_count == 3
+            await _submit(pilot, app, "/find changelog")
+            await _until(pilot, lambda: table.row_count == 1)
+            assert "changelog" in table.border_title
+            await pilot.press("escape")
+            await _submit(pilot, app, "/find")
+            await _until(pilot, lambda: table.row_count == 3)
+            table.focus()
+            await pilot.press("f")
+            assert app.query_one("#prompt", Input).value == "/find "
+
+    _run(scenario())
+
+
+def test_an_agent_findings_detail_lists_what_the_agent_read():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test(size=(160, 45)) as pilot:
+            app.open_report(_rich_report())
+            await _submit(pilot, app, "/find fixture")
+
+            def detail() -> str:
+                return str(app.query_one("#detail", Static).render())
+
+            await _until(pilot, lambda: "read_file path=src/app.py" in detail())
+            assert "Read" in detail()
+
+    _run(scenario())
+
+
+def test_suppress_writes_the_selected_issue_to_the_suppressions_file(tmp_path):
+    path = tmp_path / "suppressions.toml"
+
+    async def scenario():
+        service = FakeService()
+        app = DrRepoApp(
+            Config(suppressions_file=str(path)),
+            service_factory=lambda _c: service,  # type: ignore[arg-type,return-value]
+            store_factory=lambda _c: service.store,  # type: ignore[arg-type,return-value]
+        )
+        async with app.run_test(size=(160, 45)) as pilot:
+            await _submit(pilot, app, "/suppress not ours")  # no report: a warning
+            app.open_report(_rich_report())
+            await _submit(pilot, app, "/suppress")  # a reason is required
+            assert not path.exists()
+            await _submit(pilot, app, "/suppress shell=True on a constant command")
+            await _until(pilot, path.exists)
+
+    _run(scenario())
+    from drrepo.report.suppressions import load_file
+
+    [entry] = load_file(path)
+    assert entry.rule == "bandit/B602" and "constant command" in entry.reason
+    assert entry.expires is not None
+
+
+def test_compare_reuses_the_latest_reports_unless_fresh():
+    async def scenario():
+        service = FakeService()
+        app = _app(service)
+        async with app.run_test(size=(160, 45)) as pilot:
+            app.open_report(_rich_report("o/r"))  # this session's report of o/r
+            await _submit(pilot, app, "/compare o/r pallets/flask")
+            await _until(pilot, lambda: _current(app) == "text" and not app.running)
+            await _until(pilot, lambda: "Shared dependencies" in _text(app))
+            assert service.calls == []  # both reused: the session's and the store's
+            assert "pallets/flask" in app.query_one("#text", RichLog).border_title
+            await _submit(pilot, app, "/compare o/r pallets/flask --fresh")
+            await _until(pilot, lambda: len(service.calls) == 2 and not app.running)
+            assert [c[1]["repo"] for c in service.calls] == ["o/r", "pallets/flask"]
+
+    _run(scenario())
+
+
+def test_a_failed_side_task_during_a_run_does_not_fail_the_run():
+    gate = threading.Event()
+
+    async def scenario():
+        app = _app(FakeService(gate=gate))
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.running)
+
+            def boom() -> None:
+                raise OSError("disk gone")
+
+            app._background(boom, lambda _r: None)
+            await pilot.pause(0.2)
+            assert app.running and not app.run_failed
+            gate.set()
+            await _until(pilot, lambda: app.report is not None)
 
     _run(scenario())

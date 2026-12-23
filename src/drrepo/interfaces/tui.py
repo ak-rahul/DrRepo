@@ -2,7 +2,7 @@
 
 A prompt at the bottom takes a repository URL (an audit) or a slash command
 (`/quick`, `/diff`, `/history`, `/export`, `/theme`, `/help`). Runs go through
-the same `AnalysisService` as the CLI and Streamlit, on a background thread that
+the same `AnalysisService` as the CLI, on a background thread that
 posts progress back to the UI. View logic lives in `tui_data.py` (pure, tested).
 
 Animated widgets (`FxWidget`) draw from `render()` and repaint without a layout
@@ -25,13 +25,16 @@ import math
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
+from rich import box
 from rich.color import Color as RichColor
 from rich.segment import Segment
 from rich.style import Style
+from rich.table import Table
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
@@ -51,11 +54,14 @@ from drrepo.config import Config
 from drrepo.interfaces import tui_data as td
 from drrepo.interfaces import tui_fx as fx
 from drrepo.interfaces import tui_px as px
+from drrepo.interfaces import ui_data as ui
 from drrepo.log import logger
 from drrepo.untrusted import one_line
 from drrepo.version import __version__
 
 if TYPE_CHECKING:
+    from rich.console import RenderableType
+
     from drrepo.report.store import ReportStore
     from drrepo.service import AnalysisService
 
@@ -64,6 +70,8 @@ StoreFactory = Callable[[Config], "ReportStore"]
 REPORTS_DIR = Path("reports")
 SESSION_REPORTS = 8  # reports kept in memory to reopen without a read
 CLEANUP_SECONDS = 20.0  # how long quitting mid-run waits for the run to clean up
+SUPPRESS_DAYS = 90  # how long a suppression added from the issue table lasts
+MAX_TABLE_ROWS = 400  # rows a text view lists before it says how many it left out
 _PALETTE_KEYS = (
     "primary",
     "secondary",
@@ -109,6 +117,24 @@ def _describe(error: BaseException) -> str:
         return one_line(str(error), 400)
     logger.error("Terminal UI job failed", exc_info=error)
     return one_line(f"{type(error).__name__}: {error}", 400)
+
+
+def json_args(value: Any) -> str:
+    """A tool call's arguments as compact `key=value` text (sanitized by the caller)."""
+    if not isinstance(value, dict):
+        return str(value or "")
+    return " ".join(f"{k}={v}" for k, v in value.items())
+
+
+def cell(value: Any, width: int = 300) -> Text:
+    """One table cell from a report value: sanitized, never parsed as markup."""
+    if isinstance(value, Text):
+        return value
+    if value is None:
+        return Text("—")
+    if isinstance(value, float):
+        return Text(f"{value:.1f}")
+    return Text(one_line(str(value), width))
 
 
 # --------------------------------------------------------------- widgets ---
@@ -553,11 +579,17 @@ class IssueTable(DataTable[Text]):
         Binding("4", "filter('low')", "Low", show=False),
         Binding("o", "open_link", "Open on GitHub"),
         Binding("e", "app.export_html", "Export HTML"),
+        Binding("f", "prompt('/find ')", "Find"),
+        Binding("s", "prompt('/suppress ')", "Suppress"),
     ]
 
     def action_filter(self, severity: str) -> None:
         app = _drrepo(self)
-        app.fill_issues(severity or None)
+        app.severity = severity or None
+        app.fill_issues()
+
+    def action_prompt(self, text: str) -> None:
+        _drrepo(self).prefill(text)
 
     def action_open_link(self) -> None:
         app = _drrepo(self)
@@ -649,6 +681,8 @@ class DrRepoApp(App[None]):
         self._session: dict[str, dict[str, Any]] = {}
         self.recent: list[str] = []
         self._issue_rows: list[td.IssueRow] = []
+        self.severity: str | None = None  # the issue table's filters
+        self.query_text = ""
         for spec in td.THEMES.values():
             self.register_theme(
                 Theme(
@@ -703,9 +737,7 @@ class DrRepoApp(App[None]):
     def on_mount(self) -> None:
         self.theme_changed_signal.subscribe(self, self._on_theme_changed)
         self.query_one("#recent", OptionList).border_title = "recent reports"
-        self.query_one(
-            "#issues", IssueTable
-        ).border_title = "issues  (0-4 filter, o open, e export)"
+        self.query_one("#issues", IssueTable).border_title = "issues"
         self.query_one("#detail", Static).border_title = "detail"
         self._topbar()
         self.query_one("#prompt", Input).focus()
@@ -721,6 +753,7 @@ class DrRepoApp(App[None]):
             ("owner/repo", "audit"),
             ("/quick", "no LLM"),
             ("/diff", "compare commits"),
+            ("/compare", "two repos"),
             ("/help", "all commands"),
             ("ctrl+t", "theme"),
         ):
@@ -801,7 +834,7 @@ class DrRepoApp(App[None]):
         for widget in self.query(FxWidget):
             widget.refresh()
         if self.report is not None:
-            self.fill_issues(None)
+            self.fill_issues()
 
     # ---------------------------------------------------------- threads ---
 
@@ -849,15 +882,18 @@ class DrRepoApp(App[None]):
         done: Callable[[Any], None],
         *,
         quiet: bool = False,
+        run: bool = False,
     ) -> threading.Thread:
-        """Run `work` on a daemon thread, then `done` on the UI thread."""
+        """Run `work` on a daemon thread, then `done` on the UI thread. A failure
+        fails the run when `run` is set; otherwise it is only reported (a failed
+        `/history` during an audit must not flatline the audit)."""
 
         def target() -> None:
             try:
                 result = work()
             except BaseException as e:
                 if not quiet:
-                    self._post(self._failed, _describe(e))
+                    self._post(self._failed if run else self._error, _describe(e))
                 return
             self._post(done, result)
 
@@ -884,8 +920,18 @@ class DrRepoApp(App[None]):
             return
         if name == "error":
             self.toast(command.error, "error")
-        elif name in ("audit", "quick", "diff"):
+        elif name in ("audit", "quick", "diff", "compare"):
             self._start_run(command)
+        elif name == "find":
+            self._find(args["query"])
+        elif name == "deps":
+            self._show_deps(vulnerable=args["vulnerable"])
+        elif name == "trace":
+            self._show_trace(args["category"])
+        elif name == "details":
+            self._show_details()
+        elif name == "suppress":
+            self._suppress(args["reason"])
         elif name == "history":
             repo = args["repo"]
             self._background(lambda: self._runs(repo), lambda runs: self._show_history(repo, runs))
@@ -908,11 +954,16 @@ class DrRepoApp(App[None]):
             self.toast("A run is in progress. Press esc to cancel it first.", "warning")
             return
         args = command.args
-        repo = args["repo"]
+        repo = args["repo"] if "repo" in args else f"{args['a']} and {args['b']}"
         self.running, self.run_failed, self.run_steps = True, False, 0
         self._run_started = time.monotonic()
         self._cancel.clear()
-        title = {"audit": "Auditing", "quick": "Quick audit of", "diff": "Comparing"}[command.name]
+        title = {
+            "audit": "Auditing",
+            "quick": "Quick audit of",
+            "diff": "Comparing",
+            "compare": "Comparing",
+        }[command.name]
         self.query_one("#run-title", Static).update(Text(f"{title} {repo}"))
         self.query_one("#heartbeat", Heartbeat).flat = False
         self.query_one("#run-log", RichLog).clear()
@@ -921,6 +972,8 @@ class DrRepoApp(App[None]):
         self._topbar()
 
         def work() -> Any:
+            if command.name == "compare":
+                return self._compare_reports(args["a"], args["b"], fresh=args["fresh"])
             service = self.service()
             if command.name == "diff":
                 return service.compare(repo, args["base"], args["head"], progress=self._progress)
@@ -936,11 +989,13 @@ class DrRepoApp(App[None]):
             self._finish_run()
             if command.name == "diff":
                 self._show_diff(result)
+            elif command.name == "compare":
+                self._show_compare(result["a"], result["b"])
             else:
                 self.open_report(result)
                 self._background(self._load_recent, self._show_recent, quiet=True)
 
-        self._run_thread = self._background(work, done)
+        self._run_thread = self._background(work, done, run=True)
 
     def wait_for_run(self, timeout: float) -> bool:
         """After quitting mid-run: give the cancelled run `timeout` seconds to stop
@@ -970,6 +1025,9 @@ class DrRepoApp(App[None]):
         self.run_steps += 1
         status.message = message
 
+    def _error(self, message: str) -> None:
+        self.toast(message, "error")
+
     def _failed(self, message: str) -> None:
         if self.running:
             self.run_failed = True
@@ -994,21 +1052,24 @@ class DrRepoApp(App[None]):
         self._session = dict(list({name: report, **self._session}.items())[:SESSION_REPORTS])
         self.recent = [name, *(r for r in self.recent if r != name)]
         self.query_one("#score", ScorePanel).show(report)
-        self.fill_issues(None)
+        self.severity, self.query_text = None, ""
+        self.fill_issues()
         self._show("report")
         total = report.get("timings", {}).get("total_seconds")
         head = td.headline(report)
         done = f"{head.name}: {head.score:.1f} (grade {head.grade})"
         self.toast(done + (f" in {total:.0f}s" if isinstance(total, int | float) else ""))
 
-    def fill_issues(self, severity: str | None) -> None:
+    def fill_issues(self) -> None:
+        """The issue table at the current severity filter and `/find` text."""
         if self.report is None:
             return
+        severity = self.severity
         p = self.palette
         table = self.query_one("#issues", IssueTable)
         table.clear(columns=True)
         table.add_columns(Text("sev"), Text("category"), Text("issue"), Text("where"))
-        self._issue_rows = td.issue_rows(self.report, severity)
+        self._issue_rows = td.issue_rows(self.report, severity, self.query_text)
         for row in self._issue_rows:
             style = p[td.SEVERITY_STYLE[row.severity]]
             table.add_row(
@@ -1019,7 +1080,9 @@ class DrRepoApp(App[None]):
                 key=str(row.index),
             )
         shown = f"{len(self._issue_rows)} {severity or 'total'}"
-        table.border_title = f"issues: {shown}  (0-4 filter, o open, e export)"
+        if self.query_text:
+            shown += f' matching "{one_line(self.query_text, 40)}"'
+        table.border_title = f"issues: {shown}  (0-4 filter, f find, s suppress, o open, e export)"
         self._show_detail(self._issue_rows[0].index if self._issue_rows else None)
 
     @on(DataTable.RowHighlighted, "#issues")
@@ -1053,25 +1116,34 @@ class DrRepoApp(App[None]):
         for heading, value in td.issue_detail(issue):
             text.append(f"{heading:<9}", f"bold {p['primary']}")
             text.append(value + "\n")
+        steps = ui.evidence_steps(issue, self.report or {})
+        if steps:  # what the agent read before it reported this
+            text.append("Read     ", f"bold {p['primary']}")
+            text.append(
+                "; ".join(
+                    one_line(f"{s.get('tool', '')} {json_args(s.get('tool_input'))}", 90)
+                    for s in steps[:4]
+                )
+                + (f"; and {len(steps) - 4} more" if len(steps) > 4 else "")
+                + "\n"
+            )
         detail.update(text, layout=False)
 
     def open_issue_link(self) -> None:
-        from drrepo.interfaces.ui_data import issue_links
-
         issue = self._current_issue()
-        links = issue_links(issue, self.report) if issue else []
+        links = ui.issue_links(issue, self.report) if issue else []
         if not links:
             self.toast("This issue has no link.", "warning")
             return
         self.open_url(links[0][1])
 
-    def _show_text(self, title: str, lines: list[Text]) -> None:
+    def _show_text(self, title: str, lines: Sequence[RenderableType]) -> None:
         log = self.query_one("#text", RichLog)
         log.clear()
-        log.border_title = title
+        log.border_title = one_line(title, 100)
+        self._show("text")  # shown first: a log that was never on screen renders 78 wide
         for line in lines:
-            log.write(line)
-        self._show("text")
+            log.write(line, expand=isinstance(line, Table))  # tables use the full width
 
     def _show_diff(self, diff: dict[str, Any]) -> None:
         p = self.palette
@@ -1111,6 +1183,325 @@ class DrRepoApp(App[None]):
                     )
                 )
         self._show_text("diff", lines)
+
+    # ------------------------------------------------------ report views ---
+
+    def prefill(self, text: str) -> None:
+        """Put `text` in the prompt and focus it, ready for the rest of a command."""
+        prompt = self.query_one("#prompt", Input)
+        prompt.value = text
+        prompt.cursor_position = len(text)
+        prompt.focus()
+
+    def _open(self) -> dict[str, Any] | None:
+        """The open report, or None after telling the user to open one."""
+        if self.report is None:
+            self.toast(
+                "Open a report first: audit a repository, or pick one from /reports.", "warning"
+            )
+        return self.report
+
+    def _table(self, columns: Sequence[str], rows: Sequence[Sequence[Any]]) -> Table:
+        """A plain table for a text view; every cell goes through `cell`."""
+        p = self.palette
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            header_style=f"bold {p['primary']}",
+            border_style=p["panel"],
+            pad_edge=False,
+        )
+        for column in columns:
+            table.add_column(Text(column), overflow="fold")
+        for row in rows[:MAX_TABLE_ROWS]:
+            table.add_row(*(cell(value) for value in row))
+        if len(rows) > MAX_TABLE_ROWS:
+            table.caption = f"{len(rows) - MAX_TABLE_ROWS} more not shown"
+        return table
+
+    def _heading(self, text: str) -> Text:
+        return Text(f"\n{text}", f"bold {self.palette['secondary']}")
+
+    def _find(self, query: str) -> None:
+        if self._open() is None:
+            return
+        self.query_text = query.strip()
+        self.fill_issues()
+        self._show("report")
+        if self._issue_rows:
+            self.query_one("#issues", IssueTable).focus()
+        else:
+            self.toast(f'No issue matches "{one_line(query, 60)}".', "warning")
+
+    def _show_deps(self, *, vulnerable: bool) -> None:
+        report = self._open()
+        if report is None:
+            return
+        p = self.palette
+        dependencies = report.get("dependencies") or []
+        runtime = sum(1 for d in dependencies if d.get("scope") == "runtime")
+        flagged = sum(1 for d in dependencies if d.get("vulnerabilities"))
+        lines: list[RenderableType] = [
+            Text(
+                f"{len(dependencies)} packages, {runtime} runtime, {flagged} with advisories",
+                f"bold {p['foreground']}",
+            )
+        ]
+        rows = ui.dependency_rows(report, vulnerable_only=vulnerable)
+        if not rows:
+            lines.append(
+                Text(
+                    "No package has a known advisory."
+                    if vulnerable and dependencies
+                    else "No exactly versioned dependencies in manifests or lockfiles.",
+                    p["foreground-muted"],
+                )
+            )
+        else:
+            lines.append(
+                self._table(
+                    ("ecosystem", "package", "version", "scope", "license", "advisories", "ids"),
+                    [
+                        [
+                            r["ecosystem"],
+                            r["package"],
+                            r["version"],
+                            r["scope"],
+                            r["license"],
+                            Text(str(r["advisories"]), f"bold {p['error']}")
+                            if r["advisories"]
+                            else Text("0", p["foreground-muted"]),
+                            r["advisory ids"],
+                        ]
+                        for r in rows
+                    ],
+                )
+            )
+        licenses = ui.license_counts(report)
+        if licenses:
+            lines.append(self._heading("Runtime licenses"))
+            lines.append(self._table(("license", "packages"), list(licenses.items())))
+        self._show_text(f"dependencies: {td.headline(report).name}", lines)
+
+    def _show_trace(self, category: str | None) -> None:
+        report = self._open()
+        if report is None:
+            return
+        p = self.palette
+        names = list(report.get("category_scores") or {})
+        if category is not None and category not in names:
+            self.toast(
+                f"No category {one_line(category, 40)}; choose from {', '.join(names)}.", "error"
+            )
+            return
+        rows = ui.trace_rows(report, category)
+        if not rows:
+            self._show_text(
+                "investigation trace",
+                [Text("No tool-calling investigation ran for this report.", p["foreground-muted"])],
+            )
+            return
+        lines: list[RenderableType] = []
+        for number, row in enumerate(rows[:MAX_TABLE_ROWS], 1):
+            head = Text(f"{number:>3} ", p["foreground-muted"])
+            head.append(td.label(row["category"]) + " · ", p["secondary"])
+            head.append(one_line(row["tool"], 60), f"bold {p['foreground']}")
+            head.append("  " + one_line(row["input"], 200), p["accent"])
+            lines.append(head)
+            lines.append(Text("    " + one_line(row["observation"], 400), p["foreground-muted"]))
+        if len(rows) > MAX_TABLE_ROWS:
+            lines.append(Text(f"{len(rows) - MAX_TABLE_ROWS} more not shown", p["warning"]))
+        self._show_text(f"investigation trace: {td.headline(report).name}", lines)
+
+    def _show_details(self) -> None:
+        report = self._open()
+        if report is None:
+            return
+        p = self.palette
+        lines: list[RenderableType] = []
+        plan = report.get("investigation_plan") or {}
+        if plan:
+            lines.append(self._heading("Lead Investigator's plan"))
+            lines.append(
+                self._table(
+                    ("category", "depth", "rationale"),
+                    [
+                        [td.label(n), (s or {}).get("depth"), (s or {}).get("rationale")]
+                        for n, s in plan.items()
+                    ],
+                )
+            )
+        usage = report.get("llm_usage") or {}
+        if usage:
+            lines.append(self._heading("LLM usage"))
+            lines.append(
+                Text(f"{usage.get('used_tokens', 0):,} of {usage.get('max_tokens', 0):,} tokens")
+            )
+            rows = ui.usage_rows(report)
+            if rows:
+                lines.append(
+                    self._table(
+                        ("step", "tokens", "share"),
+                        [[r["step"], f"{r['tokens']:,}", r["share"]] for r in rows],
+                    )
+                )
+        tables = ui.provenance_rows(report)
+        if tables["models"]:
+            lines.append(self._heading("Models"))
+            lines.append(
+                self._table(
+                    ("role", "provider", "model"), [list(r.values()) for r in tables["models"]]
+                )
+            )
+        if tables["tools"]:
+            lines.append(self._heading("Scanner versions"))
+            lines.append(
+                self._table(("tool", "version"), [list(r.values()) for r in tables["tools"]])
+            )
+        collectors = report.get("collector_status") or {}
+        if collectors:
+            lines.append(self._heading("Collectors"))
+            lines.append(
+                self._table(
+                    ("collector", "status", "detail"),
+                    [
+                        [name, (s or {}).get("status"), (s or {}).get("detail") or ""]
+                        for name, s in collectors.items()
+                    ],
+                )
+            )
+        suppressed = ui.suppressed_rows(report)
+        if suppressed:
+            lines.append(self._heading("Suppressed findings"))
+            lines.append(
+                self._table(
+                    ("severity", "issue", "rule", "reason", "origin", "expires"),
+                    [
+                        [
+                            r["severity"],
+                            r["issue"],
+                            r["rule"],
+                            r["reason"],
+                            r["origin"],
+                            r["expires"],
+                        ]
+                        for r in suppressed
+                    ],
+                )
+            )
+        if not lines:
+            lines.append(Text("This report carries no run details.", p["foreground-muted"]))
+        self._show_text(f"details: {td.headline(report).name}", lines)
+
+    def _suppress(self, reason: str) -> None:
+        from drrepo.report.suppressions import REPOSITORY_FILE, append_suppression
+
+        if self._open() is None:
+            return
+        issue = self._current_issue()
+        if issue is None:
+            self.toast("Select an issue in the table first.", "warning")
+            return
+        configured = bool(self.config.suppressions_file)
+        path = Path(self.config.suppressions_file or REPOSITORY_FILE)
+        expires = datetime.now(UTC).date() + timedelta(days=SUPPRESS_DAYS)
+
+        def work() -> None:
+            append_suppression(path, issue, reason=reason, expires=expires)
+
+        def done(_result: None) -> None:
+            note = (
+                "It applies from the next audit."
+                if configured
+                else f"Set SUPPRESSIONS_FILE={path} to apply it to later audits."
+            )
+            self.toast(f"Suppressed until {expires} in {path}. {note}")
+
+        self._background(work, done)
+
+    def _latest(self, repo: str) -> dict[str, Any] | None:
+        """This session's report of `repo`, else the store's latest."""
+        from drrepo.models import RepoRef
+
+        if repo in self._session:
+            return self._session[repo]
+        found: dict[str, Any] | None = self.store().latest_report(RepoRef.parse(repo).html_url)
+        return found
+
+    def _compare_reports(self, a: str, b: str, *, fresh: bool) -> dict[str, dict[str, Any]]:
+        """Both repositories' reports: the latest ones unless `fresh`, else new audits."""
+        reports = []
+        for tag, repo in (("A", a), ("B", b)):
+            report = None if fresh else self._latest(repo)
+            if report is None:
+
+                def tagged(message: str, tag: str = tag) -> None:
+                    self._progress(f"[{tag}] {message}")
+
+                report = self.service().analyze(repo, progress=tagged)
+            else:
+                self._progress(f"[{tag}] Reused the latest report of {repo}")
+            reports.append(report)
+        return {"a": reports[0], "b": reports[1]}
+
+    def _show_compare(self, a: dict[str, Any], b: dict[str, Any]) -> None:
+        p = self.palette
+        name_a, name_b = ui.repo_names(a, b)
+
+        def score(value: Any) -> Text:
+            if not isinstance(value, int | float):
+                return Text("—", p["foreground-muted"])
+            return Text(f"{value:.1f}", p[td.score_style(float(value))])
+
+        def change(value: Any) -> Text:
+            if not isinstance(value, int | float) or value == 0:
+                return Text("0.0" if value == 0 else "—", p["foreground-muted"])
+            return Text(f"{value:+.1f}", p["success"] if value > 0 else p["error"])
+
+        lines: list[RenderableType] = [
+            self._table(
+                ("category", name_a, name_b, "B − A"),
+                [
+                    [
+                        r["category"],
+                        score(r[name_a]),
+                        score(r[name_b]),
+                        change(r["difference (B − A)"]),
+                    ]
+                    for r in ui.repo_compare_rows(a, b)
+                ],
+            ),
+            self._heading("Issues"),
+            self._table(
+                ("severity", name_a, name_b),
+                [[r["severity"], r[name_a], r[name_b]] for r in ui.issue_count_rows(a, b)],
+            ),
+        ]
+        overlap = ui.dependency_overlap(a, b)
+        lines.append(self._heading("Shared dependencies"))
+        lines.append(
+            Text(
+                f"{len(overlap['shared'])} shared, {overlap['only_a']} only in {one_line(name_a, 60)},"
+                f" {overlap['only_b']} only in {one_line(name_b, 60)}",
+                p["foreground-muted"],
+            )
+        )
+        if overlap["shared"]:
+            lines.append(
+                self._table(
+                    ("ecosystem", "package", name_a, name_b, "advisories"),
+                    [list(r.values()) for r in overlap["shared"]],
+                )
+            )
+        shared_rules = ui.rule_overlap(a, b)
+        if shared_rules:
+            lines.append(self._heading("Rules that fire in both"))
+            lines.append(
+                self._table(
+                    ("rule", "severity", name_a, name_b),
+                    [[r["rule"], r["severity"], r[name_a], r[name_b]] for r in shared_rules],
+                )
+            )
+        self._show_text(f"compare: {name_a} vs {name_b}", lines)
 
     def _runs(self, repo: str) -> list[dict[str, Any]]:
         from drrepo.models import RepoRef
@@ -1226,6 +1617,7 @@ class DrRepoApp(App[None]):
             ("tab", "move between the prompt and the issue table"),
             ("0-4", "issue table: all, critical, high, medium, low"),
             ("o / e", "issue table: open on GitHub / export HTML"),
+            ("f / s", "issue table: find text / suppress the selected issue"),
             ("esc", "cancel a run (at its next step), or back to the prompt"),
             ("ctrl+t", "next theme"),
             ("ctrl+l", "start screen"),

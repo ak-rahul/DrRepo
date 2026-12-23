@@ -32,7 +32,6 @@ dependencies = [
     "httpx>=0.28.1,<1",
     "pydantic>=2.13,<3",
     "python-dotenv>=1.2.2,<2",
-    "streamlit>=1.58,<2",
     # Scanners invoked as subprocesses by the collectors. Shipped as wheels with
     # bundled binaries, so `uv sync` is all a host needs (plus `git`).
     # semgrep is deliberately NOT listed: it hard-pins mcp/opentelemetry/wcmatch
@@ -119,6 +118,9 @@ fmt = { cmd = "ruff format src tests examples scripts", help = "format" }
 types = { cmd = "mypy src examples scripts", help = "type-check (strict)" }
 fix = { sequence = ["fmt", { cmd = "ruff check --fix src tests examples scripts" }], help = "format and auto-fix" }
 check = { cmd = "pre-commit run --all-files", help = "everything CI's lint job runs" }
+# `uv tool install` ignores uv.lock: pin the tool to the tested versions with a constraints file.
+pins = { cmd = "uv export --frozen --no-dev --all-extras --no-emit-project --no-hashes --quiet -o build/drrepo-pins.txt", help = "write uv.lock's runtime versions to build/drrepo-pins.txt" }
+install = { sequence = ["pins", { cmd = "uv tool install --editable . --reinstall -c build/drrepo-pins.txt" }], help = "install the global `drrepo` at uv.lock's versions (close any running drrepo first)" }
 
 [tool.ruff]
 line-length = 100
@@ -185,8 +187,6 @@ markers = [
 ]
 
 [tool.coverage.run]
-# By path, not package: AppTest runs streamlit_app.py as __main__, which a
-# package-based source (--cov=drrepo) never matches.
 source = ["src/drrepo"]
 
 [tool.coverage.report]
