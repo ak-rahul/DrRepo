@@ -33,7 +33,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, Field
 
 from drrepo.agents.llm import (
@@ -614,6 +613,8 @@ def investigate(
             {"messages": [{"role": "user", "content": prompt}]},
             config={"recursion_limit": recursion_limit},
         )
+
+    from langgraph.errors import GraphRecursionError
 
     try:
         result = _run_with_timeout(_invoke, timeout_seconds, progress.cancel)

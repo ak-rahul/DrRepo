@@ -89,12 +89,11 @@ These decisions shape the trade-offs everywhere else. Each says when it is worth
 **Known gaps** (deliberately left, each small on its own):
 - Duplicate detection compares normalized lines, so a copy with renamed identifiers isn't found (no token-based clone detection).
 - deps.dev has no archived-repository flag, so an archived upstream package isn't detected; that needs a GitHub API call per package.
-- `diff --deep` clones and scans the head commit again instead of reusing its first pass.
-- There is no Postgres store, and the OSV/deps.dev lookup cache lives in memory per process.
+- `diff --deep` clones and scans the head commit again instead of reusing its first pass (the base and head passes run side by side, and the deep pass is pinned to the commit the first one saw).
+- There is no Postgres store. The OSV/deps.dev lookup cache is shared in memory within a process and kept in `reports/dependency_cache.json` between processes (last writer wins: two processes saving at once can drop each other's new answers, which only costs a lookup).
 - Clones go to the ordinary temporary directory, not a size-limited filesystem; `prlimit`'s file-size cap bounds single files only.
 - Collectors run on threads, so the pure-Python scans (injection, secrets, layout, docs, complexity) share one core; on fastapi recon takes about 40 s, against about 20 s for the same scans run one at a time. Processes would need picklable collectors and a second start-up per run.
 - Container isolation (`SCANNER_ISOLATION=container`) is tested against mocks and the offline `doctor` smoke test, not yet against a live Docker daemon in CI.
-- semgrep honors a `.semgrepignore` in the analyzed repository, so a repository can exclude its own files from semgrep (bandit and the secret scanner still see them). The only flags that turn it off (`--x-ignore-semgrepignore-files`) are marked internal and may disappear, and an unknown flag would make semgrep fail.
 
 ## Stage 1: recon (`recon/`)
 
@@ -176,7 +175,7 @@ The breaker wraps the retry loop. Investigators follow the same layering per mod
 
 **The analyzed code is never executed.** Nothing from the clone is installed, built, imported or run. ruff, bandit and semgrep only parse source.
 
-**The analyzed repository can't configure its scanners.** ruff runs `--isolated`; bandit gets `--ini` with an empty file, because it otherwise loads any `.bandit` file in the tree (one with `tests: B105` hid every other finding, and two of them made bandit fail); zizmor runs `--no-config --no-ignores`; hadolint runs from a neutral folder with `--disable-ignore-pragma`. Inline `# nosec` and `# nosemgrep` comments are the repository's own suppressions, so bandit runs `--ignore-nosec` and semgrep `--disable-nosem` unless `TRUST_REPO_SUPPRESSIONS` is on, like the repository's `.drrepo.toml`. Exception: semgrep still honors a `.semgrepignore` (see Known gaps). Manifests are parsed as text. Scanners run in their own process group (`recon/limits.run_capped`), and a timeout kills the whole tree, so a child such as `semgrep-core` can't outlive it.
+**The analyzed repository can't configure its scanners.** ruff runs `--isolated`; bandit gets `--ini` with an empty file, because it otherwise loads any `.bandit` file in the tree (one with `tests: B105` hid every other finding, and two of them made bandit fail); zizmor runs `--no-config --no-ignores`; hadolint runs from a neutral folder with `--disable-ignore-pragma`. Inline `# nosec` and `# nosemgrep` comments are the repository's own suppressions, so bandit runs `--ignore-nosec` and semgrep `--disable-nosem` unless `TRUST_REPO_SUPPRESSIONS` is on, like the repository's `.drrepo.toml`. semgrep reads `.semgrepignore` files from the tree it scans and has no supported flag to stop, so DrRepo deletes them from its temporary clone before recon (`clone.remove_scanner_ignore_files`), unless `TRUST_REPO_SUPPRESSIONS`. Manifests are parsed as text. Scanners run in their own process group (`recon/limits.run_capped`), and a timeout kills the whole tree, so a child such as `semgrep-core` can't outlive it.
 
 **Hardened clone** (`recon/clone.py`):
 

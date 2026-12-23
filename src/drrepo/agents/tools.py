@@ -21,13 +21,12 @@ import fnmatch
 import functools
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import httpx
 import regex
-from github import GithubException
-from langchain_core.tools import tool
 
 from drrepo.agents.symbols import NAME_RE, Symbol, SymbolIndex
 from drrepo.config import Config
@@ -54,6 +53,18 @@ MAX_GLOB_LENGTH = 200
 MAX_SEARCH_LINE_CHARS = 2000
 SEARCH_LINE_TIMEOUT_SECONDS = 0.05
 SEARCH_TIME_BUDGET_SECONDS = 15.0
+
+
+def tool(func: Callable[..., str]) -> Any:
+    """LangChain's `@tool`, imported on first use.
+
+    LangChain takes seconds to import, and grounding and the critic import this
+    module for its path checks: a module-level import would put that on every
+    start of the CLI and terminal UI, and on runs that never build a tool.
+    """
+    from langchain_core.tools import tool as langchain_tool
+
+    return langchain_tool(func)
 
 
 class PathEscapesSandboxError(ValueError):
@@ -408,6 +419,8 @@ def make_git_history_tools(
     repo_full_name: str, config: Config, commit_sha: str | None = None
 ) -> list[Any]:
     """History as of `commit_sha` (the analyzed commit) when known, else the default branch."""
+    from github import GithubException
+
     lock = threading.Lock()
     state: dict[str, Any] = {}
 

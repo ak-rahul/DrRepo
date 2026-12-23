@@ -4,7 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-24
+
 ### Security
+- A repository's `.semgrepignore` files no longer hide its code from semgrep: DrRepo deletes them from its temporary clone before recon (semgrep has no supported flag to ignore them), unless `TRUST_REPO_SUPPRESSIONS`. The injection scan still reports them.
 - `drrepo org <owner>` now refuses anything that isn't a GitHub login. The owner went unchecked into the GitHub API path (with the token) and into the leaderboard's file names, so `../x` reached other API paths and wrote outside the output folder.
 - A clone is stopped as soon as it grows past `CLONE_MAX_SIZE_MB`, instead of being downloaded in full and then deleted, and a timed-out clone now kills git's whole process tree (`git-remote-https` and `index-pack` kept downloading after `git` itself was killed).
 - `orjson` (PYSEC-2026-4403 to 4406) is gone from the lockfile: `langsmith` and `langgraph-sdk` moved to Trail of Bits' maintained fork `meteorjson`. With the Streamlit UI gone (and pillow with it), the dependency audit ignores no advisory.
@@ -28,6 +31,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - Dependency audits cover Go (`go.mod`), Rust (`Cargo.lock`, or `Cargo.toml` without one), Ruby (`Gemfile.lock`), PHP (`composer.lock`) and two more Python lockfiles (`pdm.lock`, `Pipfile.lock`). `Cargo.lock` runtime and dev crates are split by the workspace's `Cargo.toml` files, and Go and Rust imports count as evidence like Python and npm ones. deps.dev license and maintenance lookups now include Go and Rust.
 
 ### Changed
+- Starting DrRepo is faster: LangChain, LangGraph and PyGithub load only when a run builds an LLM tool or calls the GitHub API, so importing the analysis service takes about 1 s instead of about 4 s, and `drrepo quick` never loads LangChain.
+- OSV and deps.dev answers are also kept in `reports/dependency_cache.json` (`PERSIST_DEPENDENCY_CACHE`, on by default), so separate `drrepo` runs within `DEPENDENCY_CACHE_TTL_SECONDS` skip lookups an earlier run made. A malformed, oversized or expired entry is ignored, and a failed write only logs a warning.
+- `drrepo diff` (and `/diff`) audits the base and head commits side by side instead of one after the other.
 - The pipeline no longer runs on a LangGraph graph. `Workflow` runs the collectors on a thread pool, each as soon as the collectors in its `after` have finished, then the planner, the five categories in parallel and the synthesizer, as plain method calls. Building a `Workflow` checks the collector order (unknown names, duplicates, cycles) instead of failing mid-run. Reports are unchanged.
 - Reports have a `timings` block (schema 1.3): total, clone and planner seconds, and each collector's and category's wall time. The CLI summary prints the total and the slowest stages.
 - Recon is about 2.4 times faster on a mid-sized repository (fastapi: 98 s to 41 s, same findings). The injection and secret scans find candidate lines in one pass per file and check only those; provider key patterns run only on files containing their prefix; case-insensitive patterns skip most positions with a lookahead; and paths from the file walk are made repo-relative without a filesystem call per file.
@@ -37,6 +43,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Text addressed to AI reviewers is `low` instead of `medium` when the phrase is quoted on its own (`"ignore previous instructions"`), as documentation and changelogs quote examples.
 
 ### Fixed
+- `drrepo diff --deep` without a head ref analyzed the branch tip again for its deep pass, so a push between the passes compared a different commit. The deep pass now uses the commit the first head pass saw.
 - Dependencies scored 100 on repositories whose dependency files DrRepo can't read (spf13/cobra's `go.mod` before this release; `yarn.lock`, `pnpm-lock.yaml`, Maven and Gradle still): "no supported manifests" read as a clean bill. With nothing checked, such a category is now unassessed and excluded from the overall score; when other files were checked, it notes what wasn't audited.
 - A private, misspelled or deleted repository produced a full report scoring 0.0 (grade F), exited 0 and entered score history and `org` leaderboards. A run that can assess no category is now an error: the CLI exits 1 with the clone's and GitHub's reasons, `org` and API jobs count it as failed, and nothing is recorded.
 - `find_files` and `search_code`'s `glob` filter: `**/` now also matches no directory, as in shell globstar, so `**/*.toml` finds a root-level `pyproject.toml` and `src/**/*.py` finds `src/a.py`. Before, the glob models use most silently missed every root-level file.

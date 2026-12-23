@@ -31,7 +31,10 @@ it informs triage and never changes a severity.
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import re
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -67,6 +70,30 @@ MAX_MAINTENANCE_LOOKUPS = 30
 # --------------------------------------------------------------- cache ---
 
 _MISSING = object()
+CACHE_FILE_VERSION = 1
+MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
+
+
+def _is_str_tuple(key: Any, size: int) -> bool:
+    return isinstance(key, tuple) and len(key) == size and all(isinstance(k, str) for k in key)
+
+
+def _optional_dict(value: Any) -> bool:
+    return value is None or isinstance(value, dict)
+
+
+# What each kind may hold, checked when a cache file is read: the file sits in
+# `reports/` and is only as trusted as that folder, so a malformed entry is
+# dropped rather than handed to the code that reads answers.
+_KINDS: dict[str, tuple[Any, Any]] = {
+    "osv": (
+        lambda k: _is_str_tuple(k, 3),
+        lambda v: isinstance(v, list) and all(isinstance(i, str) for i in v),
+    ),
+    "vuln": (lambda k: isinstance(k, str), lambda v: isinstance(v, dict)),
+    "version": (lambda k: _is_str_tuple(k, 3), _optional_dict),
+    "package": (lambda k: _is_str_tuple(k, 2), _optional_dict),
+}
 
 
 class _Entries:
@@ -87,14 +114,42 @@ class _Entries:
             return _MISSING
         return value
 
-    def set(self, key: Any, value: Any) -> None:
-        self._data[key] = (time.monotonic(), value)
+    def set(self, key: Any, value: Any, stored: float | None = None) -> None:
+        self._data[key] = (time.monotonic() if stored is None else stored, value)
         self._data.move_to_end(key)
         while self._cap is not None and len(self._data) > self._cap:
             self._data.popitem(last=False)
 
     def __len__(self) -> int:
         return len(self._data)
+
+    def dump(self) -> list[list[Any]]:
+        """Unexpired entries, oldest first, as `[key, wall-clock time stored, value]`."""
+        now, wall = time.monotonic(), time.time()
+        return [
+            [list(key) if isinstance(key, tuple) else key, wall - (now - stored), value]
+            for key, (stored, value) in self._data.items()
+            if self._ttl is None or now - stored <= self._ttl
+        ]
+
+    def restore(self, rows: Any, key_ok: Any, value_ok: Any) -> int:
+        """Add `dump()` rows that are well formed and unexpired; returns how many."""
+        if not isinstance(rows, list):
+            return 0
+        now, wall, added = time.monotonic(), time.time(), 0
+        for row in rows:
+            if not (isinstance(row, list) and len(row) == 3):
+                continue
+            raw, when, value = row
+            key = tuple(raw) if isinstance(raw, list) else raw
+            if not (isinstance(when, int | float) and key_ok(key) and value_ok(value)):
+                continue
+            age = wall - when
+            if age < 0 or (self._ttl is not None and age > self._ttl):
+                continue  # expired, or stamped in the future
+            self.set(key, value, stored=now - age)
+            added += 1
+        return added
 
 
 class DependencyLookupCache:
@@ -115,6 +170,61 @@ class DependencyLookupCache:
         self._version = _Entries(ttl_seconds, max_entries)
         self._package = _Entries(ttl_seconds, max_entries)
         self._lock = threading.Lock()
+        self._writes = 0  # answers stored since the cache was created or last saved
+
+    def _kinds(self) -> dict[str, _Entries]:
+        return {
+            "osv": self._osv,
+            "vuln": self._vuln,
+            "version": self._version,
+            "package": self._package,
+        }
+
+    @property
+    def changed(self) -> bool:
+        """Whether an answer was stored since the cache was created or last saved."""
+        with self._lock:
+            return self._writes > 0
+
+    def save(self, path: Path) -> None:
+        """Write the unexpired answers to `path` atomically (a temp file renamed
+        into place), so separate CLI runs within the TTL share lookups."""
+        with self._lock:
+            document = {
+                "format": CACHE_FILE_VERSION,
+                **{kind: entries.dump() for kind, entries in self._kinds().items()},
+            }
+            self._writes = 0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(document, f, separators=(",", ":"), allow_nan=False)
+            Path(tmp).replace(path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                Path(tmp).unlink()
+            raise
+
+    def load(self, path: Path) -> int:
+        """Add the answers `save` wrote to `path`; returns how many were kept.
+
+        A missing, oversized, unreadable or malformed file adds nothing, and
+        malformed or expired entries are skipped: a cache must never fail a run.
+        """
+        try:
+            if path.is_symlink() or path.stat().st_size > MAX_CACHE_FILE_BYTES:
+                return 0
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(document, dict) or document.get("format") != CACHE_FILE_VERSION:
+            return 0
+        with self._lock:
+            return sum(
+                entries.restore(document.get(kind), *_KINDS[kind])
+                for kind, entries in self._kinds().items()
+            )
 
     def get_osv(self, key: Package) -> list[str] | None:
         """Cached vulnerability ids for `key`, or None on a miss."""
@@ -125,6 +235,7 @@ class DependencyLookupCache:
     def set_osv(self, key: Package, vuln_ids: list[str]) -> None:
         with self._lock:
             self._osv.set(key, list(vuln_ids))
+            self._writes += 1
 
     def get_vuln(self, vuln_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -134,6 +245,7 @@ class DependencyLookupCache:
     def set_vuln(self, vuln_id: str, record: dict[str, Any]) -> None:
         with self._lock:
             self._vuln.set(vuln_id, record)
+            self._writes += 1
 
     def get_version_meta(self, key: Package) -> tuple[bool, dict[str, Any] | None]:
         """`(was_cached, metadata)`; a cached None (not covered) is distinct from a miss."""
@@ -144,6 +256,7 @@ class DependencyLookupCache:
     def set_version_meta(self, key: Package, meta: dict[str, Any] | None) -> None:
         with self._lock:
             self._version.set(key, meta)
+            self._writes += 1
 
     def get_package_meta(self, key: tuple[str, str]) -> tuple[bool, dict[str, Any] | None]:
         with self._lock:
@@ -153,6 +266,7 @@ class DependencyLookupCache:
     def set_package_meta(self, key: tuple[str, str], meta: dict[str, Any] | None) -> None:
         with self._lock:
             self._package.set(key, meta)
+            self._writes += 1
 
     def stats(self) -> dict[str, int]:
         with self._lock:

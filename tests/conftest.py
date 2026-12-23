@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,17 @@ def _block_http(monkeypatch: pytest.MonkeyPatch, attempts: list[str]) -> None:
         )
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def _dependency_cache_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """An `AnalysisService` keeps dependency lookups in `reports/`: a unit test must
+    neither read the developer's cache nor write one into the checkout."""
+    import drrepo.service
+
+    # Created only when a test saves one (save() makes the folder).
+    path = tmp_path_factory.getbasetemp() / f"dependency-cache-{uuid.uuid4().hex}" / "cache.json"
+    monkeypatch.setattr(drrepo.service, "dependency_cache_path", lambda _config: path)
 
 
 @pytest.fixture(autouse=True)

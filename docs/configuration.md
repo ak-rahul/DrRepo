@@ -92,7 +92,8 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `LLM_DAILY_TOKEN_LIMIT` | `0` (`200000` on Groq) | tokens all runs on this machine may use in any 24 hours, per provider (`0` = no limit). Usage is kept in `llm_usage.json` next to the store. A run's budget shrinks to what is left, and runs in progress in the same process hold theirs, so parallel runs (`drrepo org`, API workers) share the limit; with less than one summary's worth left the run is deterministic. Needs `ENABLE_LLM_BUDGET_TRACKING`. `drrepo doctor` shows the last 24 hours' usage |
 | `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION` | `12000` (`30000` on Groq) | expected cost of one deep investigation (a lite one costs half) until score history has measurements; measured estimates stay within ¼× and 4× of this |
 | `ESTIMATED_TOKENS_PER_SUMMARY` | `1500` | expected cost of one summary, rubric, planner or critic call; the planner sets these aside before sizing investigations, so a tight budget still leaves room for every category's summary |
-| `ENABLE_DEPENDENCY_LOOKUP_CACHE` | `true` | in-memory, per process |
+| `ENABLE_DEPENDENCY_LOOKUP_CACHE` | `true` | OSV and deps.dev answers, shared by every run in one process |
+| `PERSIST_DEPENDENCY_CACHE` | `true` | also keep unexpired answers in `dependency_cache.json` beside the score history, so separate `drrepo` runs within `DEPENDENCY_CACHE_TTL_SECONDS` skip lookups already made. Delete the file to clear it |
 | `DEPENDENCY_CACHE_TTL_SECONDS` | `3600` | a cached OSV/deps.dev answer is looked up again after this; failed lookups are never cached |
 | `DEPENDENCY_CACHE_MAX_ENTRIES` | `20000` | per kind of lookup; the oldest entries are dropped first |
 | `ENABLE_SCORE_HISTORY` | `true` | records each run so the next one shows deltas |

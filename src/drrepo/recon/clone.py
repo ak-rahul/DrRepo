@@ -21,6 +21,7 @@ opt-in history scan of N commits (`clone_depth`).
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -180,6 +181,30 @@ def _cloned(
     return ClonedRepo(path=dest, repo_url=repo.html_url), CollectorResult(
         name=NAME, status=CollectorStatus.OK, data=data
     )
+
+
+# Files a scanner reads from the tree it scans to skip paths, which no command
+# line flag reliably turns off (semgrep's only one is internal).
+SCANNER_IGNORE_FILES = frozenset({".semgrepignore"})
+
+
+def remove_scanner_ignore_files(root: Path) -> list[str]:
+    """Delete the scanner ignore files in DrRepo's own clone; returns their paths.
+
+    A repository's `.semgrepignore` would let it exclude its own files from
+    semgrep. Removing them from the temporary clone (never anything outside it)
+    leaves semgrep its built-in ignore list, the same for every repository.
+    """
+    removed: list[str] = []
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+            if name in SCANNER_IGNORE_FILES:
+                path = Path(folder) / name
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+                    removed.append(path.relative_to(root).as_posix())
+    return sorted(removed)
 
 
 def clone_repo(

@@ -3,6 +3,7 @@ import time
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 
 from drrepo.config import Config
 from drrepo.recon.dependencies import (
@@ -312,6 +313,68 @@ class TestCache:
             "version_entries": 0,
             "package_entries": 0,
         }
+
+    def test_a_saved_cache_is_read_back_by_a_new_one(self, tmp_path):
+        path = tmp_path / "cache.json"
+        cache = DependencyLookupCache(ttl_seconds=3600)
+        assert not cache.changed
+        cache.set_osv(("PyPI", "jinja2", "2.0"), ["GHSA-1"])
+        cache.set_vuln("GHSA-1", {"id": "GHSA-1"})
+        cache.set_version_meta(("npm", "nope", "1.0.0"), None)  # "not covered" survives too
+        cache.set_package_meta(("npm", "left-pad"), {"latest": "1.3.0"})
+        assert cache.changed
+        cache.save(path)
+        assert not cache.changed
+
+        again = DependencyLookupCache(ttl_seconds=3600)
+        assert again.load(path) == 4
+        assert again.get_osv(("PyPI", "jinja2", "2.0")) == ["GHSA-1"]
+        assert again.get_vuln("GHSA-1") == {"id": "GHSA-1"}
+        assert again.get_version_meta(("npm", "nope", "1.0.0")) == (True, None)
+        assert again.get_package_meta(("npm", "left-pad")) == (True, {"latest": "1.3.0"})
+        assert not again.changed  # loading is not a new answer to save
+
+    def test_expired_and_malformed_saved_entries_are_skipped(self, tmp_path):
+        path = tmp_path / "cache.json"
+        now = time.time()
+        path.write_text(
+            json.dumps(
+                {
+                    "format": 1,
+                    "osv": [
+                        [["PyPI", "old", "1"], now - 7200, ["GHSA-old"]],  # past the TTL
+                        [["PyPI", "future", "1"], now + 60, []],  # stamped in the future
+                        [["PyPI", "bad"], now, []],  # wrong key shape
+                        [["PyPI", "ids", "1"], now, [1, 2]],  # ids must be strings
+                        "junk",
+                        [["PyPI", "ok", "1"], now - 10, ["GHSA-2"]],
+                    ],
+                    "vuln": {"not": "a list"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache = DependencyLookupCache(ttl_seconds=3600)
+        assert cache.load(path) == 1
+        assert cache.get_osv(("PyPI", "ok", "1")) == ["GHSA-2"]
+        assert cache.get_osv(("PyPI", "old", "1")) is None
+
+    @pytest.mark.parametrize("content", ["{not json", "[]", '{"format": 99, "osv": []}', ""])
+    def test_an_unreadable_cache_file_adds_nothing(self, tmp_path, content):
+        path = tmp_path / "cache.json"
+        path.write_text(content, encoding="utf-8")
+        assert DependencyLookupCache().load(path) == 0
+        assert DependencyLookupCache().load(tmp_path / "missing.json") == 0
+
+    def test_an_oversized_cache_file_is_not_read(self, tmp_path, monkeypatch):
+        import drrepo.recon.dependencies as deps
+
+        cache = DependencyLookupCache()
+        cache.set_vuln("GHSA-1", {"id": "GHSA-1"})
+        path = tmp_path / "cache.json"
+        cache.save(path)
+        monkeypatch.setattr(deps, "MAX_CACHE_FILE_BYTES", 10)
+        assert DependencyLookupCache().load(path) == 0
 
 
 NOW = datetime(2026, 11, 28, tzinfo=UTC)

@@ -137,9 +137,16 @@ def _scored(security, issues=(), depth="shallow"):
 
 def test_compare_runs_both_commits_and_goes_deep_only_where_worse(tmp_path):
     new_issue = dict(REPORT["issues"][0], title="New", rule_id="B999")
-    runs = iter([_scored(80), _scored(60, [new_issue]), _scored(55, [new_issue], depth="deep")])
+
+    def run(repo, ctx, description, ref):
+        if ref == "main":
+            return _scored(80)
+        if ctx.config.enable_deep_investigation:
+            return _scored(55, [new_issue], depth="deep")
+        return _scored(60, [new_issue])
+
     workflow = MagicMock()
-    workflow.run.side_effect = lambda *_a: next(runs)
+    workflow.run.side_effect = run
     service = AnalysisService(
         Config(),
         llm_client=MagicMock(),
@@ -148,8 +155,10 @@ def test_compare_runs_both_commits_and_goes_deep_only_where_worse(tmp_path):
     )
     diff = service.compare("https://github.com/octo/demo", "main", "b" * 40, deep=True)
 
-    (_, base_ctx, _, base_ref), (_, head_ctx, _, head_ref), (_, deep_ctx, _, deep_ref) = (
-        c.args for c in workflow.run.call_args_list
+    first, second, (_, deep_ctx, _, deep_ref) = (c.args for c in workflow.run.call_args_list)
+    # The base and head passes run side by side, so either may be recorded first.
+    (_, base_ctx, _, base_ref), (_, head_ctx, _, head_ref) = sorted(
+        (first, second), key=lambda args: args[3] != "main"
     )
     assert (base_ref, head_ref, deep_ref) == ("main", "b" * 40, "b" * 40)
     assert not base_ctx.config.enable_deep_investigation
@@ -180,6 +189,31 @@ def test_compare_skips_the_deep_run_when_nothing_got_worse(tmp_path):
         service.compare("https://github.com/octo/demo", "--upload-pack=x")
 
 
+def test_compare_goes_deep_on_the_commit_the_first_pass_saw(tmp_path):
+    """Without a head ref, the branch can move between the passes: the deep pass
+    must analyze the commit the head report describes, not the branch's new tip."""
+    sha = "c" * 40
+
+    def run(repo, ctx, description, ref):
+        if ref == "main":
+            return _scored(80)
+        report = _scored(60, depth="deep" if ctx.config.enable_deep_investigation else "shallow")
+        report["repository"] = {**REPORT["repository"], "commit_sha": sha}
+        return report
+
+    workflow = MagicMock()
+    workflow.run.side_effect = run
+    service = AnalysisService(
+        Config(),
+        llm_client=MagicMock(),
+        workflow=workflow,
+        store=JsonFileStore(tmp_path / "h.json"),
+    )
+    service.compare("https://github.com/octo/demo", "main", deep=True)
+    refs = [c.args[3] for c in workflow.run.call_args_list]
+    assert sorted(refs[:2], key=str) == sorted(["main", None], key=str) and refs[2] == sha
+
+
 @pytest.mark.parametrize("failed_side", ["base", "head"])
 def test_compare_refuses_to_diff_a_commit_that_was_not_cloned(tmp_path, failed_side):
     """Otherwise every finding of the other side reads as fixed or new, and gates lie."""
@@ -187,9 +221,10 @@ def test_compare_refuses_to_diff_a_commit_that_was_not_cloned(tmp_path, failed_s
         _scored(30),
         collector_status={"repo_clone": {"status": "error", "detail": "clone timed out"}},
     )
-    reports = [failed, _scored(80)] if failed_side == "base" else [_scored(80), failed]
     workflow = MagicMock()
-    workflow.run.side_effect = reports
+    workflow.run.side_effect = lambda _r, _c, _d, ref: (
+        failed if (ref == "main") == (failed_side == "base") else _scored(80)
+    )
     service = AnalysisService(Config(), workflow=workflow, store=JsonFileStore(tmp_path / "h.json"))
     with pytest.raises(CloneFailedError, match=f"{failed_side} commit .*clone timed out"):
         service.compare("https://github.com/octo/demo", "main", "b" * 40)
@@ -242,3 +277,40 @@ def test_report_slug_keeps_writes_in_the_output_directory():
     assert "/" not in report_slug({"full_name": "../../etc/passwd"})
     assert "\\" not in report_slug({"full_name": "..\\..\\x"})
     assert report_slug({"name": ".."}) == "repository"
+
+
+def test_dependency_lookups_are_saved_for_the_next_process(tmp_path, monkeypatch):
+    import drrepo.service
+
+    path = tmp_path / "dependency_cache.json"
+    monkeypatch.setattr(drrepo.service, "dependency_cache_path", lambda _config: path)
+
+    def run(repo, ctx, description, ref):
+        ctx.cache.set_vuln("GHSA-1", {"id": "GHSA-1"})  # a lookup made during the run
+        return dict(REPORT)
+
+    workflow = MagicMock()
+    workflow.run.side_effect = run
+    store = JsonFileStore(tmp_path / "h.json")
+    AnalysisService(Config(), workflow=workflow, store=store).analyze("octo/demo", deep=False)
+    assert path.exists()
+
+    later = AnalysisService(Config(), workflow=MagicMock(), store=store)
+    assert later.cache is not None and later.cache.get_vuln("GHSA-1") == {"id": "GHSA-1"}
+    off = AnalysisService(Config(persist_dependency_cache=False), workflow=MagicMock(), store=store)
+    assert off.cache is not None and off.cache.get_vuln("GHSA-1") is None
+
+
+def test_service_import_leaves_langchain_and_pygithub_unloaded():
+    """They take seconds to import: the CLI and terminal UI start without them, and
+    a run loads them only when it builds an LLM tool or calls the GitHub API."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, drrepo.service, drrepo.interfaces.cli;"
+        "heavy = [m for m in ('langchain', 'langchain_core', 'langgraph', 'github') if m in sys.modules];"
+        "print(','.join(heavy))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == ""

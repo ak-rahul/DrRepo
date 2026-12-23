@@ -8,14 +8,18 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-from github import Auth, Github, GithubException
+from typing import TYPE_CHECKING, Any
 
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus, RepoRef
 from drrepo.recon.readme import MAX_README_CHARS
+
+if TYPE_CHECKING:
+    from github import Github
+
+# PyGithub is imported where it is used: it takes most of a second to load, and
+# importing it here would put that on every start of the CLI and terminal UI.
 
 NAME = "github_metadata"
 _TIMEOUT_SECONDS = 15
@@ -28,6 +32,8 @@ def make_github_client(token: str) -> Github:
     resets (potentially an hour); a bounded `retry` keeps a rate-limited run
     failing fast and degrading instead of appearing hung.
     """
+    from github import Auth, Github
+
     auth = Auth.Token(token) if token else None
     return Github(auth=auth, timeout=_TIMEOUT_SECONDS, retry=2)
 
@@ -43,6 +49,8 @@ def _file_structure(repo: Any) -> dict[str, bool]:
         "has_contributing": False,
         "has_changelog": False,
     }
+    from github import GithubException
+
     try:
         contents = repo.get_contents("")
     except GithubException as e:
@@ -74,6 +82,8 @@ def _file_structure(repo: Any) -> dict[str, bool]:
 
 
 def _readme(repo: Any) -> str:
+    from github import GithubException
+
     try:
         text = repo.get_readme().decoded_content.decode("utf-8", errors="replace")
         return str(text[:MAX_README_CHARS])
@@ -113,6 +123,8 @@ def _fetch(full_name: str, token: str) -> dict[str, Any]:
 
 def _latest_release_at(repo: Any) -> str | None:
     """When the latest GitHub release was published; None without one (or unknown)."""
+    from github import GithubException
+
     try:
         release = repo.get_latest_release()
     except GithubException as e:
@@ -143,6 +155,7 @@ def collect_github_metadata(repo_url: str, config: Config) -> CollectorResult:
         ref = RepoRef.parse(repo_url)
     except ValueError as e:
         return CollectorResult(name=NAME, status=CollectorStatus.ERROR, detail=str(e))
+    from github import GithubException
 
     detail: str | None = None
     try:

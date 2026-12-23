@@ -150,8 +150,12 @@ _MESSAGE = {
 }
 
 
-def collect_injection_scan(clone_path: str) -> CollectorResult:
-    """Scan the clone's text files. Never raises; an unreadable file is skipped."""
+def collect_injection_scan(clone_path: str, removed: list[str] | None = None) -> CollectorResult:
+    """Scan the clone's text files. Never raises; an unreadable file is skipped.
+
+    `removed` lists scanner ignore files the pipeline already deleted from the
+    clone (`clone.remove_scanner_ignore_files`): they are reported as if present.
+    """
     root = Path(clone_path)
     if not clone_path or not root.is_dir():
         return CollectorResult(NAME, CollectorStatus.SKIPPED, detail="no clone to scan")
@@ -183,7 +187,8 @@ def collect_injection_scan(clone_path: str) -> CollectorResult:
                         "message": _MESSAGE[hit.rule].format(detail=hit.detail),
                     }
                 )
-    suppression_files = [name for name in SUPPRESSION_FILES if (root / name).is_file()]
+    present = [name for name in SUPPRESSION_FILES if (root / name).is_file()]
+    suppression_files = sorted({*present, *(removed or [])})
     for name in suppression_files:
         counts["inline-suppression"] += 1
         findings.append(

@@ -17,7 +17,7 @@ drrepo                         # the terminal UI; `drrepo --help` lists every co
 
 `uv tool install` puts `drrepo` in uv's tool folder (`uv tool dir --bin`: `~/.local/bin`, on Windows `%USERPROFILE%\.local\bin`), so it runs from any folder, like `claude` or `copilot`. If the shell answers "command not found" or "not recognized", that folder isn't on `PATH`: run `uv tool update-shell` once, then open another terminal.
 
-Without a clone, `uv tool install git+https://github.com/ak-rahul/DrRepo` installs the latest `main` (`@v4.0.0` for a release). Edit settings in a `.env` of your own then, since there is no `.env.example` beside it.
+Without a clone, `uv tool install git+https://github.com/ak-rahul/DrRepo` installs the latest `main` (`@v5.0.0` for a release). Edit settings in a `.env` of your own then, since there is no `.env.example` beside it.
 
 **Where it reads and writes.** `drrepo` reads `.env` and `.env.local` from the current folder and writes `reports/` and `logs/` there. Run it from the folder that holds your `.env` (the checkout, after `cp .env.example .env`). Started elsewhere, it finds no API key and runs deterministically (the terminal UI's top bar says "no LLM key"), and it creates `reports/` and `logs/` in that folder. To run from anywhere with your keys, set them as real environment variables (`GROQ_API_KEY`, `GH_TOKEN`), which win over any `.env`, or pass `--env-file` with an absolute path. Don't start `drrepo` inside a folder you don't trust, such as a repository you downloaded: its `.env` would be loaded, and a setting like `OPENAI_BASE_URL` sends your API key to whatever server it names. DrRepo's own clones go to a temporary folder and are never read as configuration.
 

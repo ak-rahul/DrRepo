@@ -62,7 +62,7 @@ from drrepo.models import (
     RepoRef,
     Report,
 )
-from drrepo.recon.clone import clone_repo
+from drrepo.recon.clone import clone_repo, remove_scanner_ignore_files
 from drrepo.recon.complexity import collect_complexity
 from drrepo.recon.dependencies import DependencyLookupCache, collect_dependency_audit
 from drrepo.recon.doc_checks import collect_doc_checks
@@ -183,6 +183,8 @@ class State(TypedDict):
     repo: RepoRef
     description: str
     clone_path: str | None
+    # Scanner ignore files deleted from the clone before recon (still reported).
+    removed_ignore_files: list[str]
     suppressions: list[Suppression]
     collector_results: dict[str, CollectorResult]
     investigation_plan: InvestigationPlan
@@ -275,7 +277,9 @@ COLLECTORS: tuple[CollectorSpec, ...] = (
     ),
     CollectorSpec(
         "injection_scan",
-        lambda s, c: collect_injection_scan(s["clone_path"] or ""),
+        lambda s, c: collect_injection_scan(
+            s["clone_path"] or "", removed=s.get("removed_ignore_files", [])
+        ),
         "Looking for hidden Unicode and text aimed at AI reviewers",
         needs_clone=True,
     ),
@@ -678,8 +682,14 @@ class Workflow:
         with ctx.timings.measure(ctx.timings.stages, "clone"):
             cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
         try:
+            removed: list[str] = []
             if cloned:
                 ctx.symbol_index = SymbolIndex(Path(cloned.path))
+                if not ctx.config.trust_repo_suppressions:
+                    # The repository doesn't configure its scanners (see recon/clone.py).
+                    removed = remove_scanner_ignore_files(Path(cloned.path))
+                    if removed:
+                        logger.info(f"Removed the repository's scanner ignore files: {removed}")
             suppressions, suppression_status = self._load_suppressions(
                 ctx, cloned.path if cloned else None
             )
@@ -687,6 +697,7 @@ class Workflow:
                 "repo": repo,
                 "description": description,
                 "clone_path": str(cloned.path) if cloned else None,
+                "removed_ignore_files": removed,
                 "suppressions": suppressions,
                 "collector_results": {
                     "repo_clone": clone_result,

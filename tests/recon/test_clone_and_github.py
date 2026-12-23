@@ -250,3 +250,22 @@ class TestGithub:
 
     def test_invalid_url(self, config):
         assert collect_github_metadata("nope", config).status.value == "error"
+
+
+def test_scanner_ignore_files_are_removed_from_the_clone_only(tmp_path):
+    from drrepo.recon.clone import remove_scanner_ignore_files
+
+    root = tmp_path / "clone"
+    (root / "sub").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".semgrepignore").write_text("app.py\n", encoding="utf-8")
+    (root / "sub" / ".semgrepignore").write_text("*\n", encoding="utf-8")
+    (root / ".git" / ".semgrepignore").write_text("x\n", encoding="utf-8")  # git's own folder
+    (root / ".gitignore").write_text("build/\n", encoding="utf-8")
+    outside = tmp_path / ".semgrepignore"
+    outside.write_text("keep\n", encoding="utf-8")
+
+    assert remove_scanner_ignore_files(root) == [".semgrepignore", "sub/.semgrepignore"]
+    assert not (root / ".semgrepignore").exists() and not (root / "sub" / ".semgrepignore").exists()
+    assert (root / ".gitignore").exists() and (root / ".git" / ".semgrepignore").exists()
+    assert outside.exists()

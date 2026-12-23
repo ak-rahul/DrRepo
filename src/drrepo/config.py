@@ -251,6 +251,7 @@ class Config:
 
     # [cache]
     enable_dependency_lookup_cache: bool = _default("enable_dependency_lookup_cache")
+    persist_dependency_cache: bool = _default("persist_dependency_cache")
     dependency_cache_ttl_seconds: int = _default("dependency_cache_ttl_seconds")
     dependency_cache_max_entries: int = _default("dependency_cache_max_entries")
 

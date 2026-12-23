@@ -21,6 +21,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -42,8 +43,24 @@ from drrepo.report.suppressions import load_file as load_suppression_file
 from drrepo.resilience import CircuitBreaker
 from drrepo.usage import DailyLedger, ledger_path
 
+DEPENDENCY_CACHE_FILE = "dependency_cache.json"
+
 MAX_REPORTS_IN_MEMORY = 20
 _UNSET: Any = object()
+
+
+_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}\Z")
+
+
+def analyzed_commit(report: dict[str, Any]) -> str | None:
+    """The full commit SHA a report analyzed, or None when it doesn't record one."""
+    sha = (report.get("repository") or {}).get("commit_sha")
+    return sha if isinstance(sha, str) and _COMMIT_SHA.match(sha) else None
+
+
+def dependency_cache_path(config: Config) -> Path:
+    """`dependency_cache.json` beside the score history (`reports/` by default)."""
+    return ledger_path(config).with_name(DEPENDENCY_CACHE_FILE)
 
 
 class AnalysisService:
@@ -90,6 +107,16 @@ class AnalysisService:
             if config.enable_dependency_lookup_cache
             else None
         )
+        self.cache_file = (
+            dependency_cache_path(config)
+            if self.cache is not None and config.persist_dependency_cache
+            else None
+        )
+        if self.cache is not None and self.cache_file is not None:
+            kept = self.cache.load(self.cache_file)
+            if kept:
+                logger.debug(f"Loaded {kept} dependency lookups from {self.cache_file}")
+        self._cache_save_lock = threading.Lock()
         # Tokens all runs used in the last 24 hours (LLM_DAILY_TOKEN_LIMIT), plus the
         # budgets of this process's runs in progress, which the ledger can't see yet.
         self.ledger = DailyLedger(ledger_path(config))
@@ -189,6 +216,7 @@ class AnalysisService:
             report = self.workflow.run(repo, context, description, ref)
         finally:
             self._record_daily_usage(config, context, reserved)
+            self._save_cache()
         if daily and isinstance(report.get("llm_usage"), dict):
             report["llm_usage"]["daily"] = daily
         if not any(c.get("assessed") for c in report.get("category_scores", {}).values()):
@@ -221,8 +249,9 @@ class AnalysisService:
         """What changed from commit `base` to `head` (default branch if None).
 
         Both commits get a deterministic pass (no LLM at all, so no score moves
-        because a model graded the two commits differently). With `deep=True`,
-        the head commit is then analyzed again with tool-calling investigations
+        because a model graded the two commits differently), run side by side.
+        With `deep=True`, the head commit is then analyzed again (the same commit
+        the first pass saw, even if the branch moved since) with tool-calling investigations
         limited to the categories that got worse, so tokens go only where the
         change matters; that pass still skips the rubric for the same reason.
         Neither run is recorded in score history (they describe a change, not
@@ -253,8 +282,12 @@ class AnalysisService:
                 raise CloneFailedError(f"{label} commit could not be analyzed: {reason}")
             return report
 
-        before = run("base", base)
-        after = run("head", head)
+        # Two independent runs: each clones and scans on its own threads, and the
+        # Workflow holds no per-run state, so running them together halves the wait.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="drrepo-diff") as pool:
+            base_run = pool.submit(run, "base", base)
+            head_run = pool.submit(run, "head", head)
+            before, after = base_run.result(), head_run.result()
         diff = diff_reports(before, after)
         worse = worsened_categories(diff)
         if deep and worse and self.llm_client is not None:
@@ -262,7 +295,7 @@ class AnalysisService:
                 repo_url,
                 description,
                 deep=True,
-                ref=head,
+                ref=analyzed_commit(after) or head,
                 progress=step("head, deep"),
                 deep_categories=worse,
                 judgment=False,
@@ -276,6 +309,17 @@ class AnalysisService:
             )
         diff["head_report"] = after
         return diff
+
+    def _save_cache(self) -> None:
+        """Persist new dependency lookups for the next process. A failed write only
+        logs: the cache saves time, and losing it must never fail a run."""
+        if self.cache is None or self.cache_file is None or not self.cache.changed:
+            return
+        with self._cache_save_lock:
+            try:
+                self.cache.save(self.cache_file)
+            except (OSError, ValueError) as e:
+                logger.warning(f"Could not save the dependency lookup cache: {e}")
 
     def daily_tokens_left(self, config: Config | None = None) -> int | None:
         """Tokens LLM_DAILY_TOKEN_LIMIT leaves for the next run (what the last 24 hours
