@@ -7,46 +7,10 @@ from drrepo.interfaces import tui_data as td
 # ------------------------------------------------------------- animation ---
 
 
-def test_dissolve_reveals_nothing_then_everything():
-    blank = td.dissolve(td.LOGO, 0.0)
-    assert all(set(line) <= {" ", *td.NOISE} for line in blank)
-    assert td.dissolve(td.LOGO, 1.0) == list(td.LOGO)
-    assert all(len(a) == len(b) for a, b in zip(td.dissolve(td.LOGO, 0.5), td.LOGO, strict=True))
-
-
-def test_dissolve_is_monotonic():
-    """A cell that has appeared stays: later frames show a superset of earlier ones."""
-    earlier, later = td.dissolve(td.LOGO, 0.3), td.dissolve(td.LOGO, 0.6)
-    for row_a, row_b, real in zip(earlier, later, td.LOGO, strict=True):
-        for a, b, ch in zip(row_a, row_b, real, strict=True):
-            if a == ch:
-                assert b == ch
-
-
 def test_typewriter():
     assert td.typewriter("abcdef", 0) == "█"
     assert td.typewriter("abcdef", 1) == "ab█"
     assert td.typewriter("abcdef", 10) == "abcdef"
-
-
-def test_heartbeat_scrolls_and_has_a_spike():
-    rows = td.heartbeat(40, 0, 4)
-    assert len(rows) == 4 and all(len(r) == 40 for r in rows)
-    assert "█" in rows[0]  # the R wave reaches the top row
-    assert td.heartbeat(40, 1, 4)[0] != rows[0]
-    flat = td.heartbeat(40, 7, 4, flat=True)
-    assert flat[:3] == [" " * 40] * 3 and set(flat[3]) == {td.SPARK[1]}
-
-
-def test_pixel_text_and_bar():
-    rows = td.pixel_text("87")
-    assert len(rows) == 5 and len({len(r) for r in rows}) == 1
-    assert td.pixel_text("?") == ["", "", "", "", ""]
-    assert td.bar(0, 10) == ("", "░" * 10)
-    assert td.bar(100, 10) == ("█" * 10, "")
-    filled, empty = td.bar(55, 10)
-    assert filled == "█████▌" and len(filled + empty) == 10
-    assert td.bar(150, 4) == ("████", "")
 
 
 def test_ease_out_and_score_style():
@@ -208,3 +172,16 @@ def test_history_rows_and_sparkline():
 def test_clip():
     assert td.clip("abc", 3) == "abc"
     assert td.clip("abcdef", 4) == "abc…"
+
+
+def test_labels_and_depths_from_a_report_are_sanitized():
+    rows = td.category_rows(
+        {
+            "category_scores": {
+                "a\x1b[31m_b": {"score": 1, "investigation_depth": "deep\x1b]8;;x\x07"}
+            }
+        }
+    )
+    assert (
+        "\x1b" not in rows[0].label and "\x1b" not in rows[0].depth and "\x07" not in rows[0].depth
+    )

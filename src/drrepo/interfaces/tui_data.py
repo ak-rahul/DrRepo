@@ -18,44 +18,8 @@ from drrepo.untrusted import one_line
 
 # ------------------------------------------------------------------ logo ---
 
-LOGO = (
-    "██████╗ ██████╗ ██████╗ ███████╗██████╗  ██████╗ ",
-    "██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔══██╗██╔═══██╗",
-    "██║  ██║██████╔╝██████╔╝█████╗  ██████╔╝██║   ██║",
-    "██║  ██║██╔══██╗██╔══██╗██╔══╝  ██╔═══╝ ██║   ██║",
-    "██████╔╝██║  ██║██║  ██║███████╗██║     ╚██████╔╝",
-    "╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝      ╚═════╝ ",
-)
 TAGLINE = "agentic health check for GitHub repositories"
-NOISE = "░▒▓"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-
-def _threshold(row: int, col: int) -> float:
-    """A fixed pseudo-random number in [0, 1) per cell: the moment it appears."""
-    h = (row * 73856093) ^ (col * 19349663)
-    h = (h ^ (h >> 13)) * 0x5BD1E995 & 0xFFFFFFFF
-    return ((h ^ (h >> 15)) & 0xFFFF) / 0x10000
-
-
-def dissolve(lines: tuple[str, ...], progress: float, frame: int = 0) -> list[str]:
-    """`lines` revealed pixel by pixel: at `progress` 0 nothing shows, at 1 all of it.
-
-    A cell about to appear flickers as noise (`░▒▓`) first, like a CRT warming up.
-    """
-    out = []
-    for r, line in enumerate(lines):
-        cells = []
-        for c, ch in enumerate(line):
-            t = _threshold(r, c)
-            if ch == " " or t < progress:
-                cells.append(ch)
-            elif t < progress + 0.18:
-                cells.append(NOISE[(r + c + frame) % len(NOISE)])
-            else:
-                cells.append(" ")
-        out.append("".join(cells))
-    return out
 
 
 def typewriter(text: str, frame: int, chars_per_frame: int = 2) -> str:
@@ -64,34 +28,9 @@ def typewriter(text: str, frame: int, chars_per_frame: int = 2) -> str:
     return text[:shown] + ("█" if shown < len(text) else "")
 
 
-# ------------------------------------------------------------ heartbeat ---
+# ------------------------------------------------------------- spinner ---
 
 SPARK = "▁▂▃▄▅▆▇█"
-# One beat, as a fraction of the trace's height: a P wave, the QRS spike, a T wave,
-# then flat line.
-BEAT = (
-    0.06, 0.06, 0.14, 0.18, 0.12, 0.06, 0.02, 1.0, 0.0, 0.06, 0.1,
-    0.2, 0.26, 0.2, 0.1, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06,
-)  # fmt: skip
-
-
-def heartbeat(width: int, tick: int, rows: int = 4, *, flat: bool = False) -> list[str]:
-    """An EKG trace `width` cells wide and `rows` high, top row first, that scrolls
-    left one cell per tick. Each column is filled up to its height in eighths of a
-    cell (`▁` to `█`). `flat` draws a flat line, for a run that failed.
-    """
-    top = rows * 8
-    heights = [
-        2 if flat else max(1, round(BEAT[(i + tick) % len(BEAT)] * top)) for i in range(width)
-    ]
-    lines = []
-    for r in range(rows - 1, -1, -1):
-        cells = []
-        for h in heights:
-            level = max(0, min(8, h - r * 8))
-            cells.append(" " if level == 0 else SPARK[level - 1])
-        lines.append("".join(cells))
-    return lines
 
 
 def spinner(tick: int) -> str:
@@ -100,38 +39,6 @@ def spinner(tick: int) -> str:
 
 # ------------------------------------------------------------- numbers ---
 
-_GLYPHS = {
-    "0": ("111", "101", "101", "101", "111"),
-    "1": ("010", "110", "010", "010", "111"),
-    "2": ("111", "001", "111", "100", "111"),
-    "3": ("111", "001", "111", "001", "111"),
-    "4": ("101", "101", "111", "001", "001"),
-    "5": ("111", "100", "111", "001", "111"),
-    "6": ("111", "100", "111", "101", "111"),
-    "7": ("111", "001", "001", "001", "001"),
-    "8": ("111", "101", "111", "101", "111"),
-    "9": ("111", "101", "111", "001", "111"),
-    "A": ("010", "101", "111", "101", "101"),
-    "B": ("110", "101", "110", "101", "110"),
-    "C": ("011", "100", "100", "100", "011"),
-    "D": ("110", "101", "101", "101", "110"),
-    "F": ("111", "100", "110", "100", "100"),
-    " ": ("0", "0", "0", "0", "0"),
-}
-
-
-def pixel_text(text: str, pixel: str = "██") -> list[str]:
-    """`text` in a 3x5 pixel font, five rows. Unknown characters are left out."""
-    rows = ["", "", "", "", ""]
-    glyphs = [_GLYPHS[ch] for ch in text.upper() if ch in _GLYPHS]
-    blank = " " * len(pixel)
-    for n, glyph in enumerate(glyphs):
-        for r in range(5):
-            rows[r] += ("" if n == 0 else blank) + "".join(
-                pixel if bit == "1" else blank for bit in glyph[r]
-            )
-    return rows
-
 
 def ease_out(frame: int, frames: int) -> float:
     """0 to 1 along a cubic ease-out: fast at first, settling at the end."""
@@ -139,17 +46,6 @@ def ease_out(frame: int, frames: int) -> float:
         return 1.0
     t = max(0.0, frame / frames)
     return 1 - (1 - t) ** 3
-
-
-EIGHTHS = " ▏▎▍▌▋▊▉"
-
-
-def bar(score: float, width: int) -> tuple[str, str]:
-    """A score as a bar `width` cells wide, to eighth-cell precision: (filled, empty)."""
-    eighths = round(max(0.0, min(100.0, score)) / 100 * width * 8)
-    full, rest = divmod(eighths, 8)
-    filled = "█" * full + (EIGHTHS[rest] if rest else "")
-    return filled, "░" * (width - len(filled))
 
 
 def score_style(score: float | None) -> str:
@@ -182,6 +78,7 @@ class ThemeSpec:
     warning: str
     error: str
     gradient: tuple[str, ...]
+    ramp: tuple[str, ...]  # eight steps, dark to bright: the pixel art's colours
     dark: bool = True
 
 
@@ -201,6 +98,16 @@ THEMES = {
             warning="#e8ff3b",
             error="#ff4d4d",
             gradient=("#0f6b2c", "#33ff66", "#b6ff3b"),
+            ramp=(
+                "#020a04",
+                "#05200c",
+                "#0a3c16",
+                "#106624",
+                "#1a9a34",
+                "#3cd650",
+                "#a4ffa8",
+                "#e8ffe8",
+            ),
         ),
         ThemeSpec(
             name="amber",
@@ -215,6 +122,16 @@ THEMES = {
             warning="#ffb000",
             error="#ff5a36",
             gradient=("#7a3e00", "#ffb000", "#ffe9a8"),
+            ramp=(
+                "#1e1206",
+                "#4a2c08",
+                "#86520c",
+                "#c48412",
+                "#f0b424",
+                "#ffe066",
+                "#fff6c4",
+                "#ffffff",
+            ),
         ),
         ThemeSpec(
             name="synthwave",
@@ -229,6 +146,16 @@ THEMES = {
             warning="#ffe45e",
             error="#ff3864",
             gradient=("#00e5ff", "#ff2bd6", "#ffe45e"),
+            ramp=(
+                "#1a0516",
+                "#3d0a33",
+                "#701560",
+                "#b0228f",
+                "#f53cd1",
+                "#ff86e6",
+                "#ffd2f6",
+                "#ffffff",
+            ),
         ),
         ThemeSpec(
             name="ice",
@@ -243,6 +170,16 @@ THEMES = {
             warning="#ffd479",
             error="#ff6b81",
             gradient=("#1b4f8a", "#7fdbff", "#ffffff"),
+            ramp=(
+                "#0c1430",
+                "#162c5c",
+                "#1f4f94",
+                "#2f7fcc",
+                "#58b4ec",
+                "#9bdcff",
+                "#d8f4ff",
+                "#ffffff",
+            ),
         ),
         ThemeSpec(
             name="paper",
@@ -257,6 +194,16 @@ THEMES = {
             warning="#a86b00",
             error="#c62828",
             gradient=("#1f5fbf", "#6b4fbf", "#bf4f1f"),
+            ramp=(
+                "#081830",
+                "#0e2e5a",
+                "#14508c",
+                "#1c76bc",
+                "#36a2e0",
+                "#78ccf4",
+                "#c4ecff",
+                "#ffffff",
+            ),
             dark=False,
         ),
     )
@@ -439,7 +386,7 @@ SEVERITY_MARK = {"critical": "◆◆", "high": "◆", "medium": "▲", "low": "�
 
 
 def label(name: str) -> str:
-    return name.replace("_", " ").title()
+    return one_line(name, 60).replace("_", " ").title()
 
 
 def location(issue: dict[str, Any]) -> str:
@@ -501,7 +448,7 @@ def category_rows(report: dict[str, Any]) -> list[CategoryRow]:
                 name=name,
                 label=label(name),
                 score=float(cs.get("score") or 0) if assessed else None,
-                depth=str(cs.get("investigation_depth") or "shallow"),
+                depth=one_line(cs.get("investigation_depth") or "shallow", 20),
                 summary=one_line(cs.get("summary") or "", 400),
                 notes=tuple(one_line(n, 200) for n in cs.get("notes") or []),
             )

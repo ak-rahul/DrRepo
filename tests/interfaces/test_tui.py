@@ -55,6 +55,12 @@ class FakeStore:
         self.asked.append(url)
         return [{"timestamp": "2026-12-01T10:00:00", "commit_sha": "c" * 40, "overall_score": 64}]
 
+    def recent_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        return [{"repository": "pallets/flask", "overall_score": 77.0}]
+
+    def latest_report(self, url: str) -> dict[str, Any] | None:
+        return _report("pallets/flask") if url == "https://github.com/pallets/flask" else None
+
 
 class FakeService:
     def __init__(self, *, fail: BaseException | None = None, gate: threading.Event | None = None):
@@ -89,15 +95,14 @@ class FakeService:
             "fixed_issues": [{"severity": "low", "title": "gone"}],
         }
 
-    def list_reports(self) -> list[dict[str, Any]]:
-        return [{"repository": "pallets/flask", "overall_score": 77.0}]
-
-    def latest_report(self, repo: str) -> dict[str, Any] | None:
-        return _report(repo) if repo == "pallets/flask" else None
-
 
 def _app(service: FakeService, **kwargs: Any) -> DrRepoApp:
-    return DrRepoApp(Config(), service_factory=lambda _config: service, **kwargs)  # type: ignore[arg-type,return-value]
+    return DrRepoApp(
+        Config(),
+        service_factory=lambda _config: service,  # type: ignore[arg-type,return-value]
+        store_factory=lambda _config: service.store,  # type: ignore[arg-type,return-value]
+        **kwargs,
+    )
 
 
 async def _until(pilot, condition, timeout: float = 5.0) -> None:
@@ -237,6 +242,7 @@ def test_reopen_a_recent_report():
             await _until(pilot, lambda: recent.option_count == 1)
             recent.focus()
             recent.highlighted = 0
+            await _until(pilot, lambda: app.focused is recent)
             await pilot.press("enter")
             await _until(pilot, lambda: app.report is not None)
             assert app.report["repository"]["full_name"] == "pallets/flask"
@@ -295,5 +301,113 @@ def test_topbar_says_when_there_is_no_llm():
         async with app.run_test():
             text = app.query_one("#topbar", Static).render()
             assert "deterministic" in str(text)
+
+    _run(scenario())
+
+
+def test_start_screen_does_not_build_the_service_until_typing():
+    built: list[Config] = []
+    service = FakeService()
+
+    def factory(config: Config) -> FakeService:
+        built.append(config)
+        return service
+
+    async def scenario():
+        app = DrRepoApp(
+            Config(),
+            service_factory=factory,  # type: ignore[arg-type]
+            store_factory=lambda _config: service.store,  # type: ignore[arg-type,return-value]
+        )
+        async with app.run_test(size=(120, 40)) as pilot:
+            recent = app.query_one("#recent", OptionList)
+            await _until(pilot, lambda: recent.option_count == 1)
+            assert built == []  # the recent list came from the store
+            await pilot.press("o")  # the first keystroke warms the service
+            await _until(pilot, lambda: len(built) == 1)
+
+    _run(scenario())
+
+
+def test_without_animations_every_widget_shows_its_final_frame():
+    async def scenario():
+        app = _app(FakeService())
+        app.animation_level = "none"
+        async with app.run_test(size=(140, 45)) as pilot:
+            splash = app.query_one("#splash")
+            assert "agentic health check" in splash.plain()  # typed in full
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.report is not None)
+            score = app.query_one("#score")
+            frame = score.frame
+            await pilot.pause(0.2)
+            assert score.frame == frame  # not ticking
+            assert "81.0/100" in score.plain() and "HEALTHY" in score.plain()
+
+    _run(scenario())
+
+
+def test_a_report_from_this_session_reopens_without_a_read():
+    async def scenario():
+        service = FakeService()
+        app = _app(service)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.report is not None)
+            recent = app.query_one("#recent", OptionList)
+            await _until(pilot, lambda: recent.option_count == 2)
+            assert recent.get_option_at_index(0).id == "o/r"  # newest first
+            app.report = None
+            app.action_home()
+            recent.focus()
+            recent.highlighted = 0
+            await _until(pilot, lambda: app.focused is recent)
+            await pilot.press("enter")
+            await _until(pilot, lambda: app.report is not None)
+            assert app.report["repository"]["full_name"] == "o/r"
+
+    _run(scenario())
+
+
+def test_theme_change_drops_cached_colours():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test() as pilot:
+            before = app.blend(("background", "primary"), 4)
+            await _submit(pilot, app, "/theme amber")
+            assert app.blend(("background", "primary"), 4) != before
+            assert app.blend(("background", "primary"), 4)[-1] == app.palette["primary"].lower()
+
+    _run(scenario())
+
+
+def test_quitting_mid_run_waits_for_the_run_to_clean_up():
+    gate = threading.Event()
+    app = _app(FakeService(gate=gate))
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.running)
+            await pilot.press("ctrl+q")
+            await pilot.press("ctrl+q")
+
+    _run(scenario())
+    # The run stops at its next progress step (the pipeline's `finally` then
+    # removes the clone) instead of dying with the interpreter.
+    assert app.wait_for_run(5)
+    gate.set()
+
+
+def test_session_keeps_only_the_newest_reports():
+    from drrepo.interfaces.tui import SESSION_REPORTS
+
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test():
+            for i in range(SESSION_REPORTS + 3):
+                app.open_report(_report(f"o/r{i}"))
+            assert len(app._session) == SESSION_REPORTS
+            assert next(iter(app._session)) == f"o/r{SESSION_REPORTS + 2}"
 
     _run(scenario())

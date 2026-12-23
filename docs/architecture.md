@@ -53,7 +53,7 @@ src/drrepo/
                     reports), suppressions, diff, exporters (JSON/MD/SARIF/CycloneDX/summary),
                     html (+ templates/), links (validated permalinks), provenance, schema
                     (+ report.schema.json, diff.schema.json)
-  interfaces/       cli, tui (Textual terminal UI) + tui_data, streamlit_app + ui_data (pure view logic), health (connectivity checks)
+  interfaces/       cli, tui (Textual terminal UI) + tui_data (view logic) + tui_px (pixel renderer and scenes) + tui_fx (cell canvas, EKG), streamlit_app + ui_data (pure view logic), health (connectivity checks)
 ```
 
 Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.py` also has `default_analysts()`). Import from the submodule you need, so importing `drrepo.models` doesn't load LangChain or Streamlit.

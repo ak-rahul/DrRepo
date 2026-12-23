@@ -5,6 +5,12 @@ A prompt at the bottom takes a repository URL (an audit) or a slash command
 the same `AnalysisService` as the CLI and Streamlit, on a background thread that
 posts progress back to the UI. View logic lives in `tui_data.py` (pure, tested).
 
+Animated widgets (`FxWidget`) draw from `render()` and repaint without a layout
+pass; their frames come from pure functions in `tui_fx.py`. The service (about
+3 s of imports) is built in the background after the start screen settles or at
+the first keystroke, and the start screen reads the report store directly, so
+neither waits for it.
+
 Report text is untrusted: everything shown from a report is a `rich.text.Text`
 built from `one_line`-sanitized strings, never a markup string, and every widget
 that would parse markup (`DataTable` cells, `OptionList`, `notify`) gets `Text`
@@ -14,18 +20,27 @@ or `markup=False`.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import math
+import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
+from rich.color import Color as RichColor
+from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.geometry import Region
+from textual.reactive import reactive
+from textual.strip import Strip
 from textual.suggester import Suggester
 from textual.theme import Theme
 from textual.widget import Widget
@@ -34,16 +49,21 @@ from textual.widgets.option_list import Option
 
 from drrepo.config import Config
 from drrepo.interfaces import tui_data as td
+from drrepo.interfaces import tui_fx as fx
+from drrepo.interfaces import tui_px as px
 from drrepo.log import logger
-from drrepo.report.synthesis import grade
 from drrepo.untrusted import one_line
 from drrepo.version import __version__
 
 if TYPE_CHECKING:
+    from drrepo.report.store import ReportStore
     from drrepo.service import AnalysisService
 
 ServiceFactory = Callable[[Config], "AnalysisService"]
+StoreFactory = Callable[[Config], "ReportStore"]
 REPORTS_DIR = Path("reports")
+SESSION_REPORTS = 8  # reports kept in memory to reopen without a read
+CLEANUP_SECONDS = 20.0  # how long quitting mid-run waits for the run to clean up
 _PALETTE_KEYS = (
     "primary",
     "secondary",
@@ -73,6 +93,12 @@ def _default_service(config: Config) -> AnalysisService:
     return AnalysisService(config)
 
 
+def _default_store(config: Config) -> ReportStore:
+    from drrepo.report.store import open_store
+
+    return open_store(config)
+
+
 def _describe(error: BaseException) -> str:
     from drrepo.errors import CloneFailedError, ConfigurationError
     from drrepo.report.suppressions import SuppressionError
@@ -92,172 +118,366 @@ def _drrepo(widget: Widget) -> DrRepoApp:
     return cast("DrRepoApp", widget.app)
 
 
-class Logo(Static):
-    """The DrRepo logo, dissolving in pixel by pixel, then a light sweep now and then."""
+_STYLES: dict[tuple[Any, Style], Style] = {}
 
-    REVEAL = 40
+
+def _style(key: Any, base: Style) -> Style:
+    """A canvas run's style over the widget's own. `key` is a (top, bottom)
+    pixel pair for a half-block cell, a style string, a `Style`, or "" for
+    none. Cached: a frame has a few hundred distinct keys at most."""
+    style = _STYLES.get((key, base))
+    if style is None:
+        if len(_STYLES) > 16384:
+            _STYLES.clear()
+        if isinstance(key, tuple):
+            top, bottom = key
+            own = Style(
+                color=RichColor.from_rgb(*px.rgb(top)), bgcolor=RichColor.from_rgb(*px.rgb(bottom))
+            )
+        elif isinstance(key, Style):
+            own = key
+        else:
+            own = Style.parse(key) if key else Style()
+        style = base + own
+        _STYLES[(key, base)] = style
+    return style
+
+
+def _strips(canvas: fx.Canvas, base: Style) -> list[Strip]:
+    """A canvas as one strip per row. Runs merge on their keys (int pairs and
+    strings compare fast), and each run becomes one segment."""
+    seen: dict[Any, Style] = {}  # the base is the same for every run: skip hashing it
+    strips = []
+    for row in canvas.runs():
+        segments = []
+        for chunk, key in row:
+            style = seen.get(key)
+            if style is None:
+                style = seen[key] = _style(key, base)
+            segments.append(Segment(chunk, style))
+        strips.append(Strip(segments, canvas.width))
+    return strips
+
+
+def _blit(canvas: fx.Canvas, frame: px.Frame, x: int = 0, y: int = 0) -> None:
+    """Draw a pixel frame into a canvas at cell (x, y), two pixels per cell."""
+    left = max(0, -x)
+    for row, cells in enumerate(frame.cells()):
+        if 0 <= y + row < canvas.height:
+            line = canvas.cells[y + row]
+            fit = cells[left : max(left, canvas.width - x)]
+            line[x + left : x + left + len(fit)] = [("▀", pair) for pair in fit]
+
+
+class FxWidget(Widget):
+    """A widget drawn frame by frame: `draw()` paints a canvas, which becomes
+    the strips Textual's line API asks for (no `Text` built cell by cell).
+
+    It ticks only while it is on screen and `animating()`, and a tick repaints
+    without a layout pass (`Static.update` lays the screen out again on every
+    call). With `TEXTUAL_ANIMATIONS=none` it draws its final frame and never
+    ticks.
+    """
+
+    FPS: ClassVar[float] = 20
+    frame = 0
+    _lines: list[Strip] | None = None
+
+    def draw(self) -> fx.Canvas:
+        return fx.Canvas(self.size.width, self.size.height)
+
+    def lines(self) -> list[Strip]:
+        """This frame's rows, drawn once per frame however often they are asked for."""
+        if self._lines is None or (self._lines and self._lines[0].cell_length != self.size.width):
+            self._lines = _strips(self.draw(), self.rich_style)
+        return self._lines
+
+    def render_line(self, y: int) -> Strip:
+        lines = self.lines()
+        return lines[y] if 0 <= y < len(lines) else Strip.blank(self.size.width, self.rich_style)
+
+    def refresh(
+        self, *regions: Region, repaint: bool = True, layout: bool = False, recompose: bool = False
+    ) -> Self:
+        self._lines = None
+        return super().refresh(*regions, repaint=repaint, layout=layout, recompose=recompose)
+
+    def plain(self) -> str:
+        """The frame as plain text (for tests)."""
+        return "\n".join(line.text for line in self.lines())
 
     def on_mount(self) -> None:
-        self.frame = 0 if self.app.animation_level != "none" else self.REVEAL * 3
-        self.set_interval(1 / 24, self._tick)
-        self.update(self._frame())
+        self.frame = 0 if self.animated else self.still_frame()
+        if self.animated:
+            self.set_interval(1 / self.FPS, self._tick)
+
+    @property
+    def animated(self) -> bool:
+        return self.app.animation_level != "none"
+
+    @property
+    def seconds(self) -> float:
+        return self.frame / self.FPS
+
+    def still_frame(self) -> int:
+        """The frame drawn when animations are off: everything revealed, at rest."""
+        return round(100 * self.FPS)
+
+    def animating(self) -> bool:
+        return True
+
+    def stride(self) -> int:
+        """Repaint every n-th tick: slow scenes need fewer frames than fast ones."""
+        return 1
 
     def _tick(self) -> None:
-        if self.app.animation_level == "none" and self.frame > self.REVEAL * 2:
-            return
-        if self.is_on_screen:
+        if self.animating() and self.is_on_screen:
             self.frame += 1
-            self.update(self._frame())
+            if self.frame % self.stride() == 0:
+                self.refresh()
 
-    def _frame(self) -> Text:
+
+class Splash(FxWidget):
+    """The start screen, drawn in pixels (`tui_px.splash`): a CRT powering on,
+    a blade of light leaving the logo behind it in sparks, a white hero frame,
+    a beating heart with a floor shockwave, a glint across the letters,
+    sparkles, fireflies and a dithered reflection. The tagline types in below."""
+
+    FPS = 24
+
+    def stride(self) -> int:
+        # Once settled only fireflies, a heartbeat and a glint move: 12 fps is plenty.
+        return 2 if self.seconds > px.SPLASH_IDLE + 0.5 else 1
+
+    def draw(self) -> fx.Canvas:
         app = _drrepo(self)
-        palette = app.palette
-        progress = self.frame / self.REVEAL
-        lines = td.dissolve(td.LOGO, progress * 1.2, self.frame)
-        ramp = app.ramp(len(td.LOGO[0]))
-        sweep = (self.frame - self.REVEAL) % 120 - 20 if progress >= 1 else -99
-        text = Text(justify="center")
-        for r, line in enumerate(lines):
-            for c, ch in enumerate(line):
-                if ch in td.NOISE:
-                    style = palette["accent"]
-                elif abs(c - 2 * r - sweep) < 2:
-                    style = f"bold {palette['foreground']}"
-                else:
-                    style = ramp[c]
-                text.append(ch, style)
-            text.append("\n")
-        text.append(
-            "\n" + td.typewriter(td.TAGLINE, self.frame - self.REVEAL // 2),
-            palette["foreground-muted"],
+        width, height = self.size.width, self.size.height
+        canvas = fx.Canvas(width, height)
+        if width < 8 or height < 3:
+            return canvas
+        frame = px.Frame(width, (height - 1) * 2, app.look().bg, light=app.look().light)
+        px.splash(frame, self.seconds, app.look())
+        _blit(canvas, frame)
+        typed = td.typewriter(td.TAGLINE, self.frame - round(1.0 * self.FPS), 2)
+        canvas.write(
+            (width - len(td.TAGLINE)) // 2, height - 1, typed, app.palette["foreground-muted"]
         )
-        return text
+        return canvas
 
 
-class Heartbeat(Static):
-    """An EKG trace that scrolls while a run is in progress; flat when it failed."""
+class Heartbeat(FxWidget):
+    """The run monitor: a lit pixel heart beating in time with an EKG sweep drawn
+    in braille over a faint grid, and a readout. `flat` (the run failed) greys
+    the heart and flattens the trace."""
 
-    ROWS = 4
+    FPS = 24
+    SPEED, PERIOD = 3, 64  # sub-columns a frame, sub-columns a beat: about 68 BPM
+    HEART_W, READOUT_W = 17, 18
+    flat: reactive[bool] = reactive(False)
 
-    def on_mount(self) -> None:
-        self.tick = 0
-        self.flat = False
-        self.set_interval(1 / 16, self._tick)
-
-    def _tick(self) -> None:
-        if self.is_on_screen and not self.flat and self.app.animation_level != "none":
-            self.tick += 1
-        self.update(self._frame())
-
-    def _frame(self) -> Text:
+    def draw(self) -> fx.Canvas:
         app = _drrepo(self)
-        palette = app.palette
-        width = max(8, self.size.width or 60)
-        rows = td.heartbeat(width, self.tick, self.ROWS, flat=self.flat)
-        bright = palette["error"] if self.flat else palette["primary"]
-        fade = td.gradient((palette["panel"], bright), width)
-        dim = td.gradient((palette["background"], palette["secondary"]), width)
-        tops = [next((r for r in range(self.ROWS) if rows[r][c] != " "), -1) for c in range(width)]
-        text = Text()
-        for r in range(self.ROWS):
-            for c, ch in enumerate(rows[r]):
-                text.append(ch, f"bold {fade[c]}" if tops[c] == r else dim[c])
-            if r < self.ROWS - 1:
-                text.append("\n")
-        return text
+        p = app.palette
+        width, height = self.size.width, self.size.height
+        canvas = fx.Canvas(width, height)
+        if width < 12 or height < 2:
+            return canvas
+        trace_x = self.HEART_W + 2
+        readout = width >= trace_x + 24 + self.READOUT_W
+        trace_w = max(4, width - trace_x - (self.READOUT_W + 1 if readout else 0))
+        s = fx.sweep(
+            trace_w, height, self.frame, speed=self.SPEED, period=self.PERIOD, flat=self.flat
+        )
+        beat = not self.flat and fx.is_beat(s.phase)
+
+        heart = px.Frame(self.HEART_W, height * 2, app.look().bg, light=app.look().light)
+        # The heart's beat lands on the trace's spike (phase 0.23 of a sweep beat).
+        cycles = self.frame * self.SPEED / self.PERIOD - 0.23
+        px.heartbeat(heart, 0, 0, height * 2 - 1, cycles * px.BEAT, alive=not self.flat)
+        _blit(canvas, heart)
+
+        fade = app.blend(("error", "panel") if self.flat else ("primary", "secondary", "panel"), 8)
+        head = f"bold {p['foreground']}"
+        for y, row in enumerate(s.rows):
+            for c, ch in enumerate(row):
+                if ch != " ":
+                    style = head if c == s.head else fade[min(7, int(s.ages[c] * 8))]
+                    canvas.put(trace_x + c, y, ch, style)
+                elif c % 6 == 0 and y % 2:
+                    canvas.put(trace_x + c, y, "·", p["panel"])
+
+        if readout:
+            x = trace_x + trace_w + 2
+            beat_no = self.frame * self.SPEED // self.PERIOD
+            bpm = round(60 * self.FPS * self.SPEED / self.PERIOD) + beat_no * 7 % 5 - 2
+            if self.flat:
+                canvas.write(x, 0, "♥ --- BPM", f"bold {p['foreground-muted']}")
+                blink = (self.frame // 6) % 2 == 0
+                canvas.write(x, 1, "FLATLINE", f"bold {p['error']}" if blink else p["panel"])
+            else:
+                canvas.write(x, 0, f"♥ {bpm} BPM", f"bold {p['error'] if beat else p['primary']}")
+                canvas.write(x, 1, "sinus rhythm", p["foreground-muted"])
+            canvas.write(x, 3, f"elapsed {app.run_elapsed():6.1f}s", p["foreground"])
+            canvas.write(x, 4, f"steps   {app.run_steps:>6}", p["foreground"])
+        return canvas
 
 
-class RunStatus(Static):
-    """Spinner, the current step and the elapsed time."""
+class RunStatus(FxWidget):
+    """The current step, typed out behind a spinner, over a beam of light that
+    grows with every step (never claiming to be done before the run is), its
+    white-hot head shedding sparks."""
 
-    def on_mount(self) -> None:
-        self.tick = 0
-        self.message = ""
-        self.started = time.monotonic()
-        self.done = False
-        self.set_interval(1 / 12, self._tick)
+    FPS = 24
+    message: reactive[str] = reactive("")
+    _typed_from = 0
+    _ended_at = 0
 
-    def start(self, message: str) -> None:
-        self.started, self.message, self.done = time.monotonic(), message, False
+    def watch_message(self) -> None:
+        self._typed_from = self.frame
 
-    def _tick(self) -> None:
-        if not self.done:
-            self.tick += 1
+    def draw(self) -> fx.Canvas:
         app = _drrepo(self)
-        elapsed = time.monotonic() - self.started
-        text = Text()
-        text.append(" " if self.done else td.spinner(self.tick), f"bold {app.palette['accent']}")
-        text.append(f" {self.message}  ")
-        text.append(f"{elapsed:5.1f}s", app.palette["foreground-muted"])
-        self.update(text)
+        p = app.palette
+        width, height = self.size.width, self.size.height
+        canvas = fx.Canvas(width, height)
+        if width < 4:
+            return canvas
+        if app.running:
+            icon, icon_style = td.spinner(self.frame), f"bold {p['accent']}"
+            self._ended_at = self.frame
+        elif app.run_failed:
+            icon, icon_style = "✗", f"bold {p['error']}"
+        else:
+            icon, icon_style = "✓", f"bold {p['success']}"
+        x = canvas.write(0, 0, icon + " ", icon_style)
+        message = self.message
+        if self.animated:
+            shown = message[: max(0, self.frame - self._typed_from) * 3]
+            message = shown + ("▌" if len(shown) < len(message) else "")
+        canvas.write(x, 0, td.clip(message, width - x), p["foreground"])
+
+        if height > 1:
+            state = "running" if app.running else "failed" if app.run_failed else "done"
+            since = self.seconds if state == "running" else (self.frame - self._ended_at) / self.FPS
+            frame = px.Frame(width, (height - 1) * 2, app.look().bg, light=app.look().light)
+            px.beam(frame, since, fx.progress(app.run_steps), state, app.look())
+            _blit(canvas, frame, 0, 1)
+        return canvas
 
 
-class ScorePanel(Static):
-    """Big pixel score and grade, issue counts and category bars, counting up on show."""
+class Caret(FxWidget):
+    """The prompt's caret: a slow glow while idle, a spinner while a run goes."""
 
-    FRAMES = 28
+    FPS = 10
 
-    def on_mount(self) -> None:
-        self.report: dict[str, Any] | None = None
-        self.frame = self.FRAMES
-        self.set_interval(1 / 30, self._tick)
+    def draw(self) -> fx.Canvas:
+        app = _drrepo(self)
+        canvas = fx.Canvas(self.size.width, self.size.height)
+        y = self.size.height // 2
+        if app.running:
+            canvas.write(0, y, td.spinner(self.frame), f"bold {app.palette['accent']}")
+        else:
+            glow = app.blend(("secondary", "primary", "foreground"), 9)
+            canvas.write(0, y, "❯", f"bold {glow[round(4 + 4 * math.sin(self.frame / 3))]}")
+        return canvas
+
+
+class ScorePanel(FxWidget):
+    """The score as lit pixel digits counting up, the grade stamped in with a
+    flare and sparks, then confetti for a healthy repository (80+), a glint for
+    a stable one, fire burning down to smoke for a critical one (under 60)
+    (`tui_px.score_art`). Below: the condition, issue counts and lit bars."""
+
+    FPS = 24
+    ART_ROWS = 12
+    report: dict[str, Any] | None = None
 
     def show(self, report: dict[str, Any]) -> None:
         self.report = report
-        self.frame = 0 if self.app.animation_level != "none" else self.FRAMES
-        self.update(self._frame())
-
-    def _tick(self) -> None:
-        if self.report is not None and self.frame < self.FRAMES:
-            self.frame += 1
-            self.update(self._frame())
+        self.frame = 0 if self.animated else self.still_frame()
+        self.refresh()
 
     def redraw(self) -> None:
-        if self.report is not None:
-            self.update(self._frame())
+        self.refresh()
 
-    def _frame(self) -> Text:
-        app = _drrepo(self)
+    def animating(self) -> bool:
         if self.report is None:
-            return Text()
+            return False
+        return not px.score_still(self.seconds, td.headline(self.report).score)
+
+    def draw(self) -> fx.Canvas:
+        app = _drrepo(self)
         p = app.palette
+        width, height = self.size.width, self.size.height
+        canvas = fx.Canvas(width, height)
+        if self.report is None or width < 24:
+            return canvas
+        t = self.seconds
         head = td.headline(self.report)
-        k = td.ease_out(self.frame, self.FRAMES)
+        k = td.ease_out(round(t * 100), round(px.COUNT * 100))
         shown = head.score * k
+        settled = t >= px.COUNT
         colour = p[td.score_style(shown)]
-        text = Text()
-        text.append(head.name + "\n", f"bold {p['foreground']}")
+
+        canvas.write(1, 0, td.clip(head.name, width - 2), f"bold {p['foreground']}")
         if head.commit:
-            text.append(f"commit {head.commit}\n", p["foreground-muted"])
-        text.append("\n")
-        digits = td.pixel_text(f"{round(shown)}")
-        letter = td.pixel_text(grade(shown))
-        for d, g in zip(digits, letter, strict=True):
-            text.append(" " + d, f"bold {colour}")
-            text.append("   " + g + "\n", f"bold {p['accent']}")
-        text.append(f"\n {head.score:.1f}/100", f"bold {colour}")
-        if head.trend:
-            text.append(f"   {head.trend}", p["foreground-muted"])
-        text.append("\n\n ")
+            canvas.write(1, 1, f"commit {head.commit}", p["foreground-muted"])
+        look = app.look(on="surface")
+        art = px.Frame(width, self.ART_ROWS * 2, look.bg, light=look.light)
+        shake = px.score_art(art, t, head.score, head.grade, look)
+        _blit(canvas, art, 0, 2)
+        y = 2 + self.ART_ROWS
+
+        x = canvas.write(2 + shake, y, f"{shown:5.1f}/100", f"bold {colour}")
+        if head.trend and settled:
+            canvas.write(x + 3, y, head.trend, p["foreground-muted"])
+        y += 1
+        if settled:
+            state, mark, tone = (
+                ("HEALTHY", "✚", "success")
+                if head.score >= 80
+                else ("STABLE", "◆", "warning")
+                if head.score >= 60
+                else ("CRITICAL", "▲", "error")
+            )
+            alarm = head.score < 60 and t < px.COUNT + px.SLAM + px.MOOD and int(t * 6) % 2 == 0
+            style = f"bold reverse {p[tone]}" if alarm or t < px.COUNT + 0.1 else f"bold {p[tone]}"
+            canvas.write(2, y, f" {mark} {state} ", style)
+        y += 2
+
+        x = 2
         for sev in td.SEVERITIES:
-            n = head.counts[sev]
+            n = round(head.counts[sev] * k)
             style = p[td.SEVERITY_STYLE[sev]] if n else p["foreground-muted"]
-            text.append(f"{td.SEVERITY_MARK[sev]} {n} {sev}  ", style)
-        text.append("\n\n")
+            x = canvas.write(x, y, f"{td.SEVERITY_MARK[sev]} {n} {sev}", style) + 2
+        y += 2
+
+        bar_w = max(6, width - 38)
         for row in td.category_rows(self.report):
-            text.append(f" {row.label:<16}", p["foreground"])
+            if y >= height:
+                break
+            x = canvas.write(1, y, f"{td.clip(row.label, 15):<16}", p["foreground"])
             if row.score is None:
-                text.append("not assessed\n", p["foreground-muted"])
+                canvas.write(x, y, "not assessed", p["foreground-muted"])
+                y += 1
                 continue
             value = row.score * k
-            filled, empty = td.bar(value, 18)
-            text.append(filled, p[td.score_style(value)])
-            text.append(empty, p["panel"])
-            text.append(f" {value:5.1f}", f"bold {p[td.score_style(value)]}")
+            ramp = [px.int_hex(c) for c in px.score_palette(value)]
+            cells = value / 100 * bar_w
+            glint = (t * 30) % (bar_w + 30) - 10 if t < px.COUNT + 1.5 else -99
+            for c in range(bar_w):
+                if c < int(cells) or (c < cells and cells - c >= 0.5):
+                    top, bottom = (
+                        (ramp[-1], ramp[-2]) if abs(c - glint) < 1.5 else (ramp[5], ramp[3])
+                    )
+                else:
+                    top, bottom = p["panel"], p["surface"]
+                canvas.put(x + c, y, "▀", f"{top} on {bottom}")
+            x = canvas.write(x + bar_w, y, f" {value:5.1f}", f"bold {p[td.score_style(value)]}")
             if row.depth != "shallow":
-                text.append(f" {row.depth}", p["accent"])
-            text.append("\n")
-        return text
+                canvas.write(x + 1, y, row.depth, p["accent"])
+            y += 1
+        return canvas
 
 
 class IssueTable(DataTable[Text]):
@@ -301,15 +521,15 @@ class DrRepoApp(App[None]):
     #topbar { height: 1; padding: 0 1; background: $panel; color: $foreground; }
     #body { height: 1fr; }
     #home { align: center middle; }
-    #logo { width: 100%; content-align: center middle; margin-top: 1; }
+    #splash { width: 100%; height: 15; margin-top: 1; }
     #tips { width: 100%; text-align: center; color: $foreground-muted; margin: 1 0; }
     #recent { width: 64; max-height: 9; margin: 0 0 0 0; border: round $panel; background: $surface; }
     #recent:focus { border: round $primary; }
     #home-inner { width: 100%; height: auto; align: center top; }
     #run { padding: 1 2; }
     #run-title { text-style: bold; color: $primary; margin-bottom: 1; }
-    #heartbeat { height: 4; margin-bottom: 1; }
-    #run-status { height: 1; margin-bottom: 1; }
+    #heartbeat { height: 7; margin-bottom: 1; }
+    #run-status { height: 3; margin-bottom: 1; }
     #run-log { border: round $panel; background: $surface; height: 1fr; }
     #report { layout: horizontal; }
     #score { width: 58; height: 100%; padding: 1 1; border: round $panel; background: $surface; }
@@ -340,18 +560,31 @@ class DrRepoApp(App[None]):
         config: Config,
         *,
         service_factory: ServiceFactory | None = None,
+        store_factory: StoreFactory | None = None,
         theme: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self._service_factory = service_factory or _default_service
+        self._store_factory = store_factory or _default_store
         self._service: AnalysisService | None = None
+        self._store: ReportStore | None = None
         self._service_lock = threading.Lock()
+        self._store_lock = threading.Lock()
+        self._warming = False
         self._palette: dict[str, str] | None = None
+        self._colours: dict[tuple[Any, ...], list[str]] = {}
+        self._look: px.Look | None = None
         self._cancel = threading.Event()
         self.running = False
+        self.run_failed = False
+        self.run_steps = 0
+        self._run_started = self._run_ended = 0.0
         self._quit_armed = False
+        self._run_thread: threading.Thread | None = None
         self.report: dict[str, Any] | None = None
+        # Reports opened in this session, newest first: reopened without a read.
+        self._session: dict[str, dict[str, Any]] = {}
         self.recent: list[str] = []
         self._issue_rows: list[td.IssueRow] = []
         for spec in td.THEMES.values():
@@ -381,7 +614,7 @@ class DrRepoApp(App[None]):
         yield Static(id="topbar")
         with ContentSwitcher(initial="home", id="body"):
             with VerticalScroll(id="home"):
-                yield Logo(id="logo")
+                yield Splash(id="splash")
                 yield Static(self._tips(), id="tips")
                 with Horizontal(id="home-inner"):
                     yield OptionList(id="recent", markup=False)
@@ -397,7 +630,7 @@ class DrRepoApp(App[None]):
                     yield Static(id="detail")
             yield RichLog(id="text", wrap=True, markup=False)
         with Horizontal(id="prompt-row"):
-            yield Static("❯", id="caret")
+            yield Caret(id="caret")
             yield Input(
                 placeholder="Paste a GitHub URL or owner/repo, or type / for commands",
                 id="prompt",
@@ -417,6 +650,8 @@ class DrRepoApp(App[None]):
         if self._unknown_theme:
             self.toast(f"Unknown theme {self._unknown_theme}; using {self.theme}.", "warning")
         self._background(self._load_recent, self._show_recent, quiet=True)
+        # After the start screen settles (or at the first keystroke, below).
+        self.set_timer(2.2, self._warm)
 
     def _tips(self) -> Text:
         text = Text(justify="center")
@@ -446,7 +681,7 @@ class DrRepoApp(App[None]):
         text.append(f"   theme {self.theme}", p["foreground-muted"])
         if self.running:
             text.append("   ● running", f"bold {p['accent']}")
-        self.query_one("#topbar", Static).update(text)
+        self.query_one("#topbar", Static).update(text, layout=False)
 
     # ---------------------------------------------------------- colours ---
 
@@ -467,14 +702,42 @@ class DrRepoApp(App[None]):
         return self._palette
 
     def ramp(self, n: int) -> list[str]:
-        spec = td.THEMES.get(self.theme)
-        stops = spec.gradient if spec else (self.palette["secondary"], self.palette["primary"])
-        return td.gradient(stops, n)
+        """`n` colours along the theme's gradient (cached: widgets ask every frame)."""
+        key = ("ramp", n)
+        if key not in self._colours:
+            spec = td.THEMES.get(self.theme)
+            p = self.palette
+            stops = spec.gradient if spec else (p["secondary"], p["primary"])
+            self._colours[key] = td.gradient(stops, n)
+        return self._colours[key]
+
+    def blend(self, keys: tuple[str, ...], n: int) -> list[str]:
+        """`n` colours from one palette colour to the next through `keys` (cached)."""
+        key = ("blend", keys, n)
+        if key not in self._colours:
+            self._colours[key] = td.gradient(tuple(self.palette[k] for k in keys), n)
+        return self._colours[key]
+
+    def look(self, on: str = "background") -> px.Look:
+        """The theme as the pixel scenes need it: the colour they are drawn on
+        (`background`, or `surface` inside a panel), the ramp, how much light."""
+        if self._look is None:
+            spec = td.THEMES.get(self.theme)
+            ramp = px.hexes(*spec.ramp) if spec else px.STONE
+            dark = spec.dark if spec else True
+            bg = int(self.palette["background"].lstrip("#"), 16)
+            self._look = px.Look(bg=bg, ramp=ramp, light=1.0 if dark else 0.35)
+        if on == "background":
+            return self._look
+        return dataclasses.replace(self._look, bg=int(self.palette[on].lstrip("#"), 16))
 
     def _on_theme_changed(self, _theme: Theme) -> None:
         self._palette = None
+        self._look = None
+        self._colours.clear()
         self._topbar()
-        self.query_one("#score", ScorePanel).redraw()
+        for widget in self.query(FxWidget):
+            widget.refresh()
         if self.report is not None:
             self.fill_issues(None)
 
@@ -485,6 +748,27 @@ class DrRepoApp(App[None]):
             if self._service is None:
                 self._service = self._service_factory(self.config)
             return self._service
+
+    def store(self) -> ReportStore:
+        """The report store, for reading: cheap, unlike the service."""
+        with self._store_lock:
+            if self._store is None:
+                self._store = self._store_factory(self.config)
+            return self._store
+
+    def _warm(self) -> None:
+        """Build the service in the background before the first audit needs it."""
+        if self._service is None and not self._warming:
+            self._warming = True
+            self._background(self.service, lambda _service: None, quiet=True)
+
+    @on(Input.Changed, "#prompt")
+    def _typing(self, _event: Input.Changed) -> None:
+        self._warm()
+
+    def run_elapsed(self) -> float:
+        end = time.monotonic() if self.running else self._run_ended
+        return max(0.0, end - self._run_started)
 
     def _post(self, callback: Callable[..., Any], *args: Any) -> None:
         """Run `callback` on the UI thread and wait for it. Never raises into the
@@ -503,8 +787,8 @@ class DrRepoApp(App[None]):
         done: Callable[[Any], None],
         *,
         quiet: bool = False,
-    ) -> None:
-        """Run `work` on a daemon thread (quitting never waits for it), then `done`."""
+    ) -> threading.Thread:
+        """Run `work` on a daemon thread, then `done` on the UI thread."""
 
         def target() -> None:
             try:
@@ -515,7 +799,9 @@ class DrRepoApp(App[None]):
                 return
             self._post(done, result)
 
-        threading.Thread(target=target, daemon=True, name="drrepo-tui").start()
+        thread = threading.Thread(target=target, daemon=True, name="drrepo-tui")
+        thread.start()
+        return thread
 
     def _progress(self, message: str) -> None:
         if self._cancel.is_set():
@@ -561,15 +847,14 @@ class DrRepoApp(App[None]):
             return
         args = command.args
         repo = args["repo"]
-        self.running = True
+        self.running, self.run_failed, self.run_steps = True, False, 0
+        self._run_started = time.monotonic()
         self._cancel.clear()
         title = {"audit": "Auditing", "quick": "Quick audit of", "diff": "Comparing"}[command.name]
         self.query_one("#run-title", Static).update(Text(f"{title} {repo}"))
-        heartbeat = self.query_one("#heartbeat", Heartbeat)
-        heartbeat.flat = False
-        log = self.query_one("#run-log", RichLog)
-        log.clear()
-        self.query_one("#run-status", RunStatus).start("Starting")
+        self.query_one("#heartbeat", Heartbeat).flat = False
+        self.query_one("#run-log", RichLog).clear()
+        self.query_one("#run-status", RunStatus).message = "Starting"
         self._show("run")
         self._topbar()
 
@@ -591,16 +876,25 @@ class DrRepoApp(App[None]):
                 self._show_diff(result)
             else:
                 self.open_report(result)
-                if repo not in self.recent:
-                    self.recent.insert(0, repo)
                 self._background(self._load_recent, self._show_recent, quiet=True)
 
-        self._background(work, done)
+        self._run_thread = self._background(work, done)
+
+    def wait_for_run(self, timeout: float) -> bool:
+        """After quitting mid-run: give the cancelled run `timeout` seconds to stop
+        at its next step, so the pipeline's cleanup still deletes the clone.
+        True if it stopped."""
+        thread = self._run_thread
+        if thread is None or not thread.is_alive():
+            return True
+        self._cancel.set()
+        thread.join(timeout)
+        return not thread.is_alive()
 
     def _finish_run(self) -> None:
         self.running = False
-        status = self.query_one("#run-status", RunStatus)
-        status.done = True
+        self._run_ended = time.monotonic()
+        self.query_one("#run-status", RunStatus).refresh()
         self._topbar()
 
     def _on_progress(self, message: str) -> None:
@@ -608,16 +902,18 @@ class DrRepoApp(App[None]):
         if status.message and status.message != "Starting":
             line = Text()
             line.append(" ✓ ", f"bold {self.palette['success']}")
+            line.append(f"{self.run_elapsed():6.1f}s  ", self.palette["foreground-muted"])
             line.append(status.message)
             self.query_one("#run-log", RichLog).write(line)
+        self.run_steps += 1
         status.message = message
 
     def _failed(self, message: str) -> None:
         if self.running:
+            self.run_failed = True
             self._finish_run()
             self.query_one("#heartbeat", Heartbeat).flat = True
-            status = self.query_one("#run-status", RunStatus)
-            status.message = message
+            self.query_one("#run-status", RunStatus).message = message
         self.toast(message, "error")
 
     def toast(self, message: str, severity: str = "information") -> None:
@@ -630,6 +926,11 @@ class DrRepoApp(App[None]):
 
     def open_report(self, report: dict[str, Any]) -> None:
         self.report = report
+        name = td.headline(report).name
+        self._session.pop(name, None)
+        # Newest first, and only as many as the recent list shows: reports are big.
+        self._session = dict(list({name: report, **self._session}.items())[:SESSION_REPORTS])
+        self.recent = [name, *(r for r in self.recent if r != name)]
         self.query_one("#score", ScorePanel).show(report)
         self.fill_issues(None)
         self._show("report")
@@ -676,7 +977,9 @@ class DrRepoApp(App[None]):
         detail = self.query_one("#detail", Static)
         issues = (self.report or {}).get("issues") or []
         if index is None or index >= len(issues):
-            detail.update(Text("No issues at this filter.", self.palette["foreground-muted"]))
+            detail.update(
+                Text("No issues at this filter.", self.palette["foreground-muted"]), layout=False
+            )
             return
         issue = issues[index]
         p = self.palette
@@ -685,7 +988,7 @@ class DrRepoApp(App[None]):
         for heading, value in td.issue_detail(issue):
             text.append(f"{heading:<9}", f"bold {p['primary']}")
             text.append(value + "\n")
-        detail.update(text)
+        detail.update(text, layout=False)
 
     def open_issue_link(self) -> None:
         from drrepo.interfaces.ui_data import issue_links
@@ -747,7 +1050,7 @@ class DrRepoApp(App[None]):
     def _runs(self, repo: str) -> list[dict[str, Any]]:
         from drrepo.models import RepoRef
 
-        runs: list[dict[str, Any]] = self.service().store.runs(RepoRef.parse(repo).html_url)
+        runs: list[dict[str, Any]] = self.store().runs(RepoRef.parse(repo).html_url)
         return runs
 
     def _show_history(self, repo: str, runs: list[dict[str, Any]]) -> None:
@@ -770,14 +1073,20 @@ class DrRepoApp(App[None]):
         self._show_text(f"history: {repo}", lines)
 
     def _load_recent(self) -> list[dict[str, Any]]:
-        listed: list[dict[str, Any]] = self.service().list_reports()
+        listed: list[dict[str, Any]] = self.store().recent_reports(20)
         return listed
 
     def _show_recent(self, entries: list[dict[str, Any]]) -> None:
         options = self.query_one("#recent", OptionList)
         options.clear_options()
-        names = []
-        for entry in entries[:8]:
+        session = [
+            {"repository": name, "overall_score": report.get("overall_score")}
+            for name, report in self._session.items()
+        ]
+        names: list[str] = []
+        for entry in [*session, *entries]:
+            if len(names) >= 8:
+                break
             name = one_line(entry.get("repository") or "", 80)
             if not name or name in names:
                 continue
@@ -798,9 +1107,14 @@ class DrRepoApp(App[None]):
         name = event.option.id
         if not name:
             return
+        if name in self._session:
+            self.open_report(self._session[name])
+            return
 
         def work() -> dict[str, Any] | None:
-            return self.service().latest_report(name)
+            from drrepo.models import RepoRef
+
+            return self.store().latest_report(RepoRef.parse(name).html_url)
 
         def done(report: dict[str, Any] | None) -> None:
             if report is None:
@@ -867,7 +1181,7 @@ class DrRepoApp(App[None]):
     def action_escape(self) -> None:
         if self.running:
             self._cancel.set()
-            self.query_one("#run-status", RunStatus).message = "Cancelling (at the next step)"
+            self.query_one("#run-status", RunStatus).message = "Cancelling at the next step"
             return
         self.query_one("#prompt", Input).focus()
 
@@ -881,5 +1195,13 @@ class DrRepoApp(App[None]):
 
 
 def run(config: Config, theme: str | None = None) -> int:
-    DrRepoApp(config, theme=theme).run()
+    app = DrRepoApp(config, theme=theme)
+    app.run()
+    if app.running and not app.wait_for_run(0):
+        print("Stopping the run and removing its clone...", file=sys.stderr)
+        if not app.wait_for_run(CLEANUP_SECONDS):
+            print(
+                "The run did not stop in time; its clone may be left in the temp folder.",
+                file=sys.stderr,
+            )
     return 0
