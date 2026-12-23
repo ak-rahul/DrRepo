@@ -82,7 +82,7 @@ def test_bandit_skips_asserts_and_excludes_tests(tmp_path, fake_run):
     result = run_bandit(tmp_path)
     assert result.findings[0]["file"] == "app/run.py"
     argv = fake_run.calls[0]["argv"]
-    assert argv[argv.index("--skip") + 1] == "B101"
+    assert argv[argv.index("--skip") + 1] == "B101,B404,B603"
     assert "*/tests/*" in argv[argv.index("-x") + 1]
 
 

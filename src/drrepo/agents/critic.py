@@ -34,9 +34,8 @@ from pydantic import BaseModel, Field
 
 from drrepo.agents import prompts
 from drrepo.agents.grounding import UNVERIFIED_MARK
-from drrepo.agents.llm import LLMRuntime
+from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
-from drrepo.log import logger
 from drrepo.models import Issue, Severity
 from drrepo.recon.files import read_text_file
 from drrepo.untrusted import fence, sanitize
@@ -188,7 +187,7 @@ def review(llm: LLMRuntime, issues: list[Issue], clone_root: str) -> CriticResul
     except Exception as e:
         # No verdict at all: lowered like any unjudged finding, so a failed or
         # unaffordable critic call can't let an injected severe finding through.
-        logger.warning(f"Critic call failed, lowering severe agent findings: {e}")
+        log_llm_failure("Critic call failed, lowering severe agent findings", e)
         result = CriticResult(issues=list(issues), error=type(e).__name__)
         for index in indexes:
             result.issues[index] = _unjudged(issues[index], "unavailable")

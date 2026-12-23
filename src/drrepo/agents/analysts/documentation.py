@@ -20,8 +20,7 @@ from drrepo.agents.analysts.base import (
     collector_data,
     issue_penalty,
 )
-from drrepo.agents.llm import LLMRuntime
-from drrepo.log import logger
+from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.models import Category, Issue, Location, Severity
 
 _CRITICAL_SECTIONS = {"Installation", "Usage"}
@@ -235,7 +234,7 @@ class DocumentationAnalyst(Analyst):
                 clone_root,
             )
         except Exception as e:
-            logger.warning(f"documentation rubric failed ({e}); using README metrics only")
+            log_llm_failure("documentation rubric failed, using README metrics only", e)
             return dataclasses.replace(
                 assessment,
                 notes=[

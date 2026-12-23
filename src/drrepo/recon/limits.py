@@ -53,7 +53,7 @@ from drrepo.log import logger
 # Where container mode mounts the clone; scanners report paths under it.
 CONTAINER_ROOT = "/repo"
 # The container's own size-capped tmpfs (not a host path); also its HOME.
-CONTAINER_TMP = "/tmp"  # noqa: S108
+CONTAINER_TMP = "/tmp"  # noqa: S108  # nosec B108
 CONTAINER_USER = "65534:65534"  # nobody
 CONTAINER_PIDS_LIMIT = 256
 DEFAULT_TMPFS_MB = 512

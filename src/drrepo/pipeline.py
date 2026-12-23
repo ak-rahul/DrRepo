@@ -95,6 +95,9 @@ from drrepo.report.synthesis import dependency_inventory, synthesize_report
 from drrepo.version import __version__
 
 ProgressCallback = Callable[[str], None]
+# How far past its planned cost (`RunContext.deep_estimate`, halved for lite) one
+# investigation may run before it must submit what it found.
+INVESTIGATION_TOKEN_SLACK = 1.5
 
 
 def _no_progress(_message: str) -> None:
@@ -442,6 +445,16 @@ class Workflow:
         max_tool_calls = ctx.config.max_tool_calls_per_investigator
         if depth is InvestigationDepth.LITE:
             max_tool_calls = max(1, max_tool_calls // 2)
+        # The investigation's share of the budget the planner priced it at, with room
+        # to run over (so measured costs can grow the next run's estimate). Without
+        # it one long investigation spent a whole run's budget and starved the rest.
+        estimate, _source = ctx.deep_estimate()
+        token_cap = int(
+            estimate
+            * INVESTIGATION_TOKEN_SLACK
+            * depth.budget_units
+            / InvestigationDepth.DEEP.budget_units
+        )
 
         tool_args: dict[str, Any] = {
             "clone_root": clone_root,
@@ -475,6 +488,7 @@ class Workflow:
                 reserve_tokens=ctx.config.max_tokens,
                 max_issues=ctx.config.max_agent_issues_per_category,
                 provider=ctx.config.model_provider,
+                token_cap=token_cap,
             )
 
         try:

@@ -218,6 +218,8 @@ def _fixed_versions(record: dict[str, Any], ecosystem: str, name: str) -> list[s
         if (normalize_pypi_name(pkg_name) if ecosystem == "PyPI" else pkg_name) != norm:
             continue
         for rng in affected.get("ranges", []) or []:
+            if rng.get("type") == "GIT":  # a commit hash, not a release to upgrade to
+                continue
             fixed.extend(ev["fixed"] for ev in rng.get("events", []) if "fixed" in ev)
     return list(dict.fromkeys(fixed))
 

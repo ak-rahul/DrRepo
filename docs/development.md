@@ -65,6 +65,14 @@ When to use it:
 - **Updating the baseline:** after an intentional scoring change, run `--update-baseline` and commit the new baseline with the change that caused it.
 - **CI:** the integration job runs the shallow eval on every push and same-repository PR, and writes the table to the job summary. The baseline is recorded without semgrep, so CI runs the eval with `ENABLE_SEMGREP=false`.
 
+**What to watch.** A change to the scoring, the prompts or the tools should move at least one of these, and none the wrong way:
+- **Reproducibility:** the same commit audited with `drrepo quick` gives an identical report (target 100%; `quick` makes no LLM call).
+- **Agent precision:** the share of agent findings labeled true positive, per instruction hash (aim above 80%).
+- **Grounding drop rate:** the share of agent findings grounding removed or capped; it should fall as prompts improve.
+- **Critic agreement:** how often a critic downgrade or dispute matches a labeled false positive.
+- **Recall** of the known issues in `evals/repos.toml`.
+- **Cost:** tokens and wall time per analysis.
+
 ## Extending
 
 **A collector.** Write `collect_<name>(...) -> CollectorResult` in `recon/`, documenting the `data` schema in its docstring and returning `skipped`/`error` with a `detail` rather than raising. Add a `CollectorSpec` to `pipeline.COLLECTORS` (set `needs_clone`, and `after` if it consumes another collector's output). The graph wiring and `defer` are derived automatically. Read its output in an analyst with `collector_data(recon, "<name>")`. [examples/custom_collector.py](../examples/custom_collector.py) is a complete, tested walk-through.

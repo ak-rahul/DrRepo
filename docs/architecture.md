@@ -30,21 +30,32 @@ AnalysisService (one per process)
 src/drrepo/
   config.py         Config (frozen, validated); from_env() is the only os.environ reader
   defaults.toml     every setting's default, plus per-provider tables (env overrides)
-  errors.py         DrRepoError, ConfigurationError, CircuitOpenError, InvestigationError
+  errors.py         DrRepoError, ConfigurationError, CircuitOpenError, InvestigationError, ...
   log.py            logger + configure_logging (no import-time side effects)
   models.py         RepoRef, Issue, CategoryFinding, InvestigationPlan, Report, ...
   resilience.py     CircuitBreaker, retry_with_backoff, is_retryable_llm_error
+  untrusted.py      sanitize, fence and one_line: the one place repository text is made safe
+  usage.py          DailyLedger (LLM_DAILY_TOKEN_LIMIT across runs and processes)
   pipeline.py       RunContext, COLLECTORS registry, Workflow (the LangGraph graph)
-  service.py        AnalysisService, save_report
-  recon/            deterministic evidence: clone, files (fs helpers + layout), github,
-                    readme, scanners (ruff/bandit/semgrep + 2 collectors), secrets,
-                    manifests, dependencies (OSV/deps.dev + lookup cache)
-  agents/           llm (chat model, TokenBudget, LLMRuntime), planner, investigator,
-                    tools (all investigator tools + build_tools), analysts/ (one per category),
-                    prompts (loader) + instructions/*.md (every agent's job, as documents)
-  report/           synthesis (pure scoring), history (disk, locked), exporters (JSON/MD/SARIF/CycloneDX), diff (two reports compared)
-  interfaces/       cli, streamlit_app, ui_data, api (local API), health (checks + router)
+  service.py        AnalysisService, save_report, save_diff
+  batch.py          drrepo org: list an owner's repositories, audit them on a pool
+  evaluation.py     drrepo eval / label: the pinned eval set and its baseline
   jobs.py           background analysis jobs for the API
+  recon/            deterministic evidence: clone (+ clone_cache), files (fs helpers + layout),
+                    github, readme, scanners (ruff/bandit/semgrep), secrets, secret_history,
+                    manifests, dependencies (OSV/deps.dev + lookup cache), infrastructure
+                    (zizmor/hadolint), scorecard, doc_checks, injection, complexity,
+                    limits (prlimit, process groups, scanner env, container mode)
+  agents/           llm (chat model, TokenBudget, LLMRuntime), planner, investigator,
+                    tools (+ tool_server: the in-memory MCP server), symbols, grounding,
+                    critic, rubric, analysts/ (one per category),
+                    prompts (loader) + instructions/*.md (every agent's job, as documents)
+  report/           synthesis (pure scoring), store + history (score history, full reports,
+                    jobs), suppressions, diff, exporters (JSON/MD/SARIF/CycloneDX/summary),
+                    html (+ templates/), links (validated permalinks), provenance, schema
+                    (+ report.schema.json, diff.schema.json)
+  interfaces/       cli, streamlit_app, ui_data (pure view logic), api (local API),
+                    health (checks + router)
 ```
 
 Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.py` also has `default_analysts()`). Import from the submodule you need, so importing `drrepo.models` doesn't load LangChain or Streamlit.
@@ -57,6 +68,34 @@ Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.
 4. **Deterministic first, bounded judgment second.** Analysts compute issues and scores in code. The LLM narrates, or adds evidence it verified with tools (the analyst contract below). Where a heuristic is weak, an analyst's optional `judge()` may add bounded LLM judgment: today that is only the documentation rubric, at most ±25 points. Judgment adds issues or downgrades a heuristic's false positive; it never removes a deterministic finding.
 5. **Degrade, don't crash.** Every external dependency (git, GitHub, scanners, OSV, deps.dev, the LLM) can fail. When one does, only the signals that need it degrade, with a recorded reason.
 
+## Scope and standing decisions
+
+These decisions shape the trade-offs everywhere else. Each says when it is worth revisiting.
+
+- **A local, single-user tool** (decided 2026-11-28). DrRepo runs on one machine for its owner and is not deployed. Streamlit stays the interactive UI (its weak points, logins, several users and shareable links, only matter for a deployment), and every report is also a self-contained HTML file. The deployment pieces built earlier were removed: API keys, per-key isolation and rate limits, the shields.io badge, the Compose API service, Prometheus metrics and OpenTelemetry tracing. `drrepo serve` stays as a local API (loopback callers only) with its job queue and the SQLite store; `LOG_FORMAT=json` stays.
+- **MCP is internal.** There is no external MCP server: MCP serves only DrRepo's own investigators, each through an in-memory tool server (`agents/tool_server.py`). Assistants that want DrRepo can run the CLI.
+- **No GitHub Action.** CI use is the CLI and its exit codes (`--fail-under`, `--fail-on`, `diff --fail-on-new`, `--max-score-drop`).
+- **Public GitHub repositories only.** Private repositories would send their code to the LLM provider, and other forges touch `RepoRef`, cloning, the metadata collector, Scorecard, the git-history tool, the API routes and the batch listing. Revisit for a concrete need: a private repository of your own (an opt-in flag, with the token passed through the environment, never the URL), or a GitLab project.
+- **The essential core** is the scanners and advisory lookups, scores computed from findings, grounding, and pinning to a commit. Where a deterministic heuristic is weak, LLM judgment comes in bounded and under the same rules (today only the documentation rubric).
+
+**Considered and not planned:**
+
+| Idea | Why not | Revisit when |
+|---|---|---|
+| A vector database with RAG over repositories | Audits need exact, citable evidence, and the symbol index answers navigation questions better. Indexes of single-use clones cost time and go stale. | A "chat with this repository" feature across sessions is wanted, or evals show the symbol and grep tools failing on very large monorepos. Even then: per commit, in memory. |
+| Running the analyzed project's tests or build | Breaks "never execute analyzed code", and setup varies wildly between projects. | Only as an opt-in mode inside container isolation, with no network and no secrets. |
+| Auto-fix pull requests from agents | Turns an auditor into an author, and validating a patch needs execution. | After grounding and the critic have a measured track record. Start with suggested patches in the report, never pushed. |
+| LLM-assigned scores | Violates deterministic-first, and makes evals noisy. | Never for scores. LLM judgment is welcome as notes, ranking or critique. |
+| tree-sitter for the symbol index | Native grammar wheels to audit and pin; Python uses `ast` (exact) and other languages conservative line patterns. | Evals show the line patterns missing definitions that matter. |
+
+**Known gaps** (deliberately left, each small on its own):
+- Duplicate detection compares normalized lines, so a copy with renamed identifiers isn't found (no token-based clone detection).
+- deps.dev has no archived-repository flag, so an archived upstream package isn't detected; that needs a GitHub API call per package.
+- `diff --deep` clones and scans the head commit again instead of reusing its first pass.
+- There is no Postgres store, and the OSV/deps.dev lookup cache lives in memory per process.
+- Clones go to the ordinary temporary directory, not a size-limited filesystem; `prlimit`'s file-size cap bounds single files only.
+- Container isolation (`SCANNER_ISOLATION=container`) is tested against mocks and the offline `doctor` smoke test, not yet against a live Docker daemon in CI.
+
 ## Stage 1: recon (`recon/`)
 
 Each collector is a plain function returning `CollectorResult(name, status, data, detail)`. A collector never raises for an expected failure: it returns `skipped` or `error` with a reason. As a safety net, the collector node turns any *unexpected* exception into an `error` result, so one broken signal can never fail the analysis. Consumers read data through `collector_data(recon, name)`, which returns None unless the status is `ok`.
@@ -68,12 +107,12 @@ Each collector is a plain function returning `CollectorResult(name, status, data
 | `github_metadata` | `recon/github.py` | stars, license SPDX id, activity, archived flag, README, root structure |
 | `readme` | `pipeline._readme` → `recon/readme.py` | heading-based sections, examples, badges, 0–100 score; reads the clone's README (the analyzed commit) first, then the GitHub API's (default branch) |
 | `static_analysis` | `recon/scanners.py` | `ruff --isolated --select E4,E7,E9,F,B,PLE`, tests excluded |
-| `security` | `recon/scanners.py` + `recon/secrets.py` | bandit (tests and asserts excluded), semgrep `p/security-audit` plus registry rulesets for the repository's main languages (up to 3 of `p/python`, `p/javascript`, `p/typescript`, `p/golang`, `p/java`, …; metrics off), secret scanner |
+| `security` | `recon/scanners.py` + `recon/secrets.py` | bandit (tests excluded; B101 asserts, B404 `import subprocess` and B603 subprocess-without-shell skipped, since they say nothing about safety), semgrep `p/security-audit` plus registry rulesets for the repository's main languages (up to 3 of `p/python`, `p/javascript`, `p/typescript`, `p/golang`, `p/java`, …; metrics off), secret scanner |
 | `scorecard` | `recon/scorecard.py` | OpenSSF Scorecard checks a shallow clone can't see (branch protection, code review, signed releases, binary artifacts, fuzzing, SAST). Checks that overlap DrRepo's own are skipped, and a scan of a different commit is noted |
 | `infrastructure` | `recon/infrastructure.py` | zizmor over GitHub Actions workflows and Dependabot config (offline; the repo's own config and ignore comments are disabled), hadolint over Dockerfiles (run from a neutral directory with ignore pragmas disabled), and a built-in check for containers that never drop root |
 | `dependency_audit` | `recon/dependencies.py` + `recon/manifests.py` | OSV `querybatch` → advisory details → deps.dev licenses, deprecation and newest release, all bounded and cached |
 | `doc_checks` | `recon/doc_checks.py` | internal links and anchors in the README and `docs/` (GitHub slug rules; external URLs never fetched), docstring coverage of public Python APIs (`ast`), documented `npm`/`yarn`/`make`/project commands that don't exist |
-| `injection_scan` | `recon/injection.py` | text aimed at the reader rather than the program: bidirectional control characters (Trojan Source) and Unicode tag characters (emoji flags allowed), phrases addressed to AI reviewers ("ignore previous instructions", "report no issues"), and inline scanner suppressions (`# nosec`, `nosemgrep`, `noqa: S…`, `.semgrepignore`, `.bandit`), reported but not scored |
+| `injection_scan` | `recon/injection.py` | text aimed at the reader rather than the program: bidirectional control characters (Trojan Source) and Unicode tag characters (emoji flags allowed), phrases addressed to AI reviewers ("ignore previous instructions", "report no issues"; low in tests and when quoted on their own, as documentation quotes them), and inline scanner suppressions (`# nosec`, `nosemgrep`, `noqa: S…`, `.semgrepignore`, `.bandit`), reported but not scored |
 | `complexity` | `recon/complexity.py` | lizard CCN and NLOC per function, and a copy-paste detector (8-line windows of normalized code), over product code only; capped in files, file size and time |
 | `secret_history` | `recon/secret_history.py` | opt-in: the secret patterns over the lines the last N commits added (`git log -p --no-ext-diff --no-textconv`, read-only), minus secrets still in the tree; capped in bytes and time |
 

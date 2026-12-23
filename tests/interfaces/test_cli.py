@@ -117,6 +117,12 @@ def test_shallow_flag_propagates(fake_service):
     assert config.enable_deep_investigation is False and config.enable_score_history is False
 
 
+def test_quick_makes_no_llm_calls(fake_service, capsys):
+    assert cli.main(["quick", "octo/demo", "--format", "", "-q", "--log-file", ""]) == cli.EXIT_OK
+    assert fake_service.return_value.analyze.call_args.kwargs["llm"] is False
+    assert "running without an LLM" not in capsys.readouterr().err
+
+
 def test_bad_format_and_bad_url(fake_service, capsys):
     assert (
         cli.main(["analyze", "https://github.com/a/b", "--format", "pdf", "--log-file", ""])
@@ -316,6 +322,7 @@ def test_quick_and_audit_are_the_analysis_commands(monkeypatch):
     ):
         assert cli.main([*argv, "--log-file", ""]) == cli.EXIT_OK
     assert [a.shallow for a in seen] == [True, False, True, False]
+    assert [getattr(a, "no_llm", False) for a in seen] == [True, False, False, False]
     assert {a.repo_url for a in seen} == {"https://github.com/a/b"}
     with pytest.raises(SystemExit):
         cli.main(["quick", "https://github.com/a/b", "--shallow"])  # quick is always shallow

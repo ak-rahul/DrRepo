@@ -31,6 +31,26 @@ class TestLogging:
                 logger.removeHandler(handler)
 
 
+def test_a_library_basic_config_cannot_take_over_the_console():
+    """The MCP SDK calls basicConfig(level=INFO) with a Rich handler when the tool
+    server starts; after configure_logging() that must be a no-op."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    configure_logging("INFO", log_file=None)
+    configure_logging("INFO", log_file=None)
+    try:
+        ours = [h for h in root.handlers if h not in before]
+        assert len(ours) == 1 and ours[0].level == logging.WARNING
+        intruder = logging.NullHandler()
+        logging.basicConfig(level=logging.INFO, handlers=[intruder])
+        assert intruder not in root.handlers
+    finally:
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+
+
 def test_json_log_lines():
     from drrepo.log import JsonFormatter
 

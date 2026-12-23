@@ -36,6 +36,21 @@ class TestService:
         assert [r["repository"] for r in service.list_reports()] == ["octo/demo"]
         assert (tmp_path / "h.json").exists()  # history recorded
 
+    def test_llm_false_is_fully_deterministic(self, tmp_path):
+        workflow = MagicMock()
+        workflow.run.side_effect = lambda repo, ctx, description, ref: dict(REPORT)
+        service = AnalysisService(
+            Config(groq_api_key="k", llm_daily_token_limit=1000),
+            llm_client=MagicMock(),
+            workflow=workflow,
+            store=JsonFileStore(tmp_path / "h.json"),
+        )
+        report = service.analyze("https://github.com/octo/demo", llm=False)
+        ctx = workflow.run.call_args.args[1]
+        assert not ctx.llm.available and not ctx.llm.for_role("narrative").available
+        assert "daily" not in report.get("llm_usage", {})  # no daily tokens reserved
+        assert service.llm_client is not None  # the next run may still use the LLM
+
     def test_recent_reports_survive_a_restart(self, tmp_path):
         workflow = MagicMock()
         workflow.run.side_effect = lambda repo, ctx, description, ref: dict(REPORT)
@@ -139,7 +154,10 @@ def test_compare_runs_both_commits_and_goes_deep_only_where_worse(tmp_path):
     assert (base_ref, head_ref, deep_ref) == ("main", "b" * 40, "b" * 40)
     assert not base_ctx.config.enable_deep_investigation
     assert not head_ctx.config.enable_deep_investigation
+    # Both sides are deterministic, so no score moves because a model graded them differently.
+    assert not base_ctx.llm.available and not head_ctx.llm.available
     assert deep_ctx.config.enable_deep_investigation and deep_ctx.deep_allowed == {"security"}
+    assert deep_ctx.llm.available and not deep_ctx.config.enable_llm_judgment
     assert diff["category_deltas"]["security"]["delta"] == -25.0
     assert [i["title"] for i in diff["new_issues"]] == ["New"]
     assert diff["deep_categories"] == ["security"]

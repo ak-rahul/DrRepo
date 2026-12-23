@@ -166,7 +166,8 @@ def _run_config(args: argparse.Namespace) -> Config:
         console_level="DEBUG" if args.verbose else "WARNING" if not args.quiet else "ERROR",
         fmt=config.log_format,
     )
-    missing = config.validate_for_llm()
+    wants_llm = not getattr(args, "no_llm", False) and getattr(args, "deep", True)
+    missing = config.validate_for_llm() if wants_llm else []
     if missing:
         print(
             f"warning: {', '.join(missing)} not set -- running without an LLM "
@@ -208,7 +209,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     try:
         report = AnalysisService(config).analyze(
-            args.repo_url, args.description, progress=progress, ref=args.ref
+            args.repo_url,
+            args.description,
+            progress=progress,
+            ref=args.ref,
+            llm=not getattr(args, "no_llm", False),
         )
     except (ValueError, SuppressionError) as e:
         print(f"error: {e}", file=sys.stderr)
@@ -931,15 +936,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("audit", aliases=["analyze"], parents=[common], help="audit a repository")
     audit_arguments(p)
     p.add_argument(
-        "--shallow", action="store_true", help="skip deep investigations (same as `quick`)"
+        "--shallow",
+        action="store_true",
+        help="skip deep investigations (LLM summaries and the rubric still run)",
     )
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser(
-        "quick", parents=[common], help="fast deterministic audit: no LLM investigations"
+        "quick", parents=[common], help="fast deterministic audit: no LLM calls at all"
     )
     audit_arguments(p)
-    p.set_defaults(func=cmd_analyze, shallow=True)
+    p.set_defaults(func=cmd_analyze, shallow=True, no_llm=True)
 
     p = sub.add_parser(
         "diff", parents=[common], help="what changed between two commits (new, worse, fixed)"

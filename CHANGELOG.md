@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- `drrepo quick` makes no LLM call at all: no planner, summaries or documentation rubric. Before, it still ran the rubric, which could move the documentation score by up to 25 points, so the same commit could score differently from run to run. `audit --shallow` keeps the summaries and the rubric. Python callers get the same with `AnalysisService.analyze(..., llm=False)`.
+- `drrepo diff` analyzes both commits without an LLM, and `--deep` skips the rubric on the head, so no score delta comes from a model grading the two commits differently.
+- bandit's B404 (the file imports `subprocess`) and B603 (a subprocess call without a shell, the safe form) are skipped like B101. They fired on nearly every repository that runs a command and, being many, outweighed real findings. Security scores of such repositories rise; re-record score baselines.
+- Text addressed to AI reviewers is `low` instead of `medium` when the phrase is quoted on its own (`"ignore previous instructions"`), as documentation and changelogs quote examples.
+
+### Fixed
+- One deep investigation could spend a run's whole token budget (seen live: 50,000 of 60,000 tokens on dependencies), leaving every other planned investigation skipped. With the budget enforced, each investigation now stops at 1.5 times what the plan priced it at and submits what it found.
+- A rejected `GH_TOKEN` (expired or revoked) no longer costs the GitHub metadata: the collector and the investigators' git-history tool retry without it, and the collector's detail says so. Without the metadata, Maintainability notes which checks didn't run, instead of silently scoring 100.
+- Dependency advisories no longer recommend upgrading "to" a git commit hash: OSV `GIT` ranges are ignored when choosing the fixed version.
+- Once an investigation started, the MCP SDK installed a Rich logging handler at INFO on the root logger, flooding the terminal with every HTTP request regardless of `-v`/`-q`. DrRepo now configures the root logger itself and starts the tool server at WARNING.
+- Failed LLM calls are logged with a short reason (HTTP status); the provider's raw message, which can carry account or organization ids, goes to the log file only and no longer to the console, which is often a CI log.
+
+### Documentation
+- `architecture.md` has a **Scope and standing decisions** section (local single-user scope, internal MCP, no GitHub Action, public GitHub only, ideas considered and not planned) and a list of known gaps, and its package layout lists every module.
+- `development.md` lists what an eval should watch: reproducibility, agent precision, grounding drop rate, critic agreement, recall and cost.
+
 ## [4.0.0] - 2026-12-23
 
 **Upgrading from 3.0.** Breaking changes:

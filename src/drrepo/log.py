@@ -19,6 +19,7 @@ from pathlib import Path
 LOGGER_NAME = "drrepo"
 _FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_ROOT_MARK = "_drrepo_root_handler"
 
 logger = logging.getLogger(LOGGER_NAME)
 # No handler until an entrypoint calls `configure_logging()`. Until then Python's
@@ -91,3 +92,23 @@ def configure_logging(
             logger.addHandler(file_handler)
 
     logger.setLevel(min(numeric_level, numeric_console))
+    _configure_root(formatter)
+
+
+def _configure_root(formatter: logging.Formatter) -> None:
+    """Give the root logger a WARNING-level stderr handler of DrRepo's own.
+
+    Third-party warnings then print in DrRepo's format, and a library that calls
+    `logging.basicConfig` itself (the MCP SDK does, with a Rich handler at INFO,
+    when the investigators' tool server starts) finds the root configured and
+    leaves it alone, so the CLI's log level holds.
+    """
+    root = logging.getLogger()
+    for handler in [h for h in root.handlers if getattr(h, _ROOT_MARK, False)]:
+        root.removeHandler(handler)
+        handler.close()
+    handler = logging.StreamHandler()  # stderr
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(formatter)
+    setattr(handler, _ROOT_MARK, True)
+    root.addHandler(handler)

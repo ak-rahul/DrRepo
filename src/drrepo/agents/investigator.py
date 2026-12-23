@@ -26,6 +26,7 @@ the report its recon findings.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -34,7 +35,13 @@ from typing import Any
 from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, Field
 
-from drrepo.agents.llm import LLMRuntime, estimate_tokens, extract_actual_tokens
+from drrepo.agents.llm import (
+    LLMRuntime,
+    describe_llm_error,
+    estimate_tokens,
+    extract_actual_tokens,
+    log_llm_failure,
+)
 from drrepo.errors import BudgetExhaustedError, CircuitOpenError, InvestigationError
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
@@ -114,30 +121,6 @@ def summarize_recon_data(recon_data: dict[str, Any]) -> dict[str, Any]:
     drop fields the agent can read itself (the README). The investigator can still
     `read_file`/`search_code` for anything trimmed."""
     return {name: _summarize_value(data) for name, data in recon_data.items()}
-
-
-_STATUS_REASONS = {
-    400: "the provider rejected the request",
-    401: "the provider rejected the API key",
-    403: "the provider refused access",
-    404: "the provider doesn't offer this model",
-    413: "the request is larger than the provider's per-request limit",
-    429: "rate limited by the provider",
-}
-
-
-def describe_llm_error(error: BaseException) -> str:
-    """A short, shareable reason for a failed LLM call. Reports end up in pull requests,
-    so the provider's raw message (account and organization ids) stays in the log."""
-    status = getattr(error, "status_code", None)
-    if status is None:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-    if isinstance(status, int):
-        reason = _STATUS_REASONS.get(status, "the provider failed")
-        if status == 429 and "per day" in str(error).lower():
-            reason = "the provider's daily quota is used up"
-        return f"{type(error).__name__} (HTTP {status}): {reason}"
-    return f"{type(error).__name__}: {str(error)[:200]}"
 
 
 def retry_after_seconds(error: BaseException) -> float | None:
@@ -315,21 +298,32 @@ _WRAP_UP_STEPS = 4
 
 
 def _tool_budget_middleware(
-    max_tool_calls: int, progress: _Progress | None = None, llm: LLMRuntime | None = None
+    max_tool_calls: int,
+    progress: _Progress | None = None,
+    llm: LLMRuntime | None = None,
+    token_cap: int | None = None,
 ) -> Any:
     """Run at most `max_tool_calls` real tool calls; answer any further call with
     BUDGET_SPENT, so the agent concludes with the evidence it has. The same answer
     comes once the run's enforced token budget can't cover another round trip
-    (the last call's cost plus a reply), so a spent budget ends the investigation
-    with its findings instead of failing it. A cancelled investigation runs no
-    further tool."""
+    (the last call's cost plus a reply), or once this investigation would pass its
+    own share of it (`token_cap`), so a spent budget ends the investigation with its
+    findings instead of failing it, and one investigation can't starve the rest of
+    the plan. A cancelled investigation runs no further tool."""
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
 
     def _tokens_left() -> bool:
         if llm is None or llm.budget is None or progress is None:
             return True
-        return llm.budget.can_afford(progress.last_call_tokens + llm.max_tokens)
+        next_call = progress.last_call_tokens + llm.max_tokens
+        if (
+            token_cap
+            and llm.budget.enforced
+            and llm.budget.used_by(llm.label) + next_call > token_cap
+        ):
+            return False
+        return llm.budget.can_afford(next_call)
 
     class ToolBudget(AgentMiddleware):
         def __init__(self) -> None:
@@ -453,6 +447,7 @@ def investigate(
     reserve_tokens: int = 0,
     max_issues: int | None = None,
     provider: str = "",
+    token_cap: int | None = None,
 ) -> InvestigationResult:
     """Run one bounded investigation. Raises `InvestigationError` on any failure.
 
@@ -468,7 +463,9 @@ def investigate(
     The run's token budget is checked before the first request (too little left:
     `InvestigationError`, skipped) and after every call (running out: no more
     tools, the agent submits what it has). With `provider="anthropic"` each
-    round trip reuses the provider's prompt cache for the unchanged prefix."""
+    round trip reuses the provider's prompt cache for the unchanged prefix.
+    `token_cap` is this investigation's share of an enforced budget: past it the
+    agent gets no more tools and submits, as when the whole budget runs out."""
     from langchain.agents import create_agent
     from langchain.agents.structured_output import ToolStrategy
 
@@ -483,7 +480,7 @@ def investigate(
     progress = _Progress()
     middleware: list[Any] = [
         _model_retry_middleware(deadline, llm, progress, fixed),
-        _tool_budget_middleware(max_tool_calls, progress, llm),
+        _tool_budget_middleware(max_tool_calls, progress, llm, token_cap),
         # Outside the output cap below, so a cut never removes the closing marker.
         _spotlight_middleware(),
     ]
@@ -531,7 +528,7 @@ def investigate(
             "skipped: the LLM circuit breaker is open (provider failing or quota exhausted)"
         ) from e
     except Exception as e:
-        logger.error(f"Investigator for {category.value} failed: {e}")
+        log_llm_failure(f"Investigator for {category.value} failed", e, level=logging.ERROR)
         raise InvestigationError(f"failed: {describe_llm_error(e)}") from e
 
     messages = result.get("messages", [])

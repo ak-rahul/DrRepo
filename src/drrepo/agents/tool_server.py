@@ -58,6 +58,9 @@ def build_tool_server(
     server = MCPServer(
         name=SERVER_NAME,
         version=__version__,
+        # The SDK calls logging.basicConfig with this level: at its default (INFO)
+        # an unconfigured process would print every HTTP request a run makes.
+        log_level="WARNING",
         instructions=(
             "Read-only tools for auditing one repository checkout: read and search files, "
             "navigate symbols, re-run scanners, look up advisories, and read git history. "

@@ -18,7 +18,7 @@ semgrep is installed as a separate uv tool rather than a project dependency beca
 ## CLI
 
 ```bash
-drrepo quick https://github.com/owner/repo            # fast, deterministic: no LLM investigations
+drrepo quick https://github.com/owner/repo            # fast, deterministic: no LLM call at all
 drrepo https://github.com/owner/repo                  # shorthand for `audit`
 drrepo quick owner/repo                               # `owner/repo` works wherever a URL does
 drrepo audit https://github.com/owner/repo \
@@ -30,7 +30,7 @@ drrepo audit https://github.com/owner/repo \
 |---|---|
 | `-d, --description` | context passed to the planner and investigators |
 | `--ref REF` | analyze a branch, tag, or full 40-character commit SHA instead of the default branch |
-| `--shallow` | no deep investigations for this run (`drrepo quick` is `audit --shallow`; `analyze` is an alias of `audit`) |
+| `--shallow` | no deep investigations for this run; LLM summaries and the documentation rubric still run. `drrepo quick` makes no LLM call at all, so the same commit always gets the same scores (`analyze` is an alias of `audit`) |
 | `--format` | any of `json,md,sarif,cdx,summary,html`: `cdx` is a CycloneDX 1.6 SBOM (`.cdx.json`), `summary` a short Markdown summary for PR comments (`.summary.md`), `html` a self-contained page to open in any browser; `''` writes nothing |
 | `-o, --output-dir` | default `reports/`. Files are named `<owner>__<repo>_<UTC timestamp>.<ext>`, e.g. `psf__requests_20261127-091500Z.json` |
 | `--json` | print the full JSON report to stdout (progress stays on stderr) |
@@ -51,7 +51,7 @@ drrepo diff https://github.com/owner/repo main <sha> \
     [--deep] [--fail-on-new high] [--max-score-drop 5] [--report-formats sarif,summary]
 ```
 
-`diff` analyzes both commits and reports what the change made better or worse: new, worsened (higher severity, more occurrences, or found in a file it wasn't in before) and fixed issues, and score deltas per category. An issue's identity is its category, tool and rule, compared file by file: code that only moved is unchanged, a rule fixed in one of its files is not "new plus fixed", and README findings follow the README across a rename. If either commit can't be cloned, `diff` fails (exit 1) instead of reporting everything as fixed. Both runs are deterministic. With `--deep`, the head commit is analyzed again with tool-calling investigations, but only in the categories that got worse, so tokens go where the change matters. Neither run is recorded in score history.
+`diff` analyzes both commits and reports what the change made better or worse: new, worsened (higher severity, more occurrences, or found in a file it wasn't in before) and fixed issues, and score deltas per category. An issue's identity is its category, tool and rule, compared file by file: code that only moved is unchanged, a rule fixed in one of its files is not "new plus fixed", and README findings follow the README across a rename. If either commit can't be cloned, `diff` fails (exit 1) instead of reporting everything as fixed. Both runs are deterministic and make no LLM call, so no delta comes from a model grading the two commits differently. With `--deep`, the head commit is analyzed again with tool-calling investigations, but only in the categories that got worse, so tokens go where the change matters; that run skips the documentation rubric for the same reason. Neither run is recorded in score history.
 
 It writes `<owner>__<repo>_diff_<stamp>.json` and `.md` (`--format`), and with `--report-formats` the head commit's report too. The diff document's contract is `src/drrepo/report/diff.schema.json`. `--fail-on-new SEVERITY` exits 3 when a new or worsened issue is at that severity or above, `--max-score-drop N` when the overall score falls by more than N, and `--fail-under` when the head score is below the floor.
 

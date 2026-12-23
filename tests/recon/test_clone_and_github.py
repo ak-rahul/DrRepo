@@ -214,5 +214,21 @@ class TestGithub:
         result = collect_github_metadata("https://github.com/octo/demo", config)
         assert result.status.value == "error" and fragment in result.detail
 
+    def test_rejected_token_retries_anonymously(self, config, monkeypatch):
+        rejected = MagicMock()
+        rejected.get_repo.side_effect = GithubException(401, {}, None)
+        anonymous = MagicMock(get_repo=MagicMock(return_value=_fake_repo()))
+        tokens: list[str] = []
+
+        def client(token: str) -> MagicMock:
+            tokens.append(token)
+            return rejected if token else anonymous
+
+        monkeypatch.setattr(github, "make_github_client", client)
+        result = collect_github_metadata("https://github.com/octo/demo", config)
+        assert tokens == ["test-token", ""]
+        assert result.ok and result.data["full_name"] == "octo/demo"
+        assert "rejected GH_TOKEN" in result.detail
+
     def test_invalid_url(self, config):
         assert collect_github_metadata("nope", config).status.value == "error"

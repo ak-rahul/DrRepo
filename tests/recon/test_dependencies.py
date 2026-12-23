@@ -24,7 +24,10 @@ VULN_RECORD = {
     "affected": [
         {
             "package": {"ecosystem": "PyPI", "name": "Requests"},
-            "ranges": [{"events": [{"introduced": "0"}, {"fixed": "2.31.0"}]}],
+            "ranges": [
+                {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.31.0"}]},
+                {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "506b3fa44aee"}]},
+            ],
         },
         {
             "package": {"ecosystem": "PyPI", "name": "other"},

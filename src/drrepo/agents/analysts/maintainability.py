@@ -10,6 +10,7 @@ from drrepo.agents.analysts.base import (
     Recon,
     aggregate,
     collector_data,
+    collector_detail,
     decay_score,
     issue_penalty,
     sort_issues,
@@ -61,6 +62,13 @@ class MaintainabilityAnalyst(Analyst):
                 "Maintainability could not be assessed: neither the clone nor GitHub metadata was available."
             )
 
+        notes = []
+        if github is None:
+            detail = collector_detail(recon, "github_metadata", "not collected")
+            notes.append(
+                f"GitHub metadata unavailable ({detail}): archive status, recent activity "
+                "and the checks that depend on popularity were not run."
+            )
         github = github or {}
         stars = int(github.get("stars") or 0)
         issues: list[Issue] = []
@@ -198,4 +206,5 @@ class MaintainabilityAnalyst(Analyst):
             score=decay_score(issue_penalty(issues), _SCALE),
             summary=summary,
             narrative_facts=facts,
+            notes=notes,
         )

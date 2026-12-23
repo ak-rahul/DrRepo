@@ -22,8 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from drrepo.agents import prompts
-from drrepo.agents.llm import LLMRuntime
-from drrepo.log import logger
+from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.models import (
     Category,
     CategoryFinding,
@@ -235,8 +234,8 @@ class Analyst(ABC):
                 facts = fence("FACTS", assessment.narrative_facts)
                 summary = sanitize(llm.complete(self.narrative_prompt, facts), 1200) or summary
             except Exception as e:
-                logger.warning(
-                    f"{self.category.value}: narrative LLM call failed ({e}); using automated summary"
+                log_llm_failure(
+                    f"{self.category.value}: narrative LLM call failed, using automated summary", e
                 )
                 notes.append(
                     f"LLM summary unavailable ({type(e).__name__}); automated summary shown."

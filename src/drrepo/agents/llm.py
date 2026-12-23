@@ -15,12 +15,14 @@ would make every attempt pay full backoff against an already-open circuit.
 
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any
 
 from drrepo.config import Config
 from drrepo.errors import BudgetExhaustedError, ConfigurationError
+from drrepo.log import logger
 from drrepo.resilience import CircuitBreaker, is_retryable_llm_error, retry_with_backoff
 
 # -------------------------------------------------------------- budget ---
@@ -57,6 +59,38 @@ def extract_actual_tokens(response: Any) -> int | None:
             return int(token_usage["total_tokens"])
 
     return None
+
+
+_STATUS_REASONS = {
+    400: "the provider rejected the request",
+    401: "the provider rejected the API key",
+    403: "the provider refused access",
+    404: "the provider doesn't offer this model",
+    413: "the request is larger than the provider's per-request limit",
+    429: "rate limited by the provider",
+}
+
+
+def describe_llm_error(error: BaseException) -> str:
+    """A short, shareable reason for a failed LLM call. Reports end up in pull requests,
+    so the provider's raw message (account and organization ids) stays in the log."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        reason = _STATUS_REASONS.get(status, "the provider failed")
+        if status == 429 and "per day" in str(error).lower():
+            reason = "the provider's daily quota is used up"
+        return f"{type(error).__name__} (HTTP {status}): {reason}"
+    return f"{type(error).__name__}: {str(error)[:200]}"
+
+
+def log_llm_failure(what: str, error: BaseException, *, level: int = logging.WARNING) -> None:
+    """Log a failed LLM call: the short reason at `level`, the provider's raw message
+    at INFO. The CLI console shows WARNING and up, and is often a CI log, so account
+    and organization ids in raw provider errors reach only the log file."""
+    logger.log(level, f"{what}: {describe_llm_error(error)}")
+    logger.info(f"{what}: raw provider error: {error!r}")
 
 
 class TokenBudget:

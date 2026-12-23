@@ -160,11 +160,18 @@ def run_ruff(
     return ScanResult("ruff", True, findings)
 
 
+# Bandit tests that say nothing about the code's safety: B101 (assert, the norm in
+# tests), B404 (the file imports subprocess) and B603 (a subprocess call without a
+# shell, which is the safe form). They fired on nearly every repository that runs a
+# command and, being many, outweighed real findings.
+BANDIT_SKIPS = "B101,B404,B603"
+
+
 def run_bandit(
     root: Path, target: Path | None = None, timeout: int = 120, config: Config | None = None
 ) -> ScanResult:
     target_arg = _target_arg(root, target or root)
-    args = ["-f", "json", "-q", "--skip", "B101", "-x", _BANDIT_EXCLUDES]
+    args = ["-f", "json", "-q", "--skip", BANDIT_SKIPS, "-x", _BANDIT_EXCLUDES]
     args += ["-r", target_arg] if (target or root).is_dir() else [target_arg]
     stdout, err = _run("bandit", args, root, timeout, config)
     if err:

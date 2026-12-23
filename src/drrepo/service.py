@@ -138,11 +138,16 @@ class AnalysisService:
         ref: str | None = None,
         suppressions: list[Suppression] | None = None,
         deep_categories: Iterable[str] | None = None,
+        llm: bool = True,
+        judgment: bool | None = None,
     ) -> dict[str, Any]:
         """Run one analysis and return the report dict.
 
         `deep=False`/`True` overrides `enable_deep_investigation` for this run
-        only. `ref` is a branch, tag, or full commit SHA (default branch if None).
+        only, and `judgment` overrides `enable_llm_judgment` (the bounded rubric).
+        `llm=False` makes the run fully deterministic: no planner, narrative,
+        rubric or investigation call, so the same commit always scores the same.
+        `ref` is a branch, tag, or full commit SHA (default branch if None).
         `suppressions` defaults to the file named by `SUPPRESSIONS_FILE`, if any.
         `deep_categories` limits tool-calling investigations to those categories.
 
@@ -156,6 +161,8 @@ class AnalysisService:
         config = self.config
         if deep is not None and deep != config.enable_deep_investigation:
             config = dataclasses.replace(config, enable_deep_investigation=deep)
+        if judgment is not None and judgment != config.enable_llm_judgment:
+            config = dataclasses.replace(config, enable_llm_judgment=judgment)
 
         if suppressions is None:
             suppressions = (
@@ -167,9 +174,11 @@ class AnalysisService:
         context = self.new_context(config, progress, suppressions)
         if deep_categories is not None:
             context.deep_allowed = frozenset(deep_categories)
+        if not llm:
+            context.llm = dataclasses.replace(context.llm, client=None, role_clients={})
         if use_history:
             context.deep_investigation_tokens = self._deep_estimate(repo, config)
-        daily, reserved = self._reserve_daily_tokens(config, context)
+        daily, reserved = self._reserve_daily_tokens(config, context) if llm else (None, 0)
         if daily:
             context.emit(daily["note"])
         try:
@@ -203,9 +212,11 @@ class AnalysisService:
     ) -> dict[str, Any]:
         """What changed from commit `base` to `head` (default branch if None).
 
-        Both commits get a deterministic pass. With `deep=True`, the head commit
-        is then analyzed again with tool-calling investigations limited to the
-        categories that got worse, so tokens go only where the change matters.
+        Both commits get a deterministic pass (no LLM at all, so no score moves
+        because a model graded the two commits differently). With `deep=True`,
+        the head commit is then analyzed again with tool-calling investigations
+        limited to the categories that got worse, so tokens go only where the
+        change matters; that pass still skips the rubric for the same reason.
         Neither run is recorded in score history (they describe a change, not
         the repository's state). Returns a `report.diff` document with the head
         report under `head_report` (not part of the diff contract).
@@ -223,12 +234,9 @@ class AnalysisService:
             return None if progress is None else (lambda m: progress(f"[{label}] {m}"))
 
         common: dict[str, Any] = {"record_history": False, "suppressions": suppressions}
-        before = self.analyze(
-            repo_url, description, deep=False, ref=base, progress=step("base"), **common
-        )
-        after = self.analyze(
-            repo_url, description, deep=False, ref=head, progress=step("head"), **common
-        )
+        fixed: dict[str, Any] = {**common, "deep": False, "llm": False}
+        before = self.analyze(repo_url, description, ref=base, progress=step("base"), **fixed)
+        after = self.analyze(repo_url, description, ref=head, progress=step("head"), **fixed)
         for label, report in (("base", before), ("head", after)):
             if reason := clone_failure(report):
                 raise CloneFailedError(f"{label} commit could not be analyzed: {reason}")
@@ -242,6 +250,7 @@ class AnalysisService:
                 ref=head,
                 progress=step("head, deep"),
                 deep_categories=worse,
+                judgment=False,
                 **common,
             )
             diff = diff_reports(before, after)

@@ -370,7 +370,14 @@ def make_git_history_tools(
     def _repo() -> Any:
         with lock:
             if "repo" not in state:
-                state["repo"] = make_github_client(config.github_token).get_repo(repo_full_name)
+                try:
+                    repo = make_github_client(config.github_token).get_repo(repo_full_name)
+                except GithubException as e:
+                    if e.status != 401 or not config.github_token:
+                        raise
+                    # A rejected token: public history needs none (see recon/github.py).
+                    repo = make_github_client("").get_repo(repo_full_name)
+                state["repo"] = repo
             return state["repo"]
 
     @tool

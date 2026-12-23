@@ -293,8 +293,29 @@ def test_tool_budget_answers_calls_over_the_limit_without_running_them():
     assert extract_trace(messages) == []
 
 
+def test_an_investigation_stops_at_its_share_of_the_budget():
+    """One investigation must not spend the whole run's budget and starve the rest."""
+    from langchain_core.messages import ToolMessage
+
+    from drrepo.agents.investigator import BUDGET_SPENT, _Progress, _tool_budget_middleware
+    from drrepo.agents.llm import LLMRuntime, TokenBudget
+
+    budget = TokenBudget(100_000, enforced=True)
+    llm = LLMRuntime(client=MagicMock(), budget=budget, label="investigation:x", max_tokens=1000)
+    progress = _Progress(last_call_tokens=3000)
+    middleware = _tool_budget_middleware(10, progress, llm, token_cap=10_000)
+    handler = MagicMock(return_value=ToolMessage(content="ran", tool_call_id="x"))
+    request = MagicMock(tool_call={"id": "c", "name": "read_file"})
+
+    budget.record(5000, "investigation:x")
+    budget.record(50_000, "investigation:other")  # other labels don't count against the cap
+    assert middleware.wrap_tool_call(request, handler).content == "ran"
+    budget.record(3000, "investigation:x")  # 8000 used + 4000 for the next call > 10000
+    assert middleware.wrap_tool_call(request, handler).content == BUDGET_SPENT
+
+
 def test_provider_errors_are_described_without_their_raw_message():
-    from drrepo.agents.investigator import describe_llm_error
+    from drrepo.agents.llm import describe_llm_error
 
     class RateLimitError(Exception):
         status_code = 429

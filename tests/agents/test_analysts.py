@@ -512,6 +512,18 @@ class TestMaintainability:
     def test_unassessed_without_any_source(self):
         assert MaintainabilityAnalyst().assess({}).assessed is False
 
+    def test_notes_the_checks_github_metadata_would_have_run(self):
+        from drrepo.models import CollectorResult, CollectorStatus
+
+        recon = {
+            "repo_layout": ok({"file_structure": {"has_tests": True, "has_ci": True}}),
+            "github_metadata": CollectorResult(
+                "github_metadata", CollectorStatus.ERROR, detail="rate limit exceeded"
+            ),
+        }
+        [note] = MaintainabilityAnalyst().assess(recon).notes
+        assert "rate limit exceeded" in note and "archive status" in note
+
     def test_days_since(self):
         from datetime import UTC, datetime
 

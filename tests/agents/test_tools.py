@@ -207,6 +207,20 @@ class TestGitHistoryTool:
         tool.invoke({"path": "src/auth.py"})
         repo.get_commits.assert_called_once_with(sha="c" * 40, path="src/auth.py")
 
+    def test_a_rejected_token_falls_back_to_anonymous(self, monkeypatch):
+        from github import GithubException
+
+        repo = MagicMock()
+        repo.get_commits.return_value = []
+        rejected = MagicMock(get_repo=MagicMock(side_effect=GithubException(401, {}, None)))
+        anonymous = MagicMock(get_repo=MagicMock(return_value=repo))
+        monkeypatch.setattr(
+            tools_module, "make_github_client", lambda t: rejected if t else anonymous
+        )
+        [tool] = tools_module.make_git_history_tools("octo/demo", Config(github_token="stale"))
+        assert tool.invoke({"path": "src/auth.py"}) == "No commit history found for 'src/auth.py'"
+        anonymous.get_repo.assert_called_once_with("octo/demo")
+
 
 class TestRegistry:
     def test_families_and_availability(self, repo):
