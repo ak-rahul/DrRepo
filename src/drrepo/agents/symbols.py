@@ -36,7 +36,7 @@ MAX_INDEXED_FILES = 5000
 MAX_SYMBOLS = 100_000
 BUILD_TIME_BUDGET_SECONDS = 20.0
 MAX_SIGNATURE_CHARS = 160
-NAME_RE = re.compile(r"^[A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,4}$")
+NAME_RE = re.compile(r"^[A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,4}\Z")
 
 LANGUAGES = {
     ".py": "python",

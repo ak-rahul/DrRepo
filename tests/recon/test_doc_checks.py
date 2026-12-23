@@ -175,3 +175,25 @@ def test_sphinx_myst_cross_references_are_not_file_links(tmp_path):
         ("README.md", "CONTRIBUTING"),  # outside the Sphinx tree: still a file link
         ("docs/index.md", "missing.md"),
     ]
+
+
+def test_unc_and_drive_link_targets_are_never_resolved(tmp_path, monkeypatch):
+    """Resolving `\\\\host\\share` on Windows sends the user's NTLM credentials to
+    the host; such targets are judged on their text alone."""
+    from pathlib import Path as RealPath
+
+    (tmp_path / "README.md").write_text(
+        "[a](\\\\attacker\\share\\x.md) [b](C:/Windows/x.md) [c](%5C%5Cattacker%5Cs)\n",
+        encoding="utf-8",
+    )
+    touched: list[str] = []
+    original = RealPath.resolve
+
+    def spy(self, *args, **kwargs):
+        touched.append(str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RealPath, "resolve", spy)
+    broken = collect_doc_checks(str(tmp_path)).data["broken_links"]
+    assert {b["reason"] for b in broken} == {"points outside the repository"} and len(broken) == 2
+    assert not [t for t in touched if "attacker" in t or "Windows" in t]

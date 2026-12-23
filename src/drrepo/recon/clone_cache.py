@@ -29,7 +29,7 @@ from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.recon.files import dir_size_mb, remove_tree
 
-_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}\Z")
 _lock = threading.Lock()
 
 

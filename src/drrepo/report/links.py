@@ -13,9 +13,9 @@ import re
 from typing import Any
 from urllib.parse import quote
 
-GITHUB_REPO_URL = re.compile(r"^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
-_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
-_HELP_URL = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9._~%/#?=&+:@-]*)?$")
+GITHUB_REPO_URL = re.compile(r"^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
+_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}\Z")
+_HELP_URL = re.compile(r"^https://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9._~%/#?=&+:@-]*)?\Z")
 MAX_HELP_URL = 500
 
 

@@ -96,3 +96,16 @@ def test_unfence_is_linear_in_unclosed_openings():
     started = time.monotonic()
     assert unfence(text) == text
     assert time.monotonic() - started < 1
+
+
+def test_sanitize_strips_smuggling_characters():
+    """Variation selectors and the other invisibles can carry text a model reads
+    and a person never sees."""
+    hidden = "\ufe0f\U000e0101\u2028\u2029\u00ad\u3164\u115f\u2062\ufff9\u180e"
+    assert sanitize(f"a{hidden}b") == "ab"
+
+
+def test_fence_redacts_secrets():
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    fenced = fence("TOOL_OUTPUT", f'TOKEN = "{key}"')
+    assert key not in fenced and "[REDACTED GitHub Token]" in fenced

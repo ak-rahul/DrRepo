@@ -9,7 +9,21 @@ cp .env.example .env           # set GROQ_API_KEY; GH_TOKEN recommended (other s
 drrepo doctor                  # verifies git, scanners, config, connectivity
 ```
 
-For development, `uv sync` creates `.venv` with the dev tools too; there, `uv run drrepo ...` runs the same commands.
+Then open a **new** terminal (an open one doesn't see the new command) and type:
+
+```bash
+drrepo                         # the terminal UI; `drrepo --help` lists every command
+```
+
+`uv tool install` puts `drrepo` in uv's tool folder (`uv tool dir --bin`: `~/.local/bin`, on Windows `%USERPROFILE%\.local\bin`), so it runs from any folder, like `claude` or `copilot`. If the shell answers "command not found" or "not recognized", that folder isn't on `PATH`: run `uv tool update-shell` once, then open another terminal.
+
+Without a clone, `uv tool install git+https://github.com/ak-rahul/DrRepo` installs the latest `main` (`@v4.0.0` for a release). Edit settings in a `.env` of your own then, since there is no `.env.example` beside it.
+
+**Where it reads and writes.** `drrepo` reads `.env` and `.env.local` from the current folder and writes `reports/` and `logs/` there. Run it from the folder that holds your `.env` (the checkout, after `cp .env.example .env`). Started elsewhere, it finds no API key and runs deterministically (the terminal UI's top bar says "no LLM key"), and it creates `reports/` and `logs/` in that folder. To run from anywhere with your keys, set them as real environment variables (`GROQ_API_KEY`, `GH_TOKEN`), which win over any `.env`, or pass `--env-file` with an absolute path.
+
+**Keeping it current.** With `--editable`, code changes in the checkout apply at once. A change to dependencies (a `git pull` that touches `pyproject.toml` or `uv.lock`) needs `uv tool install --editable . --reinstall`; until then a command can fail with `ModuleNotFoundError`. A git install updates with `uv tool upgrade drrepo`. `uv tool uninstall drrepo` removes it.
+
+For development, `uv sync` creates `.venv` with the dev tools too; there, `uv run drrepo ...` runs the same commands without the tool install.
 
 `git` must be on `PATH`. Everything else is installed by uv.
 
@@ -171,7 +185,7 @@ A `path` suppression covers only the locations it matches: when one issue groups
 
 The documentation score is a README metric rather than an issue penalty, so suppressing a documentation issue hides the issue but doesn't change that score.
 
-**Trust.** A file you pass with `--suppressions` (or `SUPPRESSIONS_FILE`) always applies. A `.drrepo.toml` committed inside the analyzed repository applies only with `--trust-repo-suppressions` (or `TRUST_REPO_SUPPRESSIONS=true`), because otherwise any repository could hide its own findings. Use it in CI for your own repository. Collector status records which suppressions applied and why a repository file was ignored.
+**Trust.** A file you pass with `--suppressions` (or `SUPPRESSIONS_FILE`) always applies. A `.drrepo.toml` committed inside the analyzed repository applies only with `--trust-repo-suppressions` (or `TRUST_REPO_SUPPRESSIONS=true`), because otherwise any repository could hide its own findings. The same goes for inline `# nosec` (bandit) and `# nosemgrep` comments: they are ignored unless the repository is trusted. A repository's `.bandit` file is never read. Use it in CI for your own repository. Collector status records which suppressions applied and why a repository file was ignored.
 
 ## In CI
 
@@ -190,6 +204,10 @@ Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports,
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `drrepo: command not found` / `'drrepo' is not recognized` | not installed as a tool, or uv's tool folder isn't on `PATH` | `uv tool install --editable .` in the checkout, then `uv tool update-shell` and open a new terminal. `uv run drrepo` in the checkout works meanwhile |
+| `drrepo` exits with `ModuleNotFoundError` (e.g. `textual`) | the tool install predates a new dependency | `uv tool install --editable . --reinstall` |
+| bare `drrepo` prints a usage error instead of the terminal UI | stdin or stdout isn't a terminal (piped, redirected, CI) | run it in an interactive terminal, or name a command (`drrepo audit <url>`) |
+| the terminal UI says "no LLM key" though `.env` has one | `drrepo` was started in another folder; `.env` is read from the current one | `cd` to the folder with `.env`, set the key as an environment variable, or pass `--env-file` |
 | `configuration error: X=... is not a boolean` | a malformed value in `.env` | use `true`/`false`; numbers must be plain integers |
 | `warning: GROQ_API_KEY not set` | no LLM key | add it to `.env`. Without it, reports are deterministic only |
 | `git clone failed (repository is private or does not exist)` | private repo, typo, or renamed repo | only public repositories are supported; check the URL |

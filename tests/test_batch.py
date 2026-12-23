@@ -92,3 +92,33 @@ def test_batch_survives_a_failure_and_ranks_by_score(report_dict):  # noqa: F811
 
 def test_score_of_a_failed_result_is_none():
     assert BatchResult("u", error="x").score is None
+
+
+def test_leaderboard_cells_are_inert_and_links_checked():
+    rows = [
+        {
+            "repository": "![x](https://evil.example/p.png) <img src=x>",
+            "url": "javascript:alert(1)",
+            "score": 50.0,
+            "grade": "F",
+            "delta": None,
+            "critical": 0,
+            "high": 0,
+            "categories": {},
+            "error": None,
+        },
+        {
+            "repository": "o/broken",
+            "url": "https://github.com/o/broken",
+            "score": None,
+            "grade": None,
+            "delta": None,
+            "critical": 0,
+            "high": 0,
+            "categories": {},
+            "error": "boom ![t](https://evil.example/t.png)",
+        },
+    ]
+    markdown = leaderboard_markdown("octo", rows)
+    assert "javascript:" not in markdown
+    assert "![x](" not in markdown and "![t](" not in markdown and "<img" not in markdown

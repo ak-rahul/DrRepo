@@ -21,7 +21,7 @@ import fnmatch
 import functools
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import httpx
@@ -50,6 +50,7 @@ MAX_READ_FILE_BYTES = 2_000_000
 MAX_LIST_ENTRIES = 200
 MAX_SEARCH_MATCHES = 80
 MAX_PATTERN_LENGTH = 300
+MAX_GLOB_LENGTH = 200
 MAX_SEARCH_LINE_CHARS = 2000
 SEARCH_LINE_TIMEOUT_SECONDS = 0.05
 SEARCH_TIME_BUDGET_SECONDS = 15.0
@@ -59,11 +60,28 @@ class PathEscapesSandboxError(ValueError):
     """A requested path would resolve outside the clone root (or is malformed)."""
 
 
+def is_lexically_relative(requested: str) -> bool:
+    """True if `requested` is a plain relative path: not absolute, no drive, no UNC
+    or device prefix, no `..`. Checked on the text alone, before any filesystem
+    call: on Windows, merely resolving `\\\\host\\share\\x` contacts that host over
+    SMB and offers it the user's NTLM credentials."""
+    text = requested.strip().replace("\\", "/")
+    if not text or text.startswith("/") or "\x00" in text:
+        return text == "" and "\x00" not in requested
+    if PureWindowsPath(requested.strip()).drive or PurePosixPath(text).is_absolute():
+        return False
+    return ".." not in text.split("/") and ":" not in text
+
+
 def resolve_safe_path(root: Path, requested: str) -> Path:
     """Resolve `requested` under `root`, rejecting anything that escapes it."""
     root = root.resolve()
     if "\x00" in requested:
         raise PathEscapesSandboxError(f"Path {requested!r} is invalid (NUL byte)")
+    if not is_lexically_relative(requested):
+        raise PathEscapesSandboxError(
+            f"Path {requested!r} escapes the repository root (give a relative path, no '..')"
+        )
     try:
         candidate = (root / requested.strip()).resolve()
     except (ValueError, OSError) as e:
@@ -77,6 +95,8 @@ def _safe_glob(glob: str | None) -> str | None:
     if glob is None or not glob.strip():
         return None  # models send "" for "no filter"
     glob = glob.strip()
+    if len(glob) > MAX_GLOB_LENGTH:
+        raise PathEscapesSandboxError(f"Glob longer than {MAX_GLOB_LENGTH} characters")
     if ".." in glob.replace("\\", "/").split("/") or glob.startswith(("/", "\\")) or ":" in glob:
         raise PathEscapesSandboxError(
             f"Glob {glob!r} must be a relative pattern like '*.py' or 'src/**/*.ts'"

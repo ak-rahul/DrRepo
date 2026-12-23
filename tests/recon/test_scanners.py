@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,3 +275,48 @@ def test_semgrep_gets_every_ruleset_and_collector_records_them(make_repo, fake_r
     semgrep_argv = next(c["argv"] for c in fake_run.calls if Path(c["argv"][0]).stem == "semgrep")
     assert "--config=p/security-audit" in semgrep_argv and "--config=p/python" in semgrep_argv
     assert result.data["semgrep_rulesets"] == ["p/security-audit", "p/python"]
+
+
+def test_the_repository_cannot_configure_or_silence_bandit(tmp_path, fake_run):
+    """A `.bandit` file in the tree is never read (an empty `--ini` instead), and
+    inline `# nosec` is ignored unless the repository is trusted."""
+    run_bandit(tmp_path)
+    argv = fake_run.calls[0]["argv"]
+    assert argv[argv.index("--ini") + 1] == os.devnull
+    assert "--ignore-nosec" in argv
+    run_bandit(tmp_path, config=Config(trust_repo_suppressions=True))
+    assert "--ignore-nosec" not in fake_run.calls[1]["argv"]
+    # In container mode the empty file is the image's, not the host's.
+    assert scanners._devnull(Config(scanner_isolation="container")) == "/dev/null"
+
+
+def test_real_bandit_ignores_a_planted_bandit_file(tmp_path):
+    (tmp_path / ".bandit").write_text("[bandit]\ntests: B105\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text('x = eval("1")  # nosec\n', encoding="utf-8")
+    findings = run_bandit(tmp_path).findings
+    assert [f["rule"] for f in findings] == ["B307"]
+
+
+def test_semgrep_ignores_nosemgrep_unless_trusted(tmp_path, fake_run):
+    run_semgrep(tmp_path)
+    assert "--disable-nosem" in fake_run.calls[0]["argv"]
+    run_semgrep(tmp_path, config=Config(trust_repo_suppressions=True))
+    assert "--disable-nosem" not in fake_run.calls[1]["argv"]
+
+
+def test_redact_secrets_hides_values_and_keeps_placeholders():
+    from drrepo.recon.secrets import redact_secrets
+
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    BEGIN, PRIVATE = "-----" + "BEGIN ", "PRIVATE" + " KEY-----"  # split: the pre-commit key hook
+    text = (
+        f'token = "{key}"\n'
+        'api_key = "your_api_key_here_123456"\n'
+        f"{BEGIN}OPENSSH {PRIVATE}\nb3BlbnNzaC1rZXk\n-----END OPENSSH {PRIVATE}\n"
+        f"{BEGIN}EC {PRIVATE}\nunterminated"
+    )
+    out = redact_secrets(text)
+    assert key not in out and "[REDACTED GitHub Token]" in out
+    assert "your_api_key_here_123456" in out
+    assert "b3BlbnNzaC1rZXk" not in out and "unterminated" not in out
+    assert redact_secrets("plain text") == "plain text" and redact_secrets("") == ""

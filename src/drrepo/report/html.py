@@ -19,7 +19,7 @@ from drrepo.report.links import GITHUB_REPO_URL, help_url, permalink
 from drrepo.report.synthesis import count_suffix, grade
 
 SEVERITIES = ("critical", "high", "medium", "low")
-_ADVISORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,80}$")
+_ADVISORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,80}\Z")
 
 # Default `Undefined`: optional report fields (description, ref, history) render empty.
 _env = Environment(

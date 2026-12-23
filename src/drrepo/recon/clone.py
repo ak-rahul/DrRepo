@@ -40,10 +40,10 @@ NAME = "repo_clone"
 
 # Branch, tag, or (abbreviated) commit SHA. Deliberately stricter than git's own
 # rules: no leading "-", no "..", no "@{", no ".lock" suffix, no whitespace.
-_REF_RE = re.compile(r"^(?!.*\.\.)(?!.*@\{)(?!.*\.lock$)[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+_REF_RE = re.compile(r"^(?!.*\.\.)(?!.*@\{)(?!.*\.lock\Z)[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
 
 
-_ABBREVIATED_SHA_RE = re.compile(r"^[0-9a-f]{7,39}$")
+_ABBREVIATED_SHA_RE = re.compile(r"^[0-9a-f]{7,39}\Z")
 
 
 def validate_ref(ref: str) -> str:

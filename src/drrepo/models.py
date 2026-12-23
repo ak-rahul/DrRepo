@@ -20,9 +20,9 @@ REPORT_SCHEMA_VERSION = "1.3"
 
 # ---------------------------------------------------------- repository ---
 
-_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
+_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})\Z")
 # `owner/repo` with no host: GitHub owners never contain a dot, hosts always do.
-_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
 
 
 @dataclass(frozen=True)

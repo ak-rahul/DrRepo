@@ -169,9 +169,17 @@ def iter_repo_files(
             yield path
 
 
-def read_text_file(path: Path) -> str | None:
-    """Read a file as UTF-8 text, or return None if it looks binary/unreadable."""
+# The largest file any collector reads whole (lockfiles of big monorepos run to
+# tens of megabytes). A repository can't make DrRepo load a multi-gigabyte file.
+MAX_TEXT_FILE_BYTES = 64 * 1024 * 1024
+
+
+def read_text_file(path: Path, max_bytes: int = MAX_TEXT_FILE_BYTES) -> str | None:
+    """Read a file as UTF-8 text, or return None if it looks binary/unreadable, is
+    larger than `max_bytes`, or is a symlink (never followed out of the clone)."""
     try:
+        if path.is_symlink() or path.stat().st_size > max_bytes:
+            return None
         raw = path.read_bytes()
     except OSError:
         return None

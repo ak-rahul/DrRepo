@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Security
+- A repository could blind bandit: bandit loads any `.bandit` file in the scanned tree, and one setting `tests: B105` hid every other finding (two such files made bandit fail). bandit now always gets an empty `--ini`.
+- Inline `# nosec` (bandit) and `# nosemgrep` comments are the analyzed repository's own suppressions and are now ignored unless `TRUST_REPO_SUPPRESSIONS` is on, like its `.drrepo.toml`. Security scores of repositories that use them may drop; re-record score baselines.
+- On Windows, a README link or an investigator tool argument naming a UNC path (`\\host\share`) made DrRepo resolve it, which contacts that host over SMB and offers it the user's NTLM credentials. Paths are now checked on their text (absolute, drive, UNC, device, `..`, `:`) before any filesystem call.
+- Secrets found in the analyzed repository are redacted from everything sent to the LLM (`untrusted.fence`), so they reach neither the provider nor an agent's quoted evidence nor the investigation trace. Before, `read_file` and `search_code` passed them through.
+- The sanitizer also strips variation selectors (which can carry hidden text), Hangul fillers, soft hyphens, invisible math operators and line or paragraph separators.
+- Link and name validators anchored with `$`, which also matches before a trailing newline; they now anchor at the true end of the text.
+- `read_text_file` refuses symlinks and files over 64 MB; LLM-chosen globs are capped at 200 characters.
+- The `org` leaderboard escaped only `|` in its cells (an error message could carry Markdown images or HTML) and linked unchecked URLs; it now uses the same inert rendering as the other exporters. Streamlit's repository-comparison tab labels are escaped too.
+- Suppression entries escape control characters, and report file names keep only `[A-Za-z0-9._-]`.
+
 ### Added
 - A terminal UI: `drrepo` with no arguments, in a terminal (or `drrepo tui`). Paste a repository URL to audit it, or type `/quick`, `/diff`, `/history`, `/reports`, `/export` or `/theme`, with tab completion. A heart monitor runs while the audit runs, and esc cancels it at its next step. The report view has the score in pixel digits, a bar per category and an issue table with severity filters, GitHub links and HTML export. Five colour themes (`TUI_THEME`, ctrl+t). Built on Textual; the CLI commands, exit codes and Streamlit UI are unchanged, and bare `drrepo` outside a terminal is still a usage error.
 - Dependency audits cover Go (`go.mod`), Rust (`Cargo.lock`, or `Cargo.toml` without one), Ruby (`Gemfile.lock`), PHP (`composer.lock`) and two more Python lockfiles (`pdm.lock`, `Pipfile.lock`). `Cargo.lock` runtime and dev crates are split by the workspace's `Cargo.toml` files, and Go and Rust imports count as evidence like Python and npm ones. deps.dev license and maintenance lookups now include Go and Rust.

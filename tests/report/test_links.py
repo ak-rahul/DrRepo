@@ -57,3 +57,13 @@ def test_no_permalink_without_a_github_url_and_full_sha(repo):
 )
 def test_help_url_accepts_plain_https_only(url, ok):
     assert help_url(url) == (url if ok else None)
+
+
+def test_a_trailing_newline_never_passes_a_check():
+    """`$` matches before a final newline; the checks anchor at the true end."""
+    from drrepo.report.links import GITHUB_REPO_URL, help_url, permalink
+
+    assert help_url("https://example.com/rule\n") is None
+    assert GITHUB_REPO_URL.match("https://github.com/o/r\n") is None
+    repo = {"url": "https://github.com/o/r", "commit_sha": "a" * 40 + "\n"}
+    assert permalink(repo, "a.py") is None

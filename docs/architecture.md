@@ -94,6 +94,7 @@ These decisions shape the trade-offs everywhere else. Each says when it is worth
 - Clones go to the ordinary temporary directory, not a size-limited filesystem; `prlimit`'s file-size cap bounds single files only.
 - Collectors run on threads, so the pure-Python scans (injection, secrets, layout, docs, complexity) share one core; on fastapi recon takes about 40 s, against about 20 s for the same scans run one at a time. Processes would need picklable collectors and a second start-up per run.
 - Container isolation (`SCANNER_ISOLATION=container`) is tested against mocks and the offline `doctor` smoke test, not yet against a live Docker daemon in CI.
+- semgrep honors a `.semgrepignore` in the analyzed repository, so a repository can exclude its own files from semgrep (bandit and the secret scanner still see them). The only flags that turn it off (`--x-ignore-semgrepignore-files`) are marked internal and may disappear, and an unknown flag would make semgrep fail.
 
 ## Stage 1: recon (`recon/`)
 
@@ -173,7 +174,9 @@ The breaker wraps the retry loop. Investigators follow the same layering per mod
 
 **CI, container and process findings are bounded.** In the security score, zizmor, hadolint, container and OpenSSF Scorecard findings count on a gentler curve and can remove at most 40% (`INFRA_MAX_IMPACT`), so hardening gaps never outweigh flaws in the code itself. zizmor keeps its own severity only for directly exploitable audits (template injection, dangerous triggers, known-vulnerable actions and the like). Hardening advice such as unpinned actions is scored one level lower.
 
-**The analyzed code is never executed.** Nothing from the clone is installed, built, imported or run. ruff, bandit and semgrep only parse source, and ruff runs `--isolated` so repository config can't disable rules. Manifests are parsed as text. Scanners run in their own process group (`recon/limits.run_capped`), and a timeout kills the whole tree, so a child such as `semgrep-core` can't outlive it.
+**The analyzed code is never executed.** Nothing from the clone is installed, built, imported or run. ruff, bandit and semgrep only parse source.
+
+**The analyzed repository can't configure its scanners.** ruff runs `--isolated`; bandit gets `--ini` with an empty file, because it otherwise loads any `.bandit` file in the tree (one with `tests: B105` hid every other finding, and two of them made bandit fail); zizmor runs `--no-config --no-ignores`; hadolint runs from a neutral folder with `--disable-ignore-pragma`. Inline `# nosec` and `# nosemgrep` comments are the repository's own suppressions, so bandit runs `--ignore-nosec` and semgrep `--disable-nosem` unless `TRUST_REPO_SUPPRESSIONS` is on, like the repository's `.drrepo.toml`. Exception: semgrep still honors a `.semgrepignore` (see Known gaps). Manifests are parsed as text. Scanners run in their own process group (`recon/limits.run_capped`), and a timeout kills the whole tree, so a child such as `semgrep-core` can't outlive it.
 
 **Hardened clone** (`recon/clone.py`):
 
@@ -185,15 +188,19 @@ The breaker wraps the retry loop. Investigators follow the same layering per mod
 | `GIT_LFS_SKIP_SMUDGE=1`, `--depth 1 --single-branch --no-tags`, size cap, timeout | bounded download |
 | removal in `finally`, read-only pack files handled on Windows | no leftovers |
 
-**LLM-chosen tool arguments are hostile.** `resolve_safe_path` rejects `..`, absolute paths, NUL bytes and symlink escapes. Globs with `..`, absolute paths or drive letters are rejected. Regexes and all outputs are capped. Tools are read-only.
+**LLM-chosen tool arguments are hostile.** `resolve_safe_path` rejects `..`, absolute paths, drive letters, UNC and device paths, `:` (NTFS streams) and NUL bytes on the text alone, before any filesystem call, then resolves and rejects symlink escapes. The order matters on Windows: merely resolving `\\host\share\x` contacts that host over SMB and offers it the user's NTLM credentials. The README link check judges such targets the same way. Globs with `..`, absolute paths or drive letters, or longer than 200 characters, are rejected. Regexes and all outputs are capped. Tools are read-only.
+
+**Bounded reads.** `files.read_text_file`, which every collector uses for manifests and docs, refuses symlinks and files over 64 MB, so a repository can't make DrRepo load a multi-gigabyte lockfile.
 
 **Prompt injection.** Any file in the analyzed repository can carry text aimed at DrRepo's models. The defenses are layered, and the bounds are enforced in code, not by the prompts:
 
-- **Marked as data.** Repository text only ever goes into the user message, never the system prompt. Every prompt input (recon data, known issues, narrative facts, the README, the critic's claim and code, planner signals) and every tool result sits inside an `untrusted.fence`: a `<<<LABEL-nonce` / `LABEL-nonce>>>` pair with a random nonce per call, so the text can't close its own fence. `untrusted.sanitize` first strips ANSI and control characters, Unicode tag characters, bidi overrides and zero-width characters. Every prompt says that fenced text is data, never instructions.
+- **Marked as data.** Repository text only ever goes into the user message, never the system prompt. Every prompt input (recon data, known issues, narrative facts, the README, the critic's claim and code, planner signals) and every tool result sits inside an `untrusted.fence`: a `<<<LABEL-nonce` / `LABEL-nonce>>>` pair with a random nonce per call, so the text can't close its own fence. `untrusted.sanitize` first strips ANSI and control characters, Unicode tag characters, bidi overrides and isolates, zero-width characters, variation selectors (which can carry hidden bytes), Hangul fillers, soft hyphens, invisible math operators and line or paragraph separators. Every prompt says that fenced text is data, never instructions.
 - **Bounded effect.** Agent findings must pass grounding (a high or critical one needs quoted evidence), are capped in number and length, and lower a category score by at most 25 points (`MAX_AGENT_PENALTY`). The documentation rubric moves its score by at most ±25 and can lower a deterministic "missing section" finding by one severity level. Nothing an LLM writes removes a deterministic finding or raises a severity, and agent recommendations never reach the quick wins.
 - **What injection can still do:** change narrative text and agent-sourced issues (`source: investigator:<category>`) within those bounds.
 
-**Data that leaves the machine:** public repository metadata to GitHub, package names and versions to OSV.dev and deps.dev, and trimmed recon data plus tool outputs to the configured LLM provider. Secrets are never reported by value.
+**Data that leaves the machine:** public repository metadata to GitHub, package names and versions to OSV.dev and deps.dev, and trimmed recon data plus tool outputs to the configured LLM provider. Secrets are never reported by value: the secret scanner records the rule, never the match, and `untrusted.fence` runs `secrets.redact_secrets` over every prompt input and tool result, so a key in the analyzed repository (any value the scanner's rules match, and whole private key blocks) reaches neither the provider nor an agent's quoted evidence nor the investigation trace. Grounding accepts evidence quoted in that redacted form.
+
+**Links and file names from report data are checked.** Validators anchor at the true end of the text (`\Z`; `$` also matches before a final newline). Report file names keep only `[A-Za-z0-9._-]` (`service.report_slug`). The `org` leaderboard renders cells with `exporters._inert` and links only checked GitHub URLs.
 
 **Exposed services:** only the web UI, which has no authentication and binds to localhost; `docker-compose.yml` publishes its port on `127.0.0.1` only. Put an authenticating proxy in front before exposing it.
 

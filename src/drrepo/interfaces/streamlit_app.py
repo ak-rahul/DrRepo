@@ -684,7 +684,9 @@ def render_repo_compare(result: dict[str, Any], service: AnalysisService) -> Non
         st.line_chart(history, x="run", y=list(names), height=220)
 
     st.markdown("---")
-    tab_a, tab_b = st.tabs([f"A: {names[0]}", f"B: {names[1]}"])
+    tab_a, tab_b = st.tabs(
+        [f"A: {ui.escape_markdown(names[0])}", f"B: {ui.escape_markdown(names[1])}"]
+    )
     with tab_a:
         render_report(a, service, key="repo-a")
     with tab_b:

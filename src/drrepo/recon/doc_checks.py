@@ -29,7 +29,7 @@ import ast
 import json
 import re
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import unquote
 
@@ -236,8 +236,17 @@ def check_links(root: Path, files: list[Path]) -> tuple[int, list[dict[str, Any]
             checked += 1
             if target:
                 base = root if target.startswith("/") else md.parent
-                resolved = (base / target.lstrip("/")).resolve()
-                if resolved != root and root not in resolved.parents:
+                relative = target.lstrip("/")
+                # Checked on the text first: resolving a UNC path (`\\host\share`)
+                # or a drive path would touch it, and on Windows a UNC lookup
+                # offers that host the user's NTLM credentials.
+                outside = (
+                    "\x00" in relative
+                    or relative.replace("\\", "/").startswith("/")
+                    or bool(PureWindowsPath(relative).drive)
+                )
+                resolved = root if outside else (base / relative).resolve()
+                if outside or (resolved != root and root not in resolved.parents):
                     broken.append(
                         {
                             "file": rel_md,

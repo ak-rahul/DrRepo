@@ -233,3 +233,12 @@ def test_a_run_that_assessed_nothing_is_an_error_not_a_zero_score(tmp_path):
     assert not (tmp_path / "h.json").exists() and service.latest_report("octo/demo") is None
     with pytest.raises(CloneFailedError, match=r"^base commit could not be analyzed: octo/demo"):
         service.compare("https://github.com/octo/demo", "main")
+
+
+def test_report_slug_keeps_writes_in_the_output_directory():
+    from drrepo.service import report_slug
+
+    assert report_slug({"full_name": "octo/demo"}) == "octo__demo"
+    assert "/" not in report_slug({"full_name": "../../etc/passwd"})
+    assert "\\" not in report_slug({"full_name": "..\\..\\x"})
+    assert report_slug({"name": ".."}) == "repository"

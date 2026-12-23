@@ -252,3 +252,41 @@ class TestRegistry:
         ) == ["query_osv"]
         with pytest.raises(ValueError):
             build_tools(("shell",), clone_root=None, config=Config())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "\\\\attacker\\share\\x",  # UNC: resolving it would contact the host (NTLM leak)
+        "//attacker/share/x",
+        "\\\\?\\C:\\Windows",
+        "C:/Windows/win.ini",
+        "C:relative",
+        "/etc/passwd",
+        "src/../README.md",
+        "file.txt:stream",
+    ],
+)
+def test_unsafe_paths_are_refused_before_any_filesystem_call(tmp_path, monkeypatch, path):
+    from pathlib import Path as RealPath
+
+    from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
+
+    resolved: list[str] = []
+    original = RealPath.resolve
+
+    def spy(self, *args, **kwargs):
+        resolved.append(str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RealPath, "resolve", spy)
+    with pytest.raises(PathEscapesSandboxError):
+        resolve_safe_path(tmp_path, path)
+    assert resolved == [str(tmp_path)]  # only the root itself was resolved
+
+
+def test_long_globs_are_refused():
+    from drrepo.agents.tools import MAX_GLOB_LENGTH, PathEscapesSandboxError, _safe_glob
+
+    with pytest.raises(PathEscapesSandboxError):
+        _safe_glob("*" * (MAX_GLOB_LENGTH + 1))

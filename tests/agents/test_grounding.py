@@ -143,3 +143,17 @@ def test_fenced_and_hostile_observations_are_parsed_safely():
     assert examined_paths([ToolCallTrace("search_code", {}, out)]).files == {"app/run.py"}
     hostile = "\x1b[2Japp/x.py:1: hit\nERROR: nope\n... and 3 more\nnot a location"
     assert examined_paths([ToolCallTrace("search_code", {}, hostile)]).files == {"app/x.py"}
+
+
+def test_evidence_quoted_from_the_redacted_file_still_counts(make_repo):
+    """Agents read files through `fence`, with secrets redacted, and may quote that."""
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    root = make_repo({"app/config.py": f'GITHUB_TOKEN = "{key}"\n'})
+    issue = _issue("app/config.py", 1, title="Hardcoded token")
+    result = ground_issues(
+        [issue],
+        clone_root=str(root),
+        trace=[_read("app/config.py")],
+        evidence={0: 'GITHUB_TOKEN = "[REDACTED GitHub Token]"'},
+    )
+    assert result.kept == [issue]

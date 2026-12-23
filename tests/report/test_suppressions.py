@@ -262,3 +262,18 @@ def test_clone_is_cleaned_up_when_loading_suppressions_fails(tmp_path):
     ):
         _run(Config())
     cloned.cleanup.assert_called_once()
+
+
+def test_control_characters_in_a_hostile_path_are_escaped(tmp_path):
+    from drrepo.report.suppressions import append_suppression
+
+    path = tmp_path / ".drrepo.toml"
+    issue = {
+        "category": "security",
+        "source": "bandit",
+        "rule_id": "B602",
+        "file": "src/a\rb\x1b.py",
+        "title": "t",
+    }
+    append_suppression(path, issue, reason="fp", expires=None)
+    assert "\\u000d" in path.read_text(encoding="utf-8")

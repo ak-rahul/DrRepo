@@ -32,6 +32,8 @@ cp .env.example .env           # optional: GROQ_API_KEY, GH_TOKEN (a .env.local 
                                # every other setting: src/drrepo/defaults.toml, overridable in .env
 ```
 
+Then open a new terminal and type `drrepo`: the terminal UI opens, like `claude` or `copilot`. If the shell says the command isn't found, run `uv tool update-shell` once and open another terminal. Run it from the folder that holds your `.env`, since that is where it reads keys and writes `reports/` (see [Install](docs/usage.md#install)).
+
 | Command | Does |
 |---|---|
 | `drrepo audit <url>` | audit a repository (`--ref R` for a branch, tag or SHA) |

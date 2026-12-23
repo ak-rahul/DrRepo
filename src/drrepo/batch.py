@@ -175,7 +175,17 @@ def leaderboard(results: list[BatchResult]) -> list[dict[str, Any]]:
 
 
 def _cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
+    """Repository or error text for one table cell: sanitized, nothing live."""
+    from drrepo.report.exporters import _inert
+
+    return _inert(text)
+
+
+def _repo_link(name: str, url: str) -> str:
+    """`name` linked to its GitHub page, or plain when `url` isn't one."""
+    from drrepo.report.links import GITHUB_REPO_URL
+
+    return f"[{_cell(name)}]({url})" if GITHUB_REPO_URL.match(url) else _cell(name)
 
 
 def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
@@ -194,7 +204,7 @@ def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
     for rank, row in enumerate(rows, 1):
         if row["score"] is None:
             lines.append(
-                f"| {rank} | {_cell(row['repository'])} | failed: {_cell(str(row['error']))[:120]} |"
+                f"| {rank} | {_cell(row['repository'])} | failed: {_cell(str(row['error'])[:120])} |"
                 + " |" * (len(header) - 3)
             )
             continue
@@ -206,7 +216,8 @@ def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
             for c in categories
         ]
         lines.append(
-            f"| {rank} | [{_cell(row['repository'])}]({row['url']}) | {row['score']:.1f} ({row['grade']}) "
+            f"| {rank} | {_repo_link(row['repository'], str(row['url']))} "
+            f"| {row['score']:.1f} ({row['grade']}) "
             f"| {delta} | {row['critical']} | {row['high']} | " + " | ".join(scores) + " |"
         )
     return "\n".join(lines) + "\n"

@@ -117,6 +117,46 @@ def is_fixture_path(rel_path: str) -> bool:
     return any(part.lower() in _FIXTURE_DIRS for part in rel_path.split("/")[:-1])
 
 
+# A whole private key, header to footer (or to the end of the text if cut short).
+_PRIVATE_KEY_BLOCK = re.compile(
+    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----"
+    r"[\s\S]*?(?:-----END (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----|\Z)"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """`text` with every value the secret scanner would report replaced by
+    `[REDACTED <rule>]`, and every private key block removed.
+
+    Applied to everything sent to an LLM (`untrusted.fence`), so a key found in
+    the analyzed repository never reaches the provider, an agent's quoted
+    evidence, or the investigation trace in the report.
+    """
+    if not text:
+        return text
+    if "-----BEGIN " in text:
+        text = _PRIVATE_KEY_BLOCK.sub("[REDACTED Private Key Block]", text)
+    for name, _pattern, min_entropy in _SECRET_PATTERNS:
+        if name == "Private Key Block":
+            continue
+        literals = _LITERALS.get(name)
+        if literals is not None and not any(literal in text for literal in literals):
+            continue
+
+        def replace(match: re.Match[str], name: str = name, floor: float = min_entropy) -> str:
+            group = match.lastindex or 0
+            value = match.group(group)
+            if _PLACEHOLDER_RE.search(value) or _shannon_entropy(value) < floor:
+                return match.group(0)
+            start, end = match.span(group)
+            whole = match.group(0)
+            offset = match.start()
+            return f"{whole[: start - offset]}[REDACTED {name}]{whole[end - offset :]}"
+
+        text = _PREFILTERS[name].sub(replace, text)
+    return text
+
+
 def match_secret(line: str) -> str | None:
     """The secret rule `line` matches, or None. Placeholders and low-entropy values never match."""
     if len(line) > 2000:  # minified bundles; not worth the regex cost

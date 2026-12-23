@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -411,13 +412,21 @@ def unassessed_reason(report: dict[str, Any]) -> str:
     return "; ".join(reasons) or "no category could be assessed"
 
 
+def report_slug(repository: dict[str, Any]) -> str:
+    """`owner__name` for report file names, with anything but `[A-Za-z0-9._-]`
+    replaced: a report reopened from the store can't steer the write elsewhere."""
+    name = str(repository.get("full_name") or repository.get("name") or "repository")
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", name.replace("/", "__")).strip(".")
+    return slug[:120] or "repository"
+
+
 def save_report(
     report: dict[str, Any], output_dir: Path, formats: tuple[str, ...] = ("json", "md", "sarif")
 ) -> list[Path]:
     """Write `report` in each requested format; returns the written paths."""
     output_dir.mkdir(parents=True, exist_ok=True)
     repo = report.get("repository", {})
-    slug = (repo.get("full_name") or repo.get("name") or "repository").replace("/", "__")
+    slug = report_slug(repo)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
     paths = []
     for fmt in formats:
@@ -437,7 +446,7 @@ def save_diff(
     report is left out; save it with `save_report`)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     repo = diff.get("repository", {})
-    slug = (repo.get("full_name") or repo.get("name") or "repository").replace("/", "__")
+    slug = report_slug(repo)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
     document = {k: v for k, v in diff.items() if k != "head_report"}
     render = {
