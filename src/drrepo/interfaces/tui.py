@@ -143,20 +143,32 @@ def _style(key: Any, base: Style) -> Style:
     return style
 
 
+def _strip(row: list[fx.Cell], width: int, base: Style, seen: dict[Any, Style]) -> Strip:
+    """One canvas row as a strip: neighbouring cells with one key (int pairs
+    and strings compare fast) merge into one segment. `seen` caches styles for
+    this base, so a frame hashes the base once per key, not once per run."""
+    segments = []
+    for chunk, key in fx.runs(row):
+        style = seen.get(key)
+        if style is None:
+            style = seen[key] = _style(key, base)
+        segments.append(Segment(chunk, style))
+    return Strip(segments, width)
+
+
 def _strips(canvas: fx.Canvas, base: Style) -> list[Strip]:
-    """A canvas as one strip per row. Runs merge on their keys (int pairs and
-    strings compare fast), and each run becomes one segment."""
-    seen: dict[Any, Style] = {}  # the base is the same for every run: skip hashing it
-    strips = []
-    for row in canvas.runs():
-        segments = []
-        for chunk, key in row:
-            style = seen.get(key)
-            if style is None:
-                style = seen[key] = _style(key, base)
-            segments.append(Segment(chunk, style))
-        strips.append(Strip(segments, canvas.width))
-    return strips
+    """A canvas as one strip per row."""
+    seen: dict[Any, Style] = {}
+    return [_strip(row, canvas.width, base, seen) for row in canvas.cells]
+
+
+def _changed(old: list[fx.Cell], new: list[fx.Cell]) -> tuple[int, int]:
+    """The first and last column where two rows of one width differ."""
+    first = next(x for x, (a, b) in enumerate(zip(old, new, strict=True)) if a != b)
+    last = len(new) - 1
+    while old[last] == new[last]:
+        last -= 1
+    return first, last
 
 
 def _blit(canvas: fx.Canvas, frame: px.Frame, x: int = 0, y: int = 0) -> None:
@@ -173,23 +185,40 @@ class FxWidget(Widget):
     """A widget drawn frame by frame: `draw()` paints a canvas, which becomes
     the strips Textual's line API asks for (no `Text` built cell by cell).
 
-    It ticks only while it is on screen and `animating()`, and a tick repaints
-    without a layout pass (`Static.update` lays the screen out again on every
-    call). With `TEXTUAL_ANIMATIONS=none` it draws its final frame and never
-    ticks.
+    It ticks only while it is on screen and `animating()`. A tick repaints only
+    the cells that changed since the last frame (`_advance`), without a layout
+    pass (`Static.update` lays the screen out again on every call): terminals
+    choke on full-screen truecolor frames, so bytes written are the budget, not
+    Python time. Frames follow the clock, so a slow terminal drops frames
+    instead of playing in slow motion. With `TEXTUAL_ANIMATIONS=none` it draws
+    its final frame and never ticks.
     """
 
     FPS: ClassVar[float] = 20
     frame = 0
     _lines: list[Strip] | None = None
+    _rows: list[list[fx.Cell]] | None = None
+    _last_tick: float | None = None
+    _owed = 0.0  # frames the clock says are due, not yet drawn
+    _painted = -1  # the frame // stride last painted
 
     def draw(self) -> fx.Canvas:
         return fx.Canvas(self.size.width, self.size.height)
 
+    def _fits(self) -> bool:
+        rows = self._rows
+        return (
+            self._lines is not None
+            and rows is not None
+            and len(rows) == self.size.height
+            and (not rows or len(rows[0]) == self.size.width)
+        )
+
     def lines(self) -> list[Strip]:
         """This frame's rows, drawn once per frame however often they are asked for."""
-        if self._lines is None or (self._lines and self._lines[0].cell_length != self.size.width):
-            self._lines = _strips(self.draw(), self.rich_style)
+        if self._lines is None or not self._fits():
+            canvas = self.draw()
+            self._rows, self._lines = canvas.cells, _strips(canvas, self.rich_style)
         return self._lines
 
     def render_line(self, y: int) -> Strip:
@@ -201,6 +230,26 @@ class FxWidget(Widget):
     ) -> Self:
         self._lines = None
         return super().refresh(*regions, repaint=repaint, layout=layout, recompose=recompose)
+
+    def _advance(self) -> None:
+        """Draw the current frame and repaint only the spans of rows that changed."""
+        if not self._fits():
+            self.refresh()
+            return
+        old_rows = cast("list[list[fx.Cell]]", self._rows)
+        lines = list(cast("list[Strip]", self._lines))
+        canvas = self.draw()
+        base = self.rich_style
+        seen: dict[Any, Style] = {}
+        dirty: list[Region] = []
+        for y, (old, new) in enumerate(zip(old_rows, canvas.cells, strict=True)):
+            if old != new:
+                first, last = _changed(old, new)
+                lines[y] = _strip(new, canvas.width, base, seen)
+                dirty.append(Region(first, y, last - first + 1, 1))
+        self._rows, self._lines = canvas.cells, lines
+        if dirty:
+            super().refresh(*dirty)
 
     def plain(self) -> str:
         """The frame as plain text (for tests)."""
@@ -231,10 +280,23 @@ class FxWidget(Widget):
         return 1
 
     def _tick(self) -> None:
-        if self.animating() and self.is_on_screen:
-            self.frame += 1
-            if self.frame % self.stride() == 0:
-                self.refresh()
+        now = time.monotonic()
+        since = 1 / self.FPS if self._last_tick is None else now - self._last_tick
+        self._last_tick = now
+        if not (self.animating() and self.is_on_screen):
+            self._owed = 0.0
+            return
+        # Catch up with the clock, but never jump more than half a second.
+        self._owed = min(self._owed + since * self.FPS, self.FPS / 2)
+        if self._owed < 1:
+            return
+        steps = int(self._owed)
+        self._owed -= steps
+        self.frame += steps
+        painted = self.frame // self.stride()
+        if painted != self._painted:
+            self._painted = painted
+            self._advance()
 
 
 class Splash(FxWidget):
@@ -974,7 +1036,10 @@ class DrRepoApp(App[None]):
         return issues[row.index] if row.index < len(issues) else None
 
     def _show_detail(self, index: int | None) -> None:
-        detail = self.query_one("#detail", Static)
+        found = self.query("#detail")
+        if not found:  # a highlight event delivered while the app closes
+            return
+        detail = found.first(Static)
         issues = (self.report or {}).get("issues") or []
         if index is None or index >= len(issues):
             detail.update(

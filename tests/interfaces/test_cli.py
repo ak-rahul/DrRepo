@@ -524,9 +524,17 @@ def test_org_rejects_a_bad_suppressions_file(org_batch, tmp_path, capsys):
 class _Tty:
     def __init__(self, tty: bool) -> None:
         self._tty = tty
+        self.written = ""
 
     def isatty(self) -> bool:
         return self._tty
+
+    def write(self, text: str) -> int:
+        self.written += text
+        return len(text)
+
+    def flush(self) -> None:
+        pass
 
 
 def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
@@ -537,10 +545,14 @@ def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
     monkeypatch.setattr(cli.sys, "stdin", _Tty(True))
-    monkeypatch.setattr(cli.sys, "stdout", _Tty(True))
+    out = _Tty(True)
+    monkeypatch.setattr(cli.sys, "stdout", out)
     assert cli.main([]) == 0
     assert cli.main(["tui", "--theme", "amber"]) == 0
     assert opened == [None, "amber"]
+    # A "starting" line shows while Textual loads, blanked before the UI opens.
+    blank = cli.TUI_STARTING + "\r" + " " * len(cli.TUI_STARTING) + "\r"
+    assert out.written == blank * 2
 
     monkeypatch.setattr(cli.sys, "stdout", _Tty(False))  # piped, or CI: no UI
     with pytest.raises(SystemExit) as exc:

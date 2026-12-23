@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 from rich.text import Text
+from textual.app import App
+from textual.geometry import Region
 from textual.widgets import Input, OptionList, RichLog, Static
 
 from drrepo.config import Config
@@ -409,5 +411,79 @@ def test_session_keeps_only_the_newest_reports():
                 app.open_report(_report(f"o/r{i}"))
             assert len(app._session) == SESSION_REPORTS
             assert next(iter(app._session)) == f"o/r{SESSION_REPORTS + 2}"
+
+    _run(scenario())
+
+
+class _Ticker(tui.FxWidget):
+    """Draws its frame number on row 1 and nothing else."""
+
+    FPS = 10
+
+    def draw(self):
+        from drrepo.interfaces import tui_fx as fx
+
+        canvas = fx.Canvas(self.size.width, self.size.height)
+        canvas.write(3, 1, str(self.frame), "")
+        return canvas
+
+
+class _TickerApp(App[None]):
+    def compose(self):
+        yield _Ticker()
+
+
+def test_changed_finds_the_first_and_last_differing_column():
+    row = [(c, "") for c in "abcdef"]
+    assert tui._changed(row, [(c, "") for c in "abXdeY"]) == (2, 5)
+    assert tui._changed(row, [(c, "") for c in "Xbcdef"]) == (0, 0)
+
+
+def test_a_tick_repaints_only_the_spans_that_changed(monkeypatch):
+    from textual.widget import Widget
+
+    async def scenario():
+        app = _TickerApp()
+        app.animation_level = "none"  # no timer: ticks are driven by hand
+        async with app.run_test(size=(40, 6)) as pilot:
+            ticker = app.query_one(_Ticker)
+            await pilot.pause()
+            ticker.frame = 5
+            ticker.refresh()
+            ticker.lines()
+            painted = []
+            real = Widget.refresh
+            monkeypatch.setattr(
+                Widget, "refresh", lambda self, *r, **k: painted.append(r) or real(self, *r, **k)
+            )
+            ticker.frame = 9
+            ticker._advance()
+            assert painted == [(Region(3, 1, 1, 1),)]  # "5" became "9": one cell
+            assert "9" in ticker.plain()
+            painted.clear()
+            ticker._advance()  # nothing moved: nothing sent
+            assert painted == []
+
+    _run(scenario())
+
+
+def test_frames_follow_the_clock_not_the_tick_count(monkeypatch):
+    async def scenario():
+        app = _TickerApp()
+        app.animation_level = "none"
+        async with app.run_test(size=(40, 6)) as pilot:
+            ticker = app.query_one(_Ticker)
+            await pilot.pause()
+            now = [100.0]
+            monkeypatch.setattr(tui.time, "monotonic", lambda: now[0])
+            ticker.frame = 0
+            ticker._tick()  # the first tick counts as one frame
+            assert ticker.frame == 1
+            now[0] += 0.35  # a slow terminal held the loop for three and a half frames
+            ticker._tick()
+            assert ticker.frame == 4  # the half frame is kept for the next tick
+            now[0] += 60  # never more than half a second at once
+            ticker._tick()
+            assert ticker.frame == 4 + ticker.FPS // 2
 
     _run(scenario())

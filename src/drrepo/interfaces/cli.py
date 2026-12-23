@@ -373,14 +373,26 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+TUI_STARTING = "Starting DrRepo..."
+
+
 def cmd_tui(args: argparse.Namespace) -> int:
     """The terminal UI. Logs go to the log file only: stderr lines would tear the screen."""
+    # Loading Textual takes a second or two on a cold start: show a line meanwhile,
+    # then blank it (plain text and \r, no escape codes) before the UI takes over.
+    hint = sys.stdout.isatty()
+    if hint:
+        sys.stdout.write(TUI_STARTING)
+        sys.stdout.flush()
     from drrepo.interfaces.tui import run
 
     config = _load_config(args.env_file)
     configure_logging(
         config.log_level, log_file=args.log_file, console=False, fmt=config.log_format
     )
+    if hint:
+        sys.stdout.write("\r" + " " * len(TUI_STARTING) + "\r")
+        sys.stdout.flush()
     return run(config, theme=args.theme)
 
 

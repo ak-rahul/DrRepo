@@ -128,6 +128,10 @@ def drift(p0: float, v0: float, accel: float, drag: float, t: float) -> float:
 _FALLOFF = tuple((1 - (i / 1023) ** 0.25) ** 2 for i in range(1024))
 
 
+LIGHT_STEP = 8  # a power of two: the light added to a channel is rounded down to it
+LIGHT_MASK = -LIGHT_STEP
+
+
 class Frame:
     """A width x height pixel buffer: opaque colour plus additive light."""
 
@@ -250,9 +254,13 @@ class Frame:
         append = out.append
         for c, lr, lg, lb in zip(self.color, self.lr, self.lg, self.lb, strict=True):
             if lr or lg or lb:  # inlined `pack`: this loop runs for every lit pixel
-                r = ((c >> 16) & 255) + int(lr)
-                g = ((c >> 8) & 255) + int(lg)
-                b = (c & 255) + int(lb)
+                # Light comes in steps of LIGHT_STEP: a glow's faint tail or a
+                # flicker below one step leaves the cell as it was, so the
+                # terminal is sent fewer changed cells (and the banding is
+                # what indexed pixel art looks like anyway).
+                r = ((c >> 16) & 255) + (int(lr) & LIGHT_MASK)
+                g = ((c >> 8) & 255) + (int(lg) & LIGHT_MASK)
+                b = (c & 255) + (int(lb) & LIGHT_MASK)
                 if r > 255:  # comparisons, not min(): a call per channel costs a third more
                     r = 255
                 if g > 255:
@@ -506,7 +514,8 @@ def motes(
         sway, rate = rnd.uniform(0.6, 2.2), rnd.uniform(0.4, 1.1)
         y = frame.h + 2 - (t * rise + phase * span) % span
         x = x0 + math.sin(t * rate + phase * TAU) * sway
-        pulse = 0.5 + 0.5 * math.sin(t * rate * 3 + phase * 9)
+        # Four brightness steps, not a smooth pulse: a mote between steps sends nothing.
+        pulse = round(2 + 2 * math.sin(t * rate * 3 + phase * 9)) / 4
         colour = ramp[-3] if pulse < 0.5 else ramp[-2]
         xi, yi = math.floor(x), math.floor(y)
         if (

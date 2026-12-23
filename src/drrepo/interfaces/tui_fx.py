@@ -47,16 +47,18 @@ class Canvas:
 
     def runs(self) -> list[list[tuple[str, Any]]]:
         """Each row as runs of (text, style), neighbouring cells of one style merged."""
-        out = []
-        for row in self.cells:
-            merged: list[tuple[str, Any]] = []
-            for char, style in row:
-                if merged and merged[-1][1] == style:
-                    merged[-1] = (merged[-1][0] + char, style)
-                else:
-                    merged.append((char, style))
-            out.append(merged)
-        return out
+        return [runs(row) for row in self.cells]
+
+
+def runs(row: list[Cell]) -> list[tuple[str, Any]]:
+    """A row as runs of (text, style), neighbouring cells of one style merged."""
+    merged: list[tuple[str, Any]] = []
+    for char, style in row:
+        if merged and merged[-1][1] == style:
+            merged[-1] = (merged[-1][0] + char, style)
+        else:
+            merged.append((char, style))
+    return merged
 
 
 # ------------------------------------------------------------- monitor ---

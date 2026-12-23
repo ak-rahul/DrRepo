@@ -212,6 +212,14 @@ def test_glow_weights_follow_the_falloff():
     frame = px.Frame(41, 1, 0)
     frame.glow(20.5, 0.5, 20, 0xFF0000, 1.0, squash=1.0)
     reds = [px.rgb(c)[0] for c in frame.composite()]
-    assert reds[20] == 255 * 1 or reds[20] > reds[25] > reds[35] > 0
+    assert reds[20] > reds[25] > reds[30] > 0
     d = 10 / 20
-    assert reds[30] == pytest.approx(255 * (1 - math.sqrt(d)) ** 2, abs=2)
+    # Light lands in LIGHT_STEP steps, rounded down.
+    assert reds[30] == pytest.approx(255 * (1 - math.sqrt(d)) ** 2, abs=px.LIGHT_STEP)
+    assert all(red % px.LIGHT_STEP == 0 for red in reds)
+
+
+def test_light_below_one_step_leaves_the_pixel_alone():
+    frame = px.Frame(3, 1, 0x102030)
+    frame.add(1, 0, 0xFFFFFF, (px.LIGHT_STEP - 1) / 255)
+    assert frame.composite() == [0x102030] * 3
