@@ -1,25 +1,25 @@
 # Architecture
 
-DrRepo runs one LangGraph workflow per analysis. Recon collectors gather facts, a planner agent decides where to look harder, five category nodes each run shallow or deep, and a synthesizer builds the report. Every interface (CLI, Streamlit, the Python API) goes through one `AnalysisService`. Investigators reach their tools through an in-memory MCP tool server (`agents/tool_server.py`).
+DrRepo runs one pipeline per analysis (`pipeline.Workflow`): recon collectors gather facts on a thread pool, a planner agent decides where to look harder, the five categories each run shallow or deep in parallel, and a synthesizer builds the report. Every interface (CLI, Streamlit, Python) goes through one `AnalysisService`.
 
 ```
 AnalysisService (one per process)
- ├─ Workflow            compiled once, stateless, shared by all runs
+ ├─ Workflow            built once, stateless, shared by all runs
  ├─ chat model client   ┐
  ├─ CircuitBreaker      ├─ shared across runs
  ├─ DependencyLookupCache┘
  └─ analyze(url) ─► RunContext(config, LLMRuntime with fresh TokenBudget, cache, progress)
                      │
-                     ▼  Workflow.run: clone (try/finally cleanup) ─► graph.invoke(state, context=ctx)
+                     ▼  Workflow.run: clone (try/finally cleanup) ─► the stages below
 
-  START ─┬─ repo_layout ─────┐
+  clone ─┬─ repo_layout ─────┐
          ├─ github_metadata ─┴─► readme ─────────┐
          ├─ security ──────────► secret_history ─┤
          ├─ static_analysis ─────────────────────┤
          ├─ dependency_audit ────────────────────┤
          ├─ infrastructure ──────────────────────┼─► planner ─┬─► documentation_review ──┐
          ├─ scorecard ───────────────────────────┤            ├─► code_quality_review ───┤
-         ├─ doc_checks ──────────────────────────┤            ├─► security_review ───────┼─► synthesizer ─► END
+         ├─ doc_checks ──────────────────────────┤            ├─► security_review ───────┼─► synthesizer ─► report
          ├─ injection_scan ──────────────────────┤            ├─► dependencies_review ───┤
          └─ complexity ──────────────────────────┘            └─► maintainability_review ┘
 ```
@@ -36,35 +36,33 @@ src/drrepo/
   resilience.py     CircuitBreaker, retry_with_backoff, is_retryable_llm_error
   untrusted.py      sanitize, fence and one_line: the one place repository text is made safe
   usage.py          DailyLedger (LLM_DAILY_TOKEN_LIMIT across runs and processes)
-  pipeline.py       RunContext, COLLECTORS registry, Workflow (the LangGraph graph)
+  pipeline.py       RunContext, COLLECTORS registry, Workflow (the stages and their scheduling)
   service.py        AnalysisService, save_report, save_diff
   batch.py          drrepo org: list an owner's repositories, audit them on a pool
   evaluation.py     drrepo eval / label: the pinned eval set and its baseline
-  jobs.py           background analysis jobs for the API
   recon/            deterministic evidence: clone (+ clone_cache), files (fs helpers + layout),
                     github, readme, scanners (ruff/bandit/semgrep), secrets, secret_history,
                     manifests, dependencies (OSV/deps.dev + lookup cache), infrastructure
                     (zizmor/hadolint), scorecard, doc_checks, injection, complexity,
                     limits (prlimit, process groups, scanner env, container mode)
   agents/           llm (chat model, TokenBudget, LLMRuntime), planner, investigator,
-                    tools (+ tool_server: the in-memory MCP server), symbols, grounding,
+                    tools, symbols, grounding,
                     critic, rubric, analysts/ (one per category),
                     prompts (loader) + instructions/*.md (every agent's job, as documents)
-  report/           synthesis (pure scoring), store + history (score history, full reports,
-                    jobs), suppressions, diff, exporters (JSON/MD/SARIF/CycloneDX/summary),
+  report/           synthesis (pure scoring), store + history (score history, full
+                    reports), suppressions, diff, exporters (JSON/MD/SARIF/CycloneDX/summary),
                     html (+ templates/), links (validated permalinks), provenance, schema
                     (+ report.schema.json, diff.schema.json)
-  interfaces/       cli, streamlit_app, ui_data (pure view logic), api (local API),
-                    health (checks + router)
+  interfaces/       cli, streamlit_app, ui_data (pure view logic), health (connectivity checks)
 ```
 
 Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.py` also has `default_analysts()`). Import from the submodule you need, so importing `drrepo.models` doesn't load LangChain or Streamlit.
 
 ## Key design decisions
 
-1. **Compiled once, run many times.** `Workflow` holds no per-run state. Everything run-specific travels in a `RunContext` through LangGraph's runtime context (`StateGraph(State, context_schema=RunContext)`; nodes receive `runtime.context`): the config (with per-run overrides), an `LLMRuntime` with a fresh `TokenBudget`, the dependency cache, and the progress callback. One compiled graph therefore serves concurrent Streamlit sessions and threads (see `test_one_compiled_graph_serves_concurrent_runs`).
-2. **Declarative recon.** `pipeline.COLLECTORS` is a tuple of `CollectorSpec(name, run, progress, needs_clone, after)`. The graph is generated from it: edges come from `after`, `needs_clone` specs are skipped uniformly when there is no clone, and `defer=True` is derived from the topology (see the fan-in section).
-3. **Typed state.** Nodes exchange `CollectorResult` and `CategoryFinding` objects. Only the final `Report` is converted with `to_dict()`, for exporters and interfaces.
+1. **Built once, run many times.** `Workflow` holds no per-run state. Everything run-specific travels in a `RunContext` passed to every stage: the config (with per-run overrides), an `LLMRuntime` with a fresh `TokenBudget`, the dependency cache, and the progress callback. One `Workflow` therefore serves concurrent Streamlit sessions and threads (see `test_one_workflow_serves_concurrent_runs`). The stages are plain method calls on thread pools, not a graph framework: the flow is fixed (recon, plan, categories, synthesis), and an earlier LangGraph version needed `defer` flags whose misuse once ran every category twice.
+2. **Declarative recon.** `pipeline.COLLECTORS` is a tuple of `CollectorSpec(name, run, progress, needs_clone, after)`. Each collector starts on the recon thread pool as soon as the collectors named in its `after` have finished, and gets a snapshot of the results so far. `needs_clone` specs are skipped uniformly when there is no clone. `Workflow()` checks the order when it is built: an unknown name in `after`, a duplicate or a cycle raises `ValueError` instead of hanging a run.
+3. **Typed state.** Stages exchange `CollectorResult` and `CategoryFinding` objects. Only the final `Report` is converted with `to_dict()`, for exporters and interfaces.
 4. **Deterministic first, bounded judgment second.** Analysts compute issues and scores in code. The LLM narrates, or adds evidence it verified with tools (the analyst contract below). Where a heuristic is weak, an analyst's optional `judge()` may add bounded LLM judgment: today that is only the documentation rubric, at most ±25 points. Judgment adds issues or downgrades a heuristic's false positive; it never removes a deterministic finding.
 5. **Degrade, don't crash.** Every external dependency (git, GitHub, scanners, OSV, deps.dev, the LLM) can fail. When one does, only the signals that need it degrade, with a recorded reason.
 
@@ -72,8 +70,8 @@ Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.
 
 These decisions shape the trade-offs everywhere else. Each says when it is worth revisiting.
 
-- **A local, single-user tool** (decided 2026-11-28). DrRepo runs on one machine for its owner and is not deployed. Streamlit stays the interactive UI (its weak points, logins, several users and shareable links, only matter for a deployment), and every report is also a self-contained HTML file. The deployment pieces built earlier were removed: API keys, per-key isolation and rate limits, the shields.io badge, the Compose API service, Prometheus metrics and OpenTelemetry tracing. `drrepo serve` stays as a local API (loopback callers only) with its job queue and the SQLite store; `LOG_FORMAT=json` stays.
-- **MCP is internal.** There is no external MCP server: MCP serves only DrRepo's own investigators, each through an in-memory tool server (`agents/tool_server.py`). Assistants that want DrRepo can run the CLI.
+- **A local, single-user tool** (decided 2026-11-28). DrRepo runs on one machine for its owner and is not deployed. Streamlit stays the interactive UI (its weak points, logins, several users and shareable links, only matter for a deployment), and every report is also a self-contained HTML file. The deployment pieces built earlier were removed: API keys, per-key isolation and rate limits, the shields.io badge, the Compose API service, Prometheus metrics and OpenTelemetry tracing. The local API (`drrepo serve`) and its job queue went too (scripts use the CLI or `AnalysisService`); the SQLite store and `LOG_FORMAT=json` stay.
+- **No MCP.** DrRepo is not an MCP server, and its investigators call their tools as plain functions (an earlier in-memory MCP server added a dependency, a fallback path and a thread per investigation, and gave nothing a local tool needs). Assistants that want DrRepo can run the CLI.
 - **No GitHub Action.** CI use is the CLI and its exit codes (`--fail-under`, `--fail-on`, `diff --fail-on-new`, `--max-score-drop`).
 - **Public GitHub repositories only.** Private repositories would send their code to the LLM provider, and other forges touch `RepoRef`, cloning, the metadata collector, Scorecard, the git-history tool, the API routes and the batch listing. Revisit for a concrete need: a private repository of your own (an opt-in flag, with the token passed through the environment, never the URL), or a GitLab project.
 - **The essential core** is the scanners and advisory lookups, scores computed from findings, grounding, and pinning to a commit. Where a deterministic heuristic is weak, LLM judgment comes in bounded and under the same rules (today only the documentation rubric).
@@ -119,7 +117,7 @@ Each collector is a plain function returning `CollectorResult(name, status, data
 
 Scanners run with `cwd` set to the clone, and every path is rewritten repo-relative by `recon.files.relative_posix`.
 
-**Dependencies: exact versions only.** `manifests.py` parses `requirements*.txt`, `pyproject.toml` (PEP 621, dependency groups, Poetry), `package.json`, `uv.lock`, `poetry.lock` and `package-lock.json`. Only `==` pins and lockfile entries are audited, because a range's lower bound says nothing about what gets installed. Ranges go to `unpinned`. A lockfile replaces its own ecosystem's manifests in the same directory. Packages are classified dev-only or runtime (for `uv.lock`, by the transitive closure of the project's runtime dependencies), and the analyst lowers dev-only advisories by two severity levels. License lookups cover runtime packages only. For each vulnerable runtime package the collector counts the source files that import it directly (Python and JavaScript/TypeScript, one pass over the tree). The count annotates the finding and never changes its severity: zero usually means a transitive dependency, which is still reachable. For runtime packages deps.dev also says whether the version is deprecated upstream (one issue each, medium) and when the package last released; packages with no release in two years share one low issue, because small finished libraries can be stable that long. deps.dev has no archived-repository flag, so archived upstreams are not detected.
+**Dependencies: exact versions only.** `manifests.py` parses Python (`requirements*.txt`, `pyproject.toml` with PEP 621, dependency groups and Poetry, `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`), npm (`package.json`, `package-lock.json`), Go (`go.mod`, with `replace`), Rust (`Cargo.lock`, and `Cargo.toml` without one), Ruby (`Gemfile.lock`) and PHP (`composer.lock`). Only `==` pins and lockfile entries are audited, because a range's lower bound says nothing about what gets installed. Ranges go to `unpinned`. A lockfile replaces its own ecosystem's manifests in the same directory, and a `Cargo.lock` covers its whole workspace. Dependency files DrRepo can't read (`yarn.lock`, `pnpm-lock.yaml`, Maven, Gradle, .NET, Swift and others) are listed as `unsupported`: with nothing else checked, Dependencies is unassessed instead of scoring 100, and otherwise the category notes what wasn't audited. Packages are classified dev-only or runtime (for `uv.lock` and `Cargo.lock`, by the transitive closure of the project's runtime dependencies; Go and Ruby have no such split, so all count as runtime), and the analyst lowers dev-only advisories by two severity levels. License lookups cover runtime packages only. For each vulnerable runtime package the collector counts the source files that import it directly (Python, JavaScript/TypeScript, Go and Rust, one pass over the tree). The count annotates the finding and never changes its severity: zero usually means a transitive dependency, which is still reachable. For runtime packages deps.dev also says whether the version is deprecated upstream (one issue each, medium) and when the package last released; packages with no release in two years share one low issue, because small finished libraries can be stable that long. deps.dev has no archived-repository flag, so archived upstreams are not detected.
 
 **Secrets.** Provider-specific patterns, plus a generic assignment rule with an entropy floor and placeholder filter. Values are never reported. Hits under `tests/`, `fixtures/`, `examples/` and similar directories are LOW, since test suites routinely commit throwaway keys.
 
@@ -131,7 +129,7 @@ Agent findings pass a deterministic grounding check (`agents/grounding.py`) befo
 
 `LeadInvestigator` makes one structured-output call. The output model uses `Literal`-typed fields so the model can't invent categories or depths (`shallow`, `lite`, `deep`). The prompt contains recon counts (`pipeline.recon_summary`), the user's context, and a budget in units: deep costs 2, lite 1.
 
-The budget is reserved before the fan-out. The planner node first sets aside `ESTIMATED_TOKENS_PER_SUMMARY` for each call the run makes anyway (the planner, five summaries, the documentation rubric), prices a unit at half of `RunContext.deep_estimate()` (measured from score history by `AnalysisService`, else `estimated_tokens_per_deep_investigation`) plus one critic call, computes `N = budget.affordable_count(unit cost, reserve)`, and `enforce_budget` demotes picks that don't fit in this order: security > dependencies > code quality > maintainability > documentation. In diff mode, categories that didn't get worse are made shallow before the budget is enforced, so they can't spend it. If the five parallel nodes checked the budget themselves, they would all see it full at once. Every LLM call records its tokens under a label (`planner`, `judgment`, `narrative`, `critic`, `investigation:<category>`), reported as `llm_usage.by_label`.
+The budget is reserved before the categories run. The planner stage first sets aside `ESTIMATED_TOKENS_PER_SUMMARY` for each call the run makes anyway (the planner, five summaries, the documentation rubric), prices a unit at half of `RunContext.deep_estimate()` (measured from score history by `AnalysisService`, else `estimated_tokens_per_deep_investigation`) plus one critic call, computes `N = budget.affordable_count(unit cost, reserve)`, and `enforce_budget` demotes picks that don't fit in this order: security > dependencies > code quality > maintainability > documentation. In diff mode, categories that didn't get worse are made shallow before the budget is enforced, so they can't spend it. If the five parallel categories checked the budget themselves, they would all see it full at once. Every LLM call records its tokens under a label (`planner`, `judgment`, `narrative`, `critic`, `investigation:<category>`), reported as `llm_usage.by_label`.
 
 Planning never blocks a run. If deep mode is disabled, there is no clone, there is no LLM, or the call fails, the result is an all-shallow plan with the reason recorded in each rationale. Note that pydantic output class names must not start with `_`: Groq turns `_Foo` into `' _Foo'` and rejects the tool call.
 
@@ -148,17 +146,17 @@ The `Analyst` contract (`analysts/base.py`):
 
 **Investigator** (`agents/investigator.py`) is a ReAct loop on `langchain.agents.create_agent` (not the deprecated `langgraph.prebuilt.create_react_agent`). It has three bounds:
 
-- steps: `recursion_limit = max_tool_calls * 2 + 8` (two graph steps per tool round trip, plus room to read the "budget used up" answer and submit)
+- steps: `recursion_limit = max_tool_calls * 2 + 8` (two agent-loop steps per tool round trip, plus room to read the "budget used up" answer and submit)
 - wall clock: a daemon thread joined with a timeout (`ThreadPoolExecutor`'s atexit join would hang shutdown on a stuck call). On a timeout a cancel signal stops the loop at its next model or tool call, the thread gets a few seconds to stop, and the tokens it spent still count against the budget (each model call is recorded as it finishes)
 - prompt size: `summarize_recon_data` trims strings to 1500 characters and lists to 15 items
 
 `extract_trace` rebuilds `(tool, input, observation)` triples and skips the synthetic `InvestigationOutput` call that `create_agent` uses to submit structured output.
 
-**Tools** (`agents/tools.py`) come in five families: `files` (`read_file`, `list_directory`, `find_files`, `search_code`), `symbols` (definitions, references and outlines from the run's shared `SymbolIndex`), `scanners` (`run_scanner_on_path`, with the same semgrep language rulesets as recon), `dependencies` (`query_osv`), and `git_history` (`get_file_git_history`, via the GitHub API because a shallow clone has one commit, read as of the analyzed commit). `build_tools` offers only the tools that can work for this run.
+**Tools** (`agents/tools.py`) come in five families: `files` (`read_file`, `list_directory`, `find_files`, `search_code`), `symbols` (definitions, references and outlines from the run's shared `SymbolIndex`), `scanners` (`run_scanner_on_path`, with the same semgrep language rulesets as recon), `dependencies` (`query_osv`), and `git_history` (`get_file_git_history`, via the GitHub API because a shallow clone has one commit, read as of the analyzed commit). `build_tools` offers only the tools that can work for this run. The agent calls them as plain functions; a tool that raises comes back as an `ERROR:` result (`_tool_error_middleware`), so one broken tool never ends an investigation.
 
 ## Stage 4: synthesis (`report/`)
 
-`synthesize_report` is pure. It computes the weighted mean over assessed categories (security 0.30, code quality 0.25, others 0.15, renormalized), sorts issues, and builds deduplicated quick wins. The service then records the run in its `ReportStore` (`report/store.py`). The default `JsonFileStore` keeps scores in `reports/history.json`: append-only, 20 runs per repository, written to a temp file and renamed into place, with a thread lock and a lock file (`history.json.lock`) serializing writers so the UI and CLI can share one `reports/` directory. It also keeps the latest full report of the 20 most recently analyzed repositories in `reports/latest/`, which `AnalysisService.latest_report`/`list_reports` fall back to, so the UI's recent analyses survive a restart. `SQLiteStore` (`STORE_BACKEND=sqlite`) keeps scores, full reports and API jobs in one WAL-mode database, a connection per call, so threads and processes share it safely. If history can't be read or written, the report is still returned and a warning is logged. See [report-format.md](report-format.md) for the scoring math and output schema.
+`synthesize_report` is pure. It computes the weighted mean over assessed categories (security 0.30, code quality 0.25, others 0.15, renormalized), sorts issues, and builds deduplicated quick wins. The service then records the run in its `ReportStore` (`report/store.py`). The default `JsonFileStore` keeps scores in `reports/history.json`: append-only, 20 runs per repository, written to a temp file and renamed into place, with a thread lock and a lock file (`history.json.lock`) serializing writers so the UI and CLI can share one `reports/` directory. It also keeps the latest full report of the 20 most recently analyzed repositories in `reports/latest/`, which `AnalysisService.latest_report`/`list_reports` fall back to, so the UI's recent analyses survive a restart. `SQLiteStore` (`STORE_BACKEND=sqlite`) keeps scores and full reports in one WAL-mode database, a connection per call, so threads and processes share it safely. If history can't be read or written, the report is still returned and a warning is logged. See [report-format.md](report-format.md) for the scoring math and output schema.
 
 ## Resilience (`resilience.py`, `agents/llm.py`)
 
@@ -170,10 +168,6 @@ LLMRuntime.complete / structured / guarded
 ```
 
 The breaker wraps the retry loop. Investigators follow the same layering per model call (`_model_retry_middleware`), so a tool error or a spent step budget never counts as a provider failure. In half-open state it lets exactly one probe through. Calls already in flight when it opens can each fail once; every later call, including the whole next run, short-circuits.
-
-## LangGraph fan-in gotcha
-
-A node whose predecessors sit at different depths fires once per superstep in which any predecessor finishes, unless it has `defer=True`. `pipeline._needs_defer` decides this from `CollectorSpec.after` depths: `readme` (predecessors at depths 1 and 1) and `secret_history` (1) are not deferred, and `planner` (seven collectors at depth 1, `readme` and `secret_history` at depth 2) is. Never defer a node that feeds another deferred node: both become pending together, the downstream node runs first, then runs again. That bug once ran every category twice; `test_every_node_runs_exactly_once` guards against it.
 
 ## Security model
 
@@ -201,9 +195,9 @@ A node whose predecessors sit at different depths fires once per superstep in wh
 
 **Data that leaves the machine:** public repository metadata to GitHub, package names and versions to OSV.dev and deps.dev, and trimmed recon data plus tool outputs to the configured LLM provider. Secrets are never reported by value.
 
-**Exposed services:** the web UI has no authentication and binds to localhost. The local API serves only loopback callers without proxy headers, and caps its workers and queue (`API_*`). They bind to localhost by default, and `docker-compose.yml` publishes their ports on `127.0.0.1` only. Put an authenticating proxy in front before exposing them.
+**Exposed services:** only the web UI, which has no authentication and binds to localhost; `docker-compose.yml` publishes its port on `127.0.0.1` only. Put an authenticating proxy in front before exposing it.
 
-**Scanner limits:** besides its timeout, each scanner and `git log` runs under `prlimit` on Linux (`recon/limits.py`): a file-size cap, and an opt-in address-space cap. The prefix replaces `preexec_fn`, which is unsafe in the threaded collector fan-out.
+**Scanner limits:** besides its timeout, each scanner and `git log` runs under `prlimit` on Linux (`recon/limits.py`): a file-size cap, and an opt-in address-space cap. The prefix replaces `preexec_fn`, which is unsafe with collectors running on threads.
 
 **Scanner environment:** scanners, `git` and the tool-version probes get an allow-listed environment (`limits.scanner_env`: `PATH`, home and temp folders, locale, proxies, non-secret `SEMGREP_*`), never the API keys and tokens `Config.from_env` loaded into `os.environ`.
 
@@ -215,7 +209,8 @@ A node whose predecessors sit at different depths fires once per superstep in wh
 
 - **cli**: argparse subcommands. Progress goes to stderr and the report to stdout, so `--json` can be piped.
 - **streamlit_app**: runs the analysis on a worker thread that writes to a plain `AnalysisJob` object. `st.fragment(run_every=1)` shows progress and reruns once when the job finishes. `main()` runs only under `__main__`.
-- **api**: the local API (`drrepo serve`, FastAPI; loopback callers only). `POST /analyses` validates the URL and ref, then hands the job to `jobs.JobQueue`: a bounded thread pool whose job state (status, progress, summary, report) lives in the store, so a SQLite-backed queue resumes after a restart.
-- **health**: token-free connectivity checks and the health `router` the API mounts (sync endpoints, lazy config).
+- **health**: token-free connectivity checks for `drrepo health`, `doctor` and the UI.
+
+There is no HTTP API: for a single local user, scripts call the CLI (its exit codes and `--json`) or `AnalysisService` from Python. An earlier `drrepo serve` (FastAPI, a job queue and stored jobs) was removed for that reason.
 
 **Operations.** `batch.py` (`drrepo org`) lists an owner's repositories and runs them on a bounded pool over one service.

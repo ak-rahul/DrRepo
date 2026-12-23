@@ -206,21 +206,6 @@ def test_version(capsys):
     assert capsys.readouterr().out.startswith("drrepo ")
 
 
-def test_serve_starts_the_api_and_health_api_is_an_alias(monkeypatch, tmp_path):
-    import uvicorn
-    from fastapi import FastAPI
-
-    calls = []
-    store = str(tmp_path / "h.json")
-    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(store_path=store))
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
-    assert cli.main(["serve", "--port", "8001", "--log-file", ""]) == cli.EXIT_OK
-    assert cli.main(["health-api", "--log-file", ""]) == cli.EXIT_OK
-    (app, kwargs), (_, alias_kwargs) = calls
-    assert isinstance(app, FastAPI) and kwargs["port"] == 8001
-    assert alias_kwargs["host"] == "127.0.0.1" and alias_kwargs["port"] == 8000
-
-
 def test_doctor_reports_missing_semgrep_with_install_hint(monkeypatch, capsys, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_load_config", lambda _e: Config())
@@ -462,14 +447,15 @@ def test_config_shows_each_setting_and_its_source(monkeypatch, tmp_path, capsys)
     for name in ("LOG_LEVEL", "GROQ_API_KEY", "MODEL_PROVIDER"):
         monkeypatch.setenv(name, "x")  # so teardown also removes what the .env file sets
         monkeypatch.delenv(name)
-    monkeypatch.setenv("API_WORKERS", "3")
+    monkeypatch.setenv("CLONE_TIMEOUT_SECONDS", "77")
     assert cli.main(["config", "--json", "--env-file", str(env)]) == 0
     rows = {r["setting"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows["LOG_LEVEL"] == {"setting": "LOG_LEVEL", "value": "DEBUG", "source": str(env)}
-    assert rows["API_WORKERS"]["source"] == "environment" and rows["API_WORKERS"]["value"] == 3
+    assert rows["CLONE_TIMEOUT_SECONDS"]["source"] == "environment"
+    assert rows["CLONE_TIMEOUT_SECONDS"]["value"] == 77
     assert rows["GROQ_API_KEY"]["value"] == "***"
     assert "gsk_secret" not in json.dumps(rows)
-    assert rows["CLONE_TIMEOUT_SECONDS"]["source"] == "defaults.toml"
+    assert rows["MAX_TOOL_CALLS_PER_INVESTIGATOR"]["source"] == "defaults.toml"
     assert rows["GH_TOKEN/GITHUB_TOKEN"]["source"] in ("not set", "environment")
 
 
@@ -490,16 +476,7 @@ def test_help_lists_exit_codes_and_hides_the_deprecated_alias(capsys):
         cli.main(["--help"])
     out = capsys.readouterr().out
     assert "exit codes:" in out and "--fail-on" in out
-    assert "health-api" not in out
-
-
-def test_deprecated_alias_warns(monkeypatch, tmp_path, capsys):
-    import uvicorn
-
-    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(store_path=str(tmp_path / "h.json")))
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: None)
-    assert cli.main(["health-api", "--log-file", ""]) == cli.EXIT_OK
-    assert "`health-api` is deprecated; use `serve`" in capsys.readouterr().err
+    assert "serve" not in out
 
 
 @pytest.fixture

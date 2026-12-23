@@ -103,9 +103,9 @@ def test_custom_analyst_adds_issue_only_above_density_limit(monkeypatch):
     assert dense.score < 90.0
 
 
-def test_custom_collector_wires_into_the_graph():
+def test_custom_collector_wires_into_the_workflow():
     example = load("custom_collector")
     from drrepo.config import Config
 
     service = example.build_service(Config())
-    assert "todo_markers" in service.workflow.graph.nodes
+    assert "todo_markers" in {spec.name for spec in service.workflow.collectors}

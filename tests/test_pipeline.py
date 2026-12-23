@@ -1,6 +1,7 @@
 """Full graph runs with collectors, clone, and LLM mocked: no network, no git."""
 
 import threading
+import time
 from collections import Counter
 from unittest.mock import MagicMock, patch
 
@@ -8,13 +9,13 @@ import pytest
 
 from drrepo.agents.investigator import InvestigationResult
 from drrepo.agents.llm import LLMRuntime, TokenBudget
-from drrepo.agents.tool_server import ToolServerError
 from drrepo.config import Config
 from drrepo.errors import InvestigationError
 from drrepo.models import (
     Category,
     CategoryPlan,
     CollectorResult,
+    CollectorStatus,
     InvestigationDepth,
     InvestigationPlan,
     Issue,
@@ -23,7 +24,14 @@ from drrepo.models import (
     Severity,
     ToolCallTrace,
 )
-from drrepo.pipeline import COLLECTORS, RunContext, Workflow, _depths, _needs_defer, recon_summary
+from drrepo.pipeline import (
+    COLLECTORS,
+    CollectorSpec,
+    RunContext,
+    Workflow,
+    check_order,
+    recon_summary,
+)
 from drrepo.resilience import CircuitBreaker
 from tests.conftest import failed, ok
 
@@ -134,7 +142,6 @@ def test_end_to_end_shallow(collectors):
 
 
 def test_every_node_runs_exactly_once(collectors):
-    """Regression: a deferred node feeding another deferred node made every category run twice."""
     workflow = Workflow()
     with patch.object(workflow, "analyze_category", wraps=workflow.analyze_category) as analyze:
         workflow.run(REPO, _ctx(SHALLOW))
@@ -154,14 +161,43 @@ def test_a_run_reports_its_stage_timings(collectors):
     validate(report)
 
 
-def test_defer_is_derived_from_topology():
-    depths = _depths(COLLECTORS)
-    assert depths["readme"] == 2 and depths["security"] == 1
-    assert not _needs_defer([depths["github_metadata"], depths["repo_layout"]])  # readme: symmetric
-    assert _needs_defer([1, 1, 2])  # planner: readme is one level deeper
+def test_collector_order_is_checked_when_the_workflow_is_built():
+    check_order(COLLECTORS)
+
+    def spec(name, *after):
+        return CollectorSpec(name, lambda _s, _c: None, after=after)
+
+    with pytest.raises(ValueError, match="unknown collectors \\['nope'\\]"):
+        Workflow(collectors=(spec("a", "nope"),))
+    with pytest.raises(ValueError, match="a cycle"):
+        Workflow(collectors=(spec("a", "b"), spec("b", "a")))
+    with pytest.raises(ValueError, match="duplicate"):
+        Workflow(collectors=(spec("a"), spec("a")))
 
 
-def test_one_compiled_graph_serves_concurrent_runs(collectors):
+def test_a_collector_starts_after_its_predecessors_and_sees_their_results(collectors):
+    order: list[str] = []
+    seen: dict[str, set[str]] = {}
+
+    def spec(name, *after, delay=0.0):
+        def run(state, _ctx):
+            time.sleep(delay)
+            seen[name] = set(state["collector_results"])
+            order.append(name)
+            return CollectorResult(name, CollectorStatus.OK, {})
+
+        return CollectorSpec(name, run, after=after)
+
+    workflow = Workflow(
+        collectors=(spec("slow", delay=0.2), spec("fast"), spec("join", "slow", "fast"))
+    )
+    workflow.run(REPO, _ctx(SHALLOW))
+    assert order == ["fast", "slow", "join"]  # the first two ran at the same time
+    assert {"slow", "fast", "repo_clone"} <= seen["join"]
+    assert "slow" not in seen["fast"]
+
+
+def test_one_workflow_serves_concurrent_runs(collectors):
     workflow = Workflow()
     seen: dict[str, list[str]] = {"a": [], "b": []}
     errors: list[BaseException] = []
@@ -182,7 +218,7 @@ def test_one_compiled_graph_serves_concurrent_runs(collectors):
     assert seen["a"].count("Analysis complete") == 1 and seen["b"].count("Analysis complete") == 1
 
 
-def test_cleanup_even_when_graph_fails(collectors):
+def test_cleanup_even_when_a_stage_fails(collectors):
     workflow = Workflow()
     with (
         patch(f"{P}.synthesize_report", side_effect=RuntimeError("boom")),
@@ -479,35 +515,7 @@ def test_an_empty_deep_allowance_skips_planning(collectors):
     )
 
 
-def test_pipeline_falls_back_to_in_process_tools(collectors):
-
-    (collectors["cloned"].path / "b.py").write_text("x = 1\n" * 20, encoding="utf-8")
-    issue = Issue(
-        Severity.MEDIUM,
-        Category.CODE_QUALITY,
-        "Swallowed exception",
-        "d",
-        "r",
-        "investigator:code_quality",
-        locations=[Location("b.py", 9)],
-    )
-    result = InvestigationResult(
-        summary="s", issues=[issue], trace=[ToolCallTrace("read_file", {"path": "b.py"}, "obs")]
-    )
-    with (
-        patch(f"{P}.LeadInvestigator") as lead,
-        patch(f"{P}.investigate", return_value=result) as inv,
-        patch(f"{P}.mcp_tools", side_effect=ToolServerError("MCP tool server unavailable: boom")),
-    ):
-        lead.return_value.plan.return_value = _plan(Category.CODE_QUALITY)
-        report = Workflow().run(REPO, _ctx(budget=TokenBudget(100_000)))
-    cq = report["category_scores"]["code_quality"]
-    assert any("used in-process tools" in n for n in cq["notes"])
-    assert {t.name for t in inv.call_args.kwargs["tools"]} >= {"read_file", "find_definition"}
-    assert cq["investigation_depth"] == "deep"
-
-
-def test_pipeline_uses_mcp_tools_by_default(collectors):
+def test_investigators_get_working_tools(collectors):
 
     seen = {}
 

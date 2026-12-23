@@ -40,7 +40,7 @@ If the provider's key is missing, DrRepo runs without an LLM: findings and score
 |---|---|---|
 | `CLONE_TIMEOUT_SECONDS` | `60` | |
 | `CLONE_MAX_SIZE_MB` | `300` | larger clones are deleted and clone-based collectors are skipped |
-| `CLONE_CACHE_TTL_SECONDS` | `0` | reuse a clone of the same commit for this long (`0` = off). Worth it for `drrepo serve`, the UI and `drrepo diff --deep` |
+| `CLONE_CACHE_TTL_SECONDS` | `0` | reuse a clone of the same commit for this long (`0` = off). Worth it for the UI and `drrepo diff --deep` |
 | `CLONE_CACHE_MAX_MB` | `2000` | the cache's size cap; the oldest entries go first |
 | `CLONE_CACHE_DIR` | system temp `drrepo-clone-cache` | where cached clones live. On Linux and macOS it must belong to you and be writable only by you (another user could otherwise plant a clone); if not, the cache stays off with a warning |
 | `ENABLE_SCANNER_LIMITS` | `true` | on Linux, run scanners and `git log` under `prlimit` caps |
@@ -72,7 +72,6 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 |---|---|---|
 | `ENABLE_DEEP_INVESTIGATION` | `true` | `false` = every category shallow (the CLI equivalent is `--shallow`) |
 | `ENABLE_LLM_JUDGMENT` | `true` | bounded LLM judgment that can adjust a score: the documentation rubric, at most ±25 points. `false` = README metrics only |
-| `ENABLE_MCP_TOOLS` | `true` | investigators call their tools through DrRepo's in-memory MCP tool server; `false` calls the same tools in-process |
 | `ENABLE_AGENT_CRITIC` | `true` | re-check grounded high/critical agent findings; the critic can lower a severity or mark a finding disputed, never raise or remove one |
 | `MAX_TOOL_CALLS_PER_INVESTIGATOR` | `8` | step budget per investigation |
 | `MAX_AGENT_ISSUES_PER_CATEGORY` | `10` | agent findings kept per investigation, most severe first |
@@ -101,13 +100,6 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `STORE_PATH` | backend default | another file for the store |
 | `SUPPRESSIONS_FILE` | empty | suppression file (`.drrepo.toml` format) applied to every analysis |
 | `TRUST_REPO_SUPPRESSIONS` | `false` | also honor the analyzed repository's own `.drrepo.toml`. Enable only for your own repositories: otherwise a repository could hide its own findings |
-
-## Local API (`drrepo serve`)
-
-| Variable | Default | Effect |
-|---|---|---|
-| `API_WORKERS` | `2` | analyses running at once |
-| `API_MAX_QUEUED` | `50` | waiting analyses before `POST /analyses` returns 503 |
 
 ## Logging
 

@@ -441,6 +441,30 @@ def _spotlight_middleware() -> Any:
     return Spotlight()
 
 
+def _tool_error_middleware() -> Any:
+    """A tool that raises becomes an "ERROR: ..." result the agent can read and work
+    around, like any other tool error, instead of ending the investigation."""
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.messages import ToolMessage
+
+    class ToolErrors(AgentMiddleware):
+        def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+            try:
+                return handler(request)
+            except Exception as e:
+                call = request.tool_call
+                name = call.get("name") or "tool"
+                logger.warning(f"tool {name} failed: {type(e).__name__}: {e}")
+                return ToolMessage(
+                    content=f"ERROR: tool {name} failed ({type(e).__name__})",
+                    tool_call_id=call.get("id") or "",
+                    name=call.get("name"),
+                    status="error",
+                )
+
+    return ToolErrors()
+
+
 def _prompt_cache_middleware() -> list[Any]:
     """Anthropic prompt caching for the agent loop: every round trip resends the
     system prompt, tool schemas and earlier turns, which the cache then serves at a
@@ -564,6 +588,7 @@ def investigate(
         _tool_budget_middleware(max_tool_calls, progress, llm, token_cap, deadline),
         # Outside the output cap below, so a cut never removes the closing marker.
         _spotlight_middleware(),
+        _tool_error_middleware(),
     ]
     if message_tokens:
         middleware += _context_middleware(message_tokens)

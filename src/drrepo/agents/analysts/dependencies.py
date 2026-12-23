@@ -307,17 +307,21 @@ class DependencyAnalyst(Analyst):
         checked = int(deps.get("packages_checked", 0))
         unpinned: list[str] = deps.get("unpinned", [])
         manifests: list[str] = deps.get("manifests", [])
+        unsupported: list[str] = deps.get("unsupported", [])
         repo_license = (collector_data(recon, "github_metadata") or {}).get("license_spdx_id")
         has_lockfile = (
             (collector_data(recon, "repo_layout") or {}).get("file_structure") or {}
         ).get("has_lockfile")
 
+        not_read = (
+            f"{', '.join(unsupported[:5])}{' and more' if len(unsupported) > 5 else ''}"
+            " (a format DrRepo can't read)"
+        )
+        if not checked and unsupported:
+            # A score here would read "no vulnerable dependencies" for ones never read.
+            return self.unassessed(f"Dependencies were not audited: {not_read}.")
         if not manifests:
-            return Assessment(
-                issues=[],
-                score=100.0,
-                summary="No supported dependency manifests (Python/npm) were found.",
-            )
+            return Assessment(issues=[], score=100.0, summary="No dependency manifests were found.")
 
         vuln_issues = vulnerability_issues(deps.get("vulnerabilities", []))
         licenses = deps.get("licenses", [])
@@ -344,7 +348,7 @@ class DependencyAnalyst(Analyst):
                         f"{'...' if len(unpinned) > 8 else ''}), so installs aren't reproducible and "
                         "these packages could not be checked for known vulnerabilities."
                     ),
-                    recommendation="Commit a lockfile (uv.lock, poetry.lock, package-lock.json) or pin exact versions.",
+                    recommendation="Commit a lockfile (uv.lock, poetry.lock, package-lock.json, Cargo.lock) or pin exact versions.",
                     source="dependency_audit",
                     rule_id="unpinned-dependencies",
                 )
@@ -374,4 +378,5 @@ class DependencyAnalyst(Analyst):
             score=decay_score(issue_penalty(issues), _SCALE),
             summary=summary,
             narrative_facts=facts,
+            notes=[f"Not audited: {not_read}."] if unsupported else [],
         )

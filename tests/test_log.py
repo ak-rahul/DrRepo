@@ -32,8 +32,8 @@ class TestLogging:
 
 
 def test_a_library_basic_config_cannot_take_over_the_console():
-    """The MCP SDK calls basicConfig(level=INFO) with a Rich handler when the tool
-    server starts; after configure_logging() that must be a no-op."""
+    """Some SDKs call basicConfig(level=INFO) with a handler of their own; after
+    configure_logging() that must be a no-op."""
     root = logging.getLogger()
     before = list(root.handlers)
     configure_logging("INFO", log_file=None)

@@ -382,6 +382,30 @@ class TestDependencies:
         )
         assert result.score == 100 and result.assessed
 
+    def test_unreadable_dependency_files_are_never_a_clean_bill(self):
+        only_unreadable = DependencyAnalyst().assess(
+            {
+                "dependency_audit": ok(
+                    {
+                        "packages_checked": 0,
+                        "manifests": ["package.json"],
+                        "unsupported": ["yarn.lock"],
+                    }
+                )
+            }
+        )
+        assert not only_unreadable.assessed and "yarn.lock" in only_unreadable.summary
+        partly = DependencyAnalyst().assess(
+            {
+                "dependency_audit": ok(
+                    {"packages_checked": 3, "manifests": ["uv.lock"], "unsupported": ["pom.xml"]}
+                )
+            }
+        )
+        assert partly.assessed and partly.notes == [
+            "Not audited: pom.xml (a format DrRepo can't read)."
+        ]
+
     def test_audit_failure_unassessed(self):
         result = DependencyAnalyst().assess({"dependency_audit": failed("OSV down")})
         assert result.assessed is False and "OSV down" in result.summary

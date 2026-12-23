@@ -4,7 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Dependency audits cover Go (`go.mod`), Rust (`Cargo.lock`, or `Cargo.toml` without one), Ruby (`Gemfile.lock`), PHP (`composer.lock`) and two more Python lockfiles (`pdm.lock`, `Pipfile.lock`). `Cargo.lock` runtime and dev crates are split by the workspace's `Cargo.toml` files, and Go and Rust imports count as evidence like Python and npm ones. deps.dev license and maintenance lookups now include Go and Rust.
+
 ### Changed
+- The pipeline no longer runs on a LangGraph graph. `Workflow` runs the collectors on a thread pool, each as soon as the collectors in its `after` have finished, then the planner, the five categories in parallel and the synthesizer, as plain method calls. Building a `Workflow` checks the collector order (unknown names, duplicates, cycles) instead of failing mid-run. Reports are unchanged.
 - Reports have a `timings` block (schema 1.3): total, clone and planner seconds, and each collector's and category's wall time. The CLI summary prints the total and the slowest stages.
 - Recon is about 2.4 times faster on a mid-sized repository (fastapi: 98 s to 41 s, same findings). The injection and secret scans find candidate lines in one pass per file and check only those; provider key patterns run only on files containing their prefix; case-insensitive patterns skip most positions with a lookahead; and paths from the file walk are made repo-relative without a filesystem call per file.
 - `drrepo quick` makes no LLM call at all: no planner, summaries or documentation rubric. Before, it still ran the rubric, which could move the documentation score by up to 25 points, so the same commit could score differently from run to run. `audit --shallow` keeps the summaries and the rubric. Python callers get the same with `AnalysisService.analyze(..., llm=False)`.
@@ -13,6 +17,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Text addressed to AI reviewers is `low` instead of `medium` when the phrase is quoted on its own (`"ignore previous instructions"`), as documentation and changelogs quote examples.
 
 ### Fixed
+- Dependencies scored 100 on repositories whose dependency files DrRepo can't read (spf13/cobra's `go.mod` before this release; `yarn.lock`, `pnpm-lock.yaml`, Maven and Gradle still): "no supported manifests" read as a clean bill. With nothing checked, such a category is now unassessed and excluded from the overall score; when other files were checked, it notes what wasn't audited.
 - A private, misspelled or deleted repository produced a full report scoring 0.0 (grade F), exited 0 and entered score history and `org` leaderboards. A run that can assess no category is now an error: the CLI exits 1 with the clone's and GitHub's reasons, `org` and API jobs count it as failed, and nothing is recorded.
 - `find_files` and `search_code`'s `glob` filter: `**/` now also matches no directory, as in shell globstar, so `**/*.toml` finds a root-level `pyproject.toml` and `src/**/*.py` finds `src/a.py`. Before, the glob models use most silently missed every root-level file.
 - An investigation's first prompt (recon data and known issues) had no size bound relative to the request cap. On fastapi the code-quality prompt took 6,800 of Groq's 7,000-token request cap before any tool result, so the next request would have exceeded the 8,000-per-minute limit and could never succeed. The prompt is now trimmed, step by step, to at most half of what a request leaves for the conversation (fastapi: 3,000 to 1,200 tokens), and the planner's input is compact JSON.
@@ -27,6 +32,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Failed LLM calls are logged with a short reason (HTTP status); the provider's raw message, which can carry account or organization ids, goes to the log file only and no longer to the console, which is often a CI log.
 
 ### Removed
+- **The local API** (`drrepo serve`, the `health-api` alias, `interfaces/api.py`, `jobs.JobQueue`) and its settings (`API_WORKERS`, `API_MAX_QUEUED`). DrRepo is a single-user local tool: scripts use the CLI (exit codes, `--json`) or `AnalysisService`. The stores no longer keep jobs (an existing SQLite `jobs` table is left alone), and `fastapi` and `uvicorn` are no longer dependencies. `drrepo health` still runs the connectivity checks.
+- **The internal MCP tool server** (`agents/tool_server.py`, `ENABLE_MCP_TOOLS`) and the `mcp` dependency. Investigators call their tools as plain functions; a tool that raises comes back to the agent as an `ERROR:` result, as it did through MCP.
 - `Analyst.run_shallow`, `TokenBudget.reset` and `CircuitBreaker.reset`, which nothing but tests called. Call `analyst.narrate(analyst.assess(recon), llm)` for the shallow path, and build a new budget or breaker instead of resetting one.
 
 ### Documentation

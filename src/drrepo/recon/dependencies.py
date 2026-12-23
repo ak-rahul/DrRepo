@@ -10,6 +10,7 @@ installs anything. Three lookups, each bounded and cached:
 
 `data` schema (status OK):
     packages_checked: int, dev_packages: int, unpinned: [name], manifests: [path],
+    unsupported: [path]   (dependency files of formats DrRepo can't read),
     packages: [{ecosystem, name, version, scope: "runtime" | "dev"}],
     license_policy: {deny: [spdx], allow: [spdx]}   (from config; empty = built-in heuristic)
     vulnerabilities: [{package, ecosystem, version, dev, vuln_id, summary, severity,
@@ -54,7 +55,7 @@ OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{id}"
 DEPS_DEV_URL = "https://api.deps.dev/v3/systems/{system}/packages/{name}/versions/{version}"
 DEPS_DEV_PACKAGE_URL = "https://api.deps.dev/v3/systems/{system}/packages/{name}"
-_DEPS_DEV_SYSTEM = {"PyPI": "pypi", "npm": "npm"}
+_DEPS_DEV_SYSTEM = {"PyPI": "pypi", "npm": "npm", "Go": "go", "crates.io": "cargo"}
 
 MAX_PACKAGES = 500
 _OSV_BATCH_SIZE = 500  # API limit is 1000 queries per request
@@ -423,8 +424,13 @@ _PYPI_IMPORT_ALIASES = {
     "protobuf": ("google.protobuf",),
     "msgpack-python": ("msgpack",),
 }
-_PY_SUFFIXES = {".py", ".pyi"}
-_JS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+# Source files each ecosystem's imports are looked for in.
+_IMPORT_SUFFIXES = {
+    "PyPI": {".py", ".pyi"},
+    "npm": {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"},
+    "Go": {".go"},
+    "crates.io": {".rs"},
+}
 _MAX_IMPORT_SCAN_FILES = 5000
 
 
@@ -440,6 +446,11 @@ def _import_pattern(ecosystem: str, name: str) -> re.Pattern[str] | None:
     if ecosystem == "npm":
         quoted = re.escape(name)
         return re.compile(rf"""(?:require\(|from\s+|import\s*\(?)\s*['"]{quoted}(?:/[^'"]*)?['"]""")
+    if ecosystem == "Go":  # an import path is the module or one of its packages
+        return re.compile(rf"""["`]{re.escape(name)}(?:/[^"`]*)?["`]""")
+    if ecosystem == "crates.io":  # `use serde_json::...`, `serde_json::to_string(...)`
+        crate = re.escape(name.replace("-", "_"))
+        return re.compile(rf"(?<![\w:]){crate}::|\bextern\s+crate\s+{crate}\b")
     return None
 
 
@@ -454,10 +465,7 @@ def import_evidence(root: Path, packages: list[tuple[str, str]]) -> dict[tuple[s
             break
         suffix = path.suffix.lower()
         relevant = [
-            (pkg, p)
-            for pkg, p in patterns.items()
-            if (pkg[0] == "PyPI" and suffix in _PY_SUFFIXES)
-            or (pkg[0] == "npm" and suffix in _JS_SUFFIXES)
+            (pkg, p) for pkg, p in patterns.items() if suffix in _IMPORT_SUFFIXES.get(pkg[0], ())
         ]
         if not relevant:
             continue
@@ -488,7 +496,8 @@ def collect_dependency_audit(
             name=NAME, status=CollectorStatus.SKIPPED, detail="No local clone available"
         )
 
-    deps, manifests = discover(root)
+    found = discover(root)
+    deps, manifests = found.deps, found.manifests
     # Runtime packages first, so caps (OSV batch, license lookups) drop dev tooling first.
     packages = sorted(deps.packages, key=lambda p: p in deps.dev)[:MAX_PACKAGES]
     runtime = [p for p in packages if p not in deps.dev]
@@ -497,6 +506,7 @@ def collect_dependency_audit(
         "dev_packages": len(packages) - len(runtime),
         "unpinned": deps.unpinned,
         "manifests": manifests,
+        "unsupported": found.unsupported,
         "license_policy": {"deny": list(config.license_deny), "allow": list(config.license_allow)},
         "packages": [
             {

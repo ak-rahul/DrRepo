@@ -2,7 +2,7 @@
 
 One service per process owns everything that should outlive a run:
 
-- one compiled `Workflow` (the graph is stateless, so it is built once);
+- one `Workflow` (stateless, so it is built once);
 - one chat-model client;
 - the LLM `CircuitBreaker`, so "the provider is down" carries across runs;
 - the `DependencyLookupCache`, so a package looked up once is free afterwards;

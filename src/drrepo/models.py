@@ -2,7 +2,7 @@
 
 Recon collectors produce `CollectorResult`s; analysts and investigators produce
 `CategoryFinding`s built from `Issue`s; the synthesizer turns those into one
-`Report`. LangGraph state holds these objects directly (nothing is persisted
+`Report`. The pipeline's state holds these objects directly (nothing is persisted
 mid-run); `to_dict()` exists only for the final report and its exporters.
 """
 

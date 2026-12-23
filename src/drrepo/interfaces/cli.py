@@ -10,7 +10,6 @@
     drrepo eval        [--deep] [--update-baseline]   run the evaluation set vs. its baseline
     drrepo label       [reports/eval]          label agent findings for eval precision
     drrepo baseline    <url> [-o .drrepo.toml]         accept current findings as suppressions
-    drrepo serve       [--port 8000]          local API: analysis jobs, history, health
     drrepo history     <repo>                 recorded scores of a repository
     drrepo config                             every setting, its value and where it came from
 
@@ -53,8 +52,6 @@ EXIT_CODES = """exit codes:
   3  a gate failed: --fail-under or --fail-on (audit, quick), --fail-on-new,
      --max-score-drop or --fail-under (diff), a regression (eval)"""
 SEVERITY_LEVELS = ("critical", "high", "medium", "low")
-# Still accepted, no longer listed: `serve` replaced it.
-DEPRECATED_ALIASES = {"health-api": "serve"}
 SUBCOMMANDS = {
     "audit",
     "analyze",
@@ -63,7 +60,6 @@ SUBCOMMANDS = {
     "ui",
     "health",
     "doctor",
-    "serve",
     "eval",
     "baseline",
     "org",
@@ -415,14 +411,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         line(False, "agent instructions", str(e))
 
     for module in (
-        "langgraph",
         "langchain",
         "langchain_groq",
         "github",
         "httpx",
         "streamlit",
-        "fastapi",
-        "mcp",
         "lizard",
     ):
         try:
@@ -872,17 +865,6 @@ def cmd_label(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
-    import uvicorn
-
-    from drrepo.interfaces.api import create_app
-
-    config = _load_config(args.env_file)
-    configure_logging(config.log_level, log_file=args.log_file, fmt=config.log_format)
-    uvicorn.run(create_app(config), host=args.host, port=args.port, log_level="info")
-    return EXIT_OK
-
-
 # ---------------------------------------------------------------- parser ---
 
 
@@ -1094,15 +1076,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--labels", default="evals/labels.toml", help="labels file to update")
     p.set_defaults(func=cmd_label)
 
-    p = sub.add_parser(
-        "serve",
-        parents=[common],
-        help="local API (this machine only): analysis jobs, history and health endpoints",
-    )
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8000)
-    p.set_defaults(func=cmd_serve)
-
     p = sub.add_parser("history", parents=[common], help="recorded scores of a repository")
     p.add_argument("repo", help="https://github.com/<owner>/<repo> or owner/repo")
     p.add_argument("--limit", type=int, default=20, help="newest runs to show")
@@ -1119,11 +1092,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in DEPRECATED_ALIASES:
-        replacement = DEPRECATED_ALIASES[argv[0]]
-        print(f"warning: `{argv[0]}` is deprecated; use `{replacement}`", file=sys.stderr)
-        argv[0] = replacement
-    elif argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
+    if argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "audit")  # `drrepo <url>` shorthand
     args = build_parser().parse_args(argv)
     if getattr(args, "log_file", None) == "":

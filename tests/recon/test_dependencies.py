@@ -170,6 +170,8 @@ def test_import_evidence_counts_files_per_package(make_repo):
             "app/notes.md": "import requests\n",  # not source
             "web/index.ts": "import express from 'express';\nconst x = require(\"@scope/pkg/sub\");\n",
             "web/other.js": "// express is mentioned, never imported\n",
+            "cmd/main.go": 'import (\n\t"golang.org/x/net/http2"\n\t"github.com/spf13/cobrax"\n)\n',
+            "src/lib.rs": "use serde_json::Value;\nfn f() { my_serde_json::x(); }\n",
         }
     )
     counts = import_evidence(
@@ -181,7 +183,10 @@ def test_import_evidence_counts_files_per_package(make_repo):
             ("PyPI", "flask"),
             ("npm", "express"),
             ("npm", "@scope/pkg"),
-            ("Go", "golang.org/x/net"),  # no detection: absent, never a false zero
+            ("Go", "golang.org/x/net"),  # a package of the module
+            ("Go", "github.com/spf13/cobra"),  # `cobrax` is another module
+            ("crates.io", "serde-json"),
+            ("RubyGems", "rails"),  # no detection: absent, never a false zero
         ],
     )
     assert counts == {
@@ -191,6 +196,9 @@ def test_import_evidence_counts_files_per_package(make_repo):
         ("PyPI", "flask"): 0,
         ("npm", "express"): 1,
         ("npm", "@scope/pkg"): 1,
+        ("Go", "golang.org/x/net"): 1,
+        ("Go", "github.com/spf13/cobra"): 0,
+        ("crates.io", "serde-json"): 1,  # `my_serde_json::` is another crate
     }
 
 

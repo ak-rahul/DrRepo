@@ -60,7 +60,7 @@ Each analyst lives in `agents/analysts/<category>.py` and has three parts:
 
 ### Tools
 
-All tools are read-only and treat every argument as hostile; see [architecture.md](architecture.md#security-model). Investigators reach them through DrRepo's own MCP tool server (`agents/tool_server.py`), connected in memory for each investigation and limited to the category's families. See [usage.md](usage.md#how-investigators-use-mcp).
+All tools are read-only and treat every argument as hostile; see [architecture.md](architecture.md#security-model). Each investigation gets only its category's tool families (a documentation investigator never sees scanner or symbol tools), and calls them directly. A tool that raises comes back to the agent as an `ERROR:` result it can work around; it never ends the investigation.
 
 | Family | Tools | Notes |
 |---|---|---|
@@ -74,7 +74,7 @@ All tools are read-only and treat every argument as hostile; see [architecture.m
 
 | Bound | Setting | Default |
 |---|---|---|
-| Tool calls | `MAX_TOOL_CALLS_PER_INVESTIGATOR`: further calls are answered "budget used up, submit now" without running, so the agent concludes with what it found (graph `recursion_limit = 2n + 8` as the backstop) | 8 |
+| Tool calls | `MAX_TOOL_CALLS_PER_INVESTIGATOR`: further calls are answered "budget used up, submit now" without running, so the agent concludes with what it found (agent-loop `recursion_limit = 2n + 8` as the backstop) | 8 |
 | Wall clock | `INVESTIGATOR_TIMEOUT_SECONDS`: once the time left can't fit two more model calls as slow as the slowest so far (rate-limit waits included), further tool calls are answered "budget used up", so a slow provider shortens an investigation instead of losing it at the timeout | 90 s |
 | Prompt size | only the collectors the category's analyst reads (`Analyst.recon_inputs`), as compact JSON with long strings and lists capped and the README left out (the agent can read it). The first message is never cleared, so strings, lists and the known-issue list (most severe first) are trimmed harder, step by step, until it takes at most half of what a request leaves for the conversation | — |
 | Request size | `INVESTIGATION_CONTEXT_TOKENS` (system prompt, tool schemas, conversation and `MAX_TOKENS`): older tool results are cleared and each result is cut to a third of the conversation budget | 32,000 |

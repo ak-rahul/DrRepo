@@ -1,28 +1,22 @@
-"""The analysis graph: recon -> plan -> investigate -> synthesize.
+"""The analysis pipeline: clone -> recon -> plan -> investigate -> synthesize.
 
-    START ─┬─ repo_layout ─────┐
-           ├─ github_metadata ─┴─► readme ─┐
-           ├─ static_analysis ─────────────┤
-           ├─ security ────────────────────┼─► planner ─► 5 category nodes ─► synthesizer ─► END
-           └─ dependency_audit ────────────┘
+    clone ─► collectors (thread pool, each once its `after` are done) ─► planner
+          ─► 5 categories (in parallel) ─► synthesizer
+
+    repo_layout ─────┐
+    github_metadata ─┴─► readme        security ─► secret_history
 
 Design:
-- **Compiled once, run many times.** `Workflow` holds no per-run state. Every
+- **Built once, run many times.** `Workflow` holds no per-run state. Every
   run-specific collaborator (config, LLM runtime with a fresh token budget,
-  dependency cache, progress callback) travels in a `RunContext` through
-  LangGraph's runtime context, so one compiled graph serves concurrent runs.
-- **Recon is declarative.** `COLLECTORS` lists `CollectorSpec`s; the graph is
-  generated from them. A spec that needs a clone is skipped uniformly when
-  there is none.
-- **Typed state.** Nodes exchange `CollectorResult`/`CategoryFinding` objects;
+  dependency cache, progress callback) travels in a `RunContext`, so one
+  `Workflow` serves concurrent runs.
+- **Recon is declarative.** `COLLECTORS` lists `CollectorSpec`s; a spec starts
+  as soon as the collectors in its `after` have finished, and gets a snapshot of
+  their results. A spec that needs a clone is skipped uniformly when there is none.
+- **Typed state.** Stages exchange `CollectorResult`/`CategoryFinding` objects;
   only the final `Report` is converted to a dict.
-- **Cloning happens outside the graph**, in `Workflow.run`, inside try/finally.
-
-Fan-in gotcha (verified): a node whose predecessors sit at *different* depths
-fires once per superstep in which any predecessor finishes, unless it has
-`defer=True`. `_needs_defer` decides that from the topology. Never defer a node
-that feeds another deferred node: both become pending together, the downstream
-one runs first and then again (observed live: every category ran twice).
+- **Cloning happens first**, in `Workflow.run`, and is cleaned up in `finally`.
 """
 
 from __future__ import annotations
@@ -32,14 +26,12 @@ import dataclasses
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, TypedDict
-
-from langgraph.graph import END, START, StateGraph
-from langgraph.runtime import Runtime
+from typing import Any, TypedDict
 
 from drrepo.agents.analysts import default_analysts
 from drrepo.agents.analysts.base import (
@@ -56,7 +48,6 @@ from drrepo.agents.investigator import investigate
 from drrepo.agents.llm import LLMRuntime
 from drrepo.agents.planner import LeadInvestigator
 from drrepo.agents.symbols import SymbolIndex
-from drrepo.agents.tool_server import ToolServerError, mcp_tools
 from drrepo.agents.tools import build_tools
 from drrepo.config import Config
 from drrepo.errors import InvestigationError
@@ -110,7 +101,7 @@ def _no_progress(_message: str) -> None:
 
 @dataclass
 class RunTimings:
-    """Wall-clock seconds of one run's stages, recorded from the graph's threads.
+    """Wall-clock seconds of one run's stages, recorded from the pipeline's threads.
     In the report as `timings`."""
 
     started: float = field(default_factory=time.monotonic)
@@ -144,7 +135,7 @@ class RunTimings:
 
 @dataclass
 class RunContext:
-    """Everything one run needs besides graph state. Built by `AnalysisService`."""
+    """Everything one run needs besides its state. Built by `AnalysisService`."""
 
     config: Config
     llm: LLMRuntime
@@ -188,19 +179,14 @@ class RunContext:
             logger.debug(f"progress callback failed: {e}")
 
 
-def _merge(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
-    return {**left, **right}
-
-
 class State(TypedDict):
     repo: RepoRef
     description: str
     clone_path: str | None
     suppressions: list[Suppression]
-    collector_results: Annotated[dict[str, CollectorResult], _merge]
+    collector_results: dict[str, CollectorResult]
     investigation_plan: InvestigationPlan
-    category_findings: Annotated[dict[str, CategoryFinding], _merge]
-    report: Report | None
+    category_findings: dict[str, CategoryFinding]
 
 
 # ---------------------------------------------------------- collectors ---
@@ -312,71 +298,90 @@ COLLECTORS: tuple[CollectorSpec, ...] = (
 )
 
 
-def _depths(specs: tuple[CollectorSpec, ...]) -> dict[str, int]:
-    by_name = {s.name: s for s in specs}
-    depths: dict[str, int] = {}
+def check_order(specs: tuple[CollectorSpec, ...]) -> None:
+    """Raise ValueError unless every `after` names an earlier-runnable collector:
+    no unknown name, no duplicate, no cycle (each would otherwise hang a run)."""
+    names = [s.name for s in specs]
+    if len(set(names)) != len(names):
+        raise ValueError(
+            f"duplicate collector names: {sorted(n for n in set(names) if names.count(n) > 1)}"
+        )
+    known = set(names) | set(_INITIAL_RESULTS)
+    done = set(_INITIAL_RESULTS)
+    waiting = list(specs)
+    while waiting:
+        ready = [s for s in waiting if set(s.after) <= done]
+        if not ready:
+            unknown = sorted({p for s in waiting for p in s.after} - known)
+            raise ValueError(
+                f"collectors {sorted(s.name for s in waiting)} wait on "
+                + (f"unknown collectors {unknown}" if unknown else "each other (a cycle)")
+            )
+        done |= {s.name for s in ready}
+        waiting = [s for s in waiting if s not in ready]
 
-    def depth(name: str) -> int:
-        if name not in depths:
-            depths[name] = 1 + max((depth(p) for p in by_name[name].after), default=0)
-        return depths[name]
 
-    for spec in specs:
-        depth(spec.name)
-    return depths
-
-
-def _needs_defer(predecessor_depths: list[int]) -> bool:
-    return len(set(predecessor_depths)) > 1
+# Results `Workflow.run` records before any collector starts.
+_INITIAL_RESULTS = ("repo_clone", "suppressions")
 
 
 # ------------------------------------------------------------ workflow ---
 
 
 class Workflow:
-    """A compiled analysis graph. Stateless between runs; safe to share."""
+    """The analysis pipeline. Stateless between runs; safe to share."""
 
     def __init__(
         self,
         analysts: dict[Category, Analyst] | None = None,
         collectors: tuple[CollectorSpec, ...] = COLLECTORS,
     ):
+        check_order(collectors)
         self.analysts = analysts or default_analysts()
         self.collectors = collectors
-        self.graph = self._build_graph()
 
-    # ---- nodes -------------------------------------------------------------
+    # ---- stages ------------------------------------------------------------
 
     @staticmethod
-    def _collector_node(
-        spec: CollectorSpec,
-    ) -> Callable[[State, Runtime[RunContext]], dict[str, Any]]:
-        def node(state: State, runtime: Runtime[RunContext]) -> dict[str, Any]:
-            ctx = runtime.context
-            if spec.needs_clone and not state["clone_path"]:
-                result = CollectorResult.skipped(spec.name, "no clone")
-            else:
-                if spec.progress:
-                    ctx.emit(spec.progress)
-                try:
-                    with ctx.timings.measure(ctx.timings.collectors, spec.name):
-                        result = spec.run(state, ctx)
-                except Exception as e:
-                    # Collectors report expected failures as skipped/error results; this
-                    # is the safety net for unexpected ones, so one bad signal can never
-                    # take the whole analysis down.
-                    logger.exception(f"collector {spec.name} crashed")
-                    result = CollectorResult(
-                        spec.name,
-                        CollectorStatus.ERROR,
-                        detail=f"unexpected error: {type(e).__name__}: {str(e)[:200]}",
-                    )
-            return {"collector_results": {spec.name: result}}
+    def _run_collector(spec: CollectorSpec, state: State, ctx: RunContext) -> CollectorResult:
+        if spec.needs_clone and not state["clone_path"]:
+            return CollectorResult.skipped(spec.name, "no clone")
+        if spec.progress:
+            ctx.emit(spec.progress)
+        try:
+            with ctx.timings.measure(ctx.timings.collectors, spec.name):
+                return spec.run(state, ctx)
+        except Exception as e:
+            # Collectors report expected failures as skipped/error results; this
+            # is the safety net for unexpected ones, so one bad signal can never
+            # take the whole analysis down.
+            logger.exception(f"collector {spec.name} crashed")
+            return CollectorResult(
+                spec.name,
+                CollectorStatus.ERROR,
+                detail=f"unexpected error: {type(e).__name__}: {str(e)[:200]}",
+            )
 
-        return node
+    def _recon(self, state: State, ctx: RunContext) -> None:
+        """Run every collector once, each as soon as its `after` have finished."""
+        results = state["collector_results"]
+        waiting = list(self.collectors)
+        running: dict[Future[CollectorResult], CollectorSpec] = {}
+        with ThreadPoolExecutor(
+            max_workers=max(1, len(self.collectors)), thread_name_prefix="drrepo-collector"
+        ) as pool:
+            while waiting or running:
+                for spec in [s for s in waiting if all(p in results for p in s.after)]:
+                    waiting.remove(spec)
+                    # A snapshot: the collector sees its predecessors' results, and
+                    # nothing another thread is writing.
+                    snapshot: State = {**state, "collector_results": dict(results)}
+                    running[pool.submit(self._run_collector, spec, snapshot, ctx)] = spec
+                finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    results[running.pop(future).name] = future.result()
 
-    def _planner_node(self, state: State, runtime: Runtime[RunContext]) -> dict[str, Any]:
-        ctx = runtime.context
+    def _plan(self, state: State, ctx: RunContext) -> InvestigationPlan:
         reason = None
         if not ctx.config.enable_deep_investigation:
             reason = "deep investigation disabled by config"
@@ -387,10 +392,10 @@ class Workflow:
         elif ctx.deep_allowed is not None and not ctx.deep_allowed:
             reason = "no category changed since the base commit"
         if reason:
-            return {"investigation_plan": InvestigationPlan.all_shallow(reason)}
+            return InvestigationPlan.all_shallow(reason)
 
-        # Reserve budget before the parallel fan-out: checking it inside each
-        # category node would let all five see a full budget at the same
+        # Reserve budget before the categories run in parallel: checking it inside each
+        # category would let all five see a full budget at the same
         # instant and all go deep. One unit is half a deep investigation
         # (a lite one), priced from measured history where available.
         candidates = len(ctx.deep_allowed) if ctx.deep_allowed is not None else len(Category)
@@ -416,19 +421,21 @@ class Workflow:
             )
         for name, p in plan.plans.items():
             logger.info(f"Plan for {name}: {p.depth.value} ({p.rationale})")
-        return {"investigation_plan": plan}
+        return plan
 
-    def _category_node(
-        self, category: Category
-    ) -> Callable[[State, Runtime[RunContext]], dict[str, Any]]:
-        def node(state: State, runtime: Runtime[RunContext]) -> dict[str, Any]:
-            ctx = runtime.context
+    def _categories(self, state: State, ctx: RunContext) -> None:
+        """Every category in parallel; a category that raises fails the run."""
+
+        def run(category: Category) -> CategoryFinding:
             # Wall time, so a wait for an investigation slot counts too.
             with ctx.timings.measure(ctx.timings.categories, category.value):
-                finding = self.analyze_category(category, state, ctx)
-            return {"category_findings": {category.value: finding}}
+                return self.analyze_category(category, state, ctx)
 
-        return node
+        with ThreadPoolExecutor(
+            max_workers=max(1, len(self.analysts)), thread_name_prefix="drrepo-category"
+        ) as pool:
+            futures = {category: pool.submit(run, category) for category in self.analysts}
+            state["category_findings"] = {c.value: f.result() for c, f in futures.items()}
 
     def analyze_category(
         self, category: Category, state: State, ctx: RunContext
@@ -506,12 +513,10 @@ class Workflow:
             "symbol_index": ctx.symbol_index,
             "commit_sha": (collector_data(recon, "repo_clone") or {}).get("commit_sha"),
         }
-        tool_note = None
+        tools = build_tools(analyst.tool_families, **tool_args)
 
-        def run_investigation(tools: list[Any], via: str) -> Any:
-            ctx.emit(
-                f"{category.label}: {depth.value} investigation started ({len(tools)} {via} tools)"
-            )
+        def run_investigation() -> Any:
+            ctx.emit(f"{category.label}: {depth.value} investigation started ({len(tools)} tools)")
             return investigate(
                 category=category,
                 system_prompt=analyst.investigation_prompt,
@@ -537,21 +542,7 @@ class Workflow:
             # Optional cap on concurrent investigations (LLM_MAX_PARALLEL_INVESTIGATIONS),
             # so small per-minute token limits aren't hit by every category at once.
             with ctx.investigation_slot():
-                if ctx.config.enable_mcp_tools:
-                    try:
-                        # The investigator calls DrRepo's own MCP tool server (in memory).
-                        with mcp_tools(analyst.tool_families, **tool_args) as tools:
-                            result = run_investigation(tools, "MCP")
-                    except ToolServerError as e:
-                        logger.warning(f"{category.value}: {e}; using in-process tools")
-                        tool_note = f"MCP tool server unavailable ({e}); the investigation used in-process tools."
-                        result = run_investigation(
-                            build_tools(analyst.tool_families, **tool_args), "in-process"
-                        )
-                else:
-                    result = run_investigation(
-                        build_tools(analyst.tool_families, **tool_args), "in-process"
-                    )
+                result = run_investigation()
         except InvestigationError as e:
             ctx.emit(
                 f"{category.label}: {depth.value} investigation {e.reason}; using automated pass"
@@ -586,8 +577,6 @@ class Workflow:
             notes.append(note)
         if critic_note:
             notes.append(critic_note)
-        if tool_note:
-            notes.append(tool_note)
         if result.over_cap:
             notes.append(
                 f"The investigation reported {result.over_cap} more finding(s) than the limit "
@@ -640,8 +629,9 @@ class Workflow:
                 data["repository"] = len(from_repo)
         return suppressions, CollectorResult("suppressions", CollectorStatus.OK, data, detail)
 
-    def _synthesizer_node(self, state: State, runtime: Runtime[RunContext]) -> dict[str, Any]:
-        runtime.context.emit("Synthesizing report")
+    @staticmethod
+    def _synthesize(state: State, ctx: RunContext) -> Report:
+        ctx.emit("Synthesizing report")
         results = state["collector_results"]
         github = collector_data(results, "github_metadata") or {}
         layout = collector_data(results, "repo_layout") or {}
@@ -662,7 +652,7 @@ class Workflow:
             "commit_sha": clone.get("commit_sha"),
             "ref": clone.get("ref") or github.get("default_branch"),
         }
-        report = synthesize_report(
+        return synthesize_report(
             repository=repository,
             category_findings=state["category_findings"],
             collector_status={
@@ -673,49 +663,13 @@ class Workflow:
             drrepo_version=__version__,
             dependencies=dependency_inventory(collector_data(results, "dependency_audit")),
         )
-        return {"report": report}
-
-    # ---- graph -------------------------------------------------------------
-
-    def _build_graph(self) -> Any:
-        # Typed as Any: LangGraph's add_node overloads can't match closures over Runtime[...].
-        graph: Any = StateGraph(State, context_schema=RunContext)
-        depths = _depths(self.collectors)
-        feeds_other = {p for spec in self.collectors for p in spec.after}
-
-        for spec in self.collectors:
-            graph.add_node(
-                spec.name,
-                self._collector_node(spec),
-                defer=_needs_defer([depths[p] for p in spec.after]),
-            )
-            for predecessor in spec.after or (START,):
-                graph.add_edge(predecessor, spec.name)
-
-        leaves = [s.name for s in self.collectors if s.name not in feeds_other]
-        graph.add_node(
-            "planner", self._planner_node, defer=_needs_defer([depths[n] for n in leaves])
-        )
-        for name in leaves:
-            graph.add_edge(name, "planner")
-
-        # All category nodes sit one hop after the planner (symmetric), but the
-        # synthesizer keeps defer=True as a guard; it has been verified safe.
-        graph.add_node("synthesizer", self._synthesizer_node, defer=True)
-        for category in self.analysts:
-            node_name = f"{category.value}_review"
-            graph.add_node(node_name, self._category_node(category))
-            graph.add_edge("planner", node_name)
-            graph.add_edge(node_name, "synthesizer")
-        graph.add_edge("synthesizer", END)
-        return graph.compile()
 
     # ---- entrypoint --------------------------------------------------------
 
     def run(
         self, repo: RepoRef, ctx: RunContext, description: str = "", ref: str | None = None
     ) -> dict[str, Any]:
-        """Clone (at `ref`, or the default branch), run the graph, clean up.
+        """Clone (at `ref`, or the default branch), run every stage, clean up.
 
         Returns `Report.to_dict()` (+ `llm_usage`, `timings`).
         """
@@ -729,7 +683,7 @@ class Workflow:
             suppressions, suppression_status = self._load_suppressions(
                 ctx, cloned.path if cloned else None
             )
-            initial: State = {
+            state: State = {
                 "repo": repo,
                 "description": description,
                 "clone_path": str(cloned.path) if cloned else None,
@@ -740,13 +694,15 @@ class Workflow:
                 },
                 "investigation_plan": InvestigationPlan.all_shallow("not planned yet"),
                 "category_findings": {},
-                "report": None,
             }
-            final = self.graph.invoke(initial, context=ctx)
+            self._recon(state, ctx)
+            state["investigation_plan"] = self._plan(state, ctx)
+            self._categories(state, ctx)
+            synthesized = self._synthesize(state, ctx)
         finally:
             if cloned:
                 cloned.cleanup()
-        report: dict[str, Any] = final["report"].to_dict()
+        report: dict[str, Any] = synthesized.to_dict()
         report["provenance"] = build_provenance(ctx.config, llm_used=ctx.llm.available)
         if ctx.llm.budget is not None:
             estimate, source = ctx.deep_estimate()

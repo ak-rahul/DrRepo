@@ -99,9 +99,8 @@ def _configure_root(formatter: logging.Formatter) -> None:
     """Give the root logger a WARNING-level stderr handler of DrRepo's own.
 
     Third-party warnings then print in DrRepo's format, and a library that calls
-    `logging.basicConfig` itself (the MCP SDK does, with a Rich handler at INFO,
-    when the investigators' tool server starts) finds the root configured and
-    leaves it alone, so the CLI's log level holds.
+    `logging.basicConfig` itself (some SDKs do, at INFO) finds the root configured
+    and leaves it alone, so the CLI's log level holds.
     """
     root = logging.getLogger()
     for handler in [h for h in root.handlers if getattr(h, _ROOT_MARK, False)]:

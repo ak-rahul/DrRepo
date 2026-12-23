@@ -9,7 +9,7 @@ not in the file; they come from the environment only.
 Deliberately NOT a module-level singleton. Every collector/agent takes a
 `Config` instance via constructor injection, so tests can build one with fake
 values and never touch `os.environ` or real credentials. Call `Config.from_env()`
-exactly once at a real entrypoint (CLI, Streamlit app, local API). `Config()`
+exactly once at a real entrypoint (CLI, Streamlit app). `Config()`
 alone gives the file's defaults without any provider table.
 
 `Config` is frozen (one instance is shared by concurrent runs) and validated on
@@ -227,7 +227,6 @@ class Config:
     enable_deep_investigation: bool = _default("enable_deep_investigation")
     enable_llm_judgment: bool = _default("enable_llm_judgment")
     enable_agent_critic: bool = _default("enable_agent_critic")
-    enable_mcp_tools: bool = _default("enable_mcp_tools")
     max_tool_calls_per_investigator: int = _default("max_tool_calls_per_investigator")
     max_agent_issues_per_category: int = _default("max_agent_issues_per_category")
     investigator_timeout_seconds: int = _default("investigator_timeout_seconds")
@@ -264,8 +263,6 @@ class Config:
     store_path: str = _default("store_path")
 
     # [api]
-    api_workers: int = _default("api_workers")
-    api_max_queued: int = _default("api_max_queued")
 
     def __post_init__(self) -> None:
         """Reject values that would only fail later, deep inside a run.
@@ -429,8 +426,6 @@ _MUST_BE_POSITIVE = frozenset(
         "estimated_tokens_per_deep_investigation",
         "estimated_tokens_per_summary",
         "investigation_context_tokens",
-        "api_workers",
-        "api_max_queued",
         "clone_cache_max_mb",
         "dependency_cache_ttl_seconds",
         "dependency_cache_max_entries",

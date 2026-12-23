@@ -2,7 +2,7 @@
 
 This adds a `todo_markers` collector (counts TODO/FIXME/XXX/HACK comments in
 source files) and swaps in a maintainability analyst that turns a high marker
-density into an issue. Everything else (graph wiring, fan-in, planner, deep
+density into an issue. Everything else (scheduling, planner, deep
 investigations, report, exporters) picks the new collector up automatically.
 
     uv run python examples/custom_collector.py https://github.com/psf/requests
@@ -115,7 +115,7 @@ class TodoAwareMaintainabilityAnalyst(MaintainabilityAnalyst):
         return assessment
 
 
-# ---- 3. wire both in: the graph is rebuilt from the collector specs ---------
+# ---- 3. wire both in: the workflow runs whatever collector specs it is given --
 
 
 def build_service(config: Config) -> AnalysisService:

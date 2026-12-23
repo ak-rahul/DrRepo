@@ -1,4 +1,4 @@
-"""Both stores behind one protocol: runs, full reports (SQLite), jobs."""
+"""Both stores behind one protocol: runs and full reports."""
 
 import os
 import sqlite3
@@ -81,27 +81,6 @@ def test_json_store_skips_an_unreadable_latest_report(tmp_path, report_dict):
     assert json_store.latest_report(repo_key(report_dict["repository"])) is None
 
 
-def test_jobs_round_trip_newest_first(store):
-    for n, status in enumerate(["done", "queued", "running"]):
-        store.save_job(
-            {
-                "id": f"job-{n}",
-                "status": status,
-                "request": {"repo_url": "https://github.com/a/b"},
-                "client": "local",
-                "created_at": f"2026-11-28T00:00:0{n}+00:00",
-                "report": {"overall_score": 1.0} if status == "done" else None,
-            }
-        )
-    assert store.job("job-0")["report"] == {"overall_score": 1.0}
-    assert store.job("job-0")["request"]["repo_url"] == "https://github.com/a/b"
-    assert [j["id"] for j in store.jobs()] == ["job-2", "job-1", "job-0"]
-    assert [j["id"] for j in store.jobs(statuses=["queued", "running"])] == ["job-2", "job-1"]
-    assert store.job("missing") is None
-    store.save_job({**store.job("job-1"), "status": "done"})
-    assert store.job("job-1")["status"] == "done"
-
-
 def test_sqlite_caps_runs_per_repository_and_survives_concurrent_writers(tmp_path, report_dict):
     store = SQLiteStore(tmp_path / "drrepo.db", max_runs_per_repo=5)
     threads = [
@@ -157,36 +136,3 @@ def test_incomplete_previous_records_give_no_deltas(tmp_path, report_dict):
     report = attach_history(_report(report_dict, 70.0), store)
     assert "score_history" not in report
     assert len(store.runs()) == 2  # the odd record and the new run; the string is gone
-
-
-def test_a_job_is_claimed_once(store):
-    from drrepo.jobs import new_job
-
-    job = new_job({"repo_url": "u"}, "local")
-    store.save_job(job)
-    first = store.claim_job(job["id"], from_status="queued", to_status="running", started_at="t")
-    assert first["status"] == "running" and first["started_at"] == "t"
-    assert (
-        store.claim_job(job["id"], from_status="queued", to_status="running", started_at="t")
-        is None
-    )
-    assert (
-        store.claim_job("nope", from_status="queued", to_status="running", started_at="t") is None
-    )
-
-
-def test_json_store_bounds_jobs_in_memory(tmp_path, monkeypatch):
-    from drrepo.jobs import new_job
-    from drrepo.report import store as store_module
-
-    monkeypatch.setattr(store_module, "JSON_STORE_JOB_REPORTS", 2)
-    monkeypatch.setattr(store_module, "JSON_STORE_MAX_JOBS", 3)
-    store = JsonFileStore(tmp_path / "h.json")
-    ids = []
-    for n in range(4):
-        job = {**new_job({}, "local"), "status": "done", "finished_at": f"2026-01-0{n + 1}"}
-        store.save_job({**job, "report": {"n": n}})
-        ids.append(job["id"])
-    assert store.job(ids[0]) is None  # the oldest finished job is gone
-    assert store.job(ids[1])["report"] is None  # kept, but only its summary
-    assert [store.job(i)["report"] for i in ids[2:]] == [{"n": 2}, {"n": 3}]

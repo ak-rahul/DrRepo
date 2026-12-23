@@ -61,7 +61,6 @@ Other commands:
 uv run drrepo ui [--port 8501] [--headless] [--env-file F]   # Streamlit UI
 uv run drrepo health [--json]                       # LLM provider / GitHub / OSV connectivity
 uv run drrepo doctor [--offline]                    # local diagnostics: scanners where runs use them, store, connectivity
-uv run drrepo serve [--port 8000]                   # REST API (see Local API below)
 uv run drrepo history owner/repo [--json]           # recorded scores, overall and per category
 uv run drrepo config [--json]                       # every setting, its value and where it came from (secrets masked)
 ```
@@ -118,31 +117,6 @@ The image runs as a non-root user, contains `git` and semgrep, and reads credent
 
 The UI's port is published on `127.0.0.1` only, because the UI has no authentication.
 
-## Local API
-
-`drrepo serve` runs analyses as background jobs for scripts and tools on this machine:
-
-```bash
-drrepo serve                                    # http://127.0.0.1:8000 (STORE_BACKEND=sqlite keeps jobs across restarts)
-
-curl -X POST localhost:8000/analyses -H "content-type: application/json" \
-     -d '{"repo_url": "https://github.com/pallets/itsdangerous", "deep": false}'
-# 202 {"id": "...", "status": "queued", "links": {"self": "/analyses/<id>"}}
-curl localhost:8000/analyses/<id>                               # status, progress, summary
-curl "localhost:8000/analyses/<id>/report?format=html" > report.html
-```
-
-| Endpoint | Returns |
-|---|---|
-| `POST /analyses` | `{repo_url, ref?, deep?, description?}` → 202 with a job id |
-| `GET /analyses`, `GET /analyses/{id}` | jobs: `queued`, `running` (with the latest progress message), `done` (with a score summary) or `failed` (with the error) |
-| `GET /analyses/{id}/report?format=` | the finished report as `json`, `md`, `sarif`, `cdx`, `summary` or `html` |
-| `GET /repos/{owner}/{name}/history` | recorded runs of a repository |
-| `GET /repos/{owner}/{name}/report` | its newest stored report (with the JSON store, for the 20 most recently analyzed repositories) |
-| `GET /health`, `/health/live`, `/health/ready` | dependency checks, liveness, readiness |
-
-It serves this machine only: a request from another host, or one carrying proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`), gets 403. At most `API_WORKERS` analyses run at once and `API_MAX_QUEUED` wait. With `STORE_BACKEND=sqlite`, jobs live in the database with the runs and full reports, so a restart re-queues whatever was queued or running; with the default JSON store, jobs are kept in memory.
-
 `LOG_FORMAT=json` writes one JSON object per log line, for any of the commands.
 
 ## Auditing an organization
@@ -191,10 +165,6 @@ uvx --from git+https://github.com/ak-rahul/DrRepo drrepo audit "https://github.c
 
 DrRepo analyzes the public GitHub copy of the repository, not the CI checkout. Each SARIF result's `uri` is repo-relative, so GitHub annotates the right files.
 
-## How investigators use MCP
-
-DrRepo's investigators don't call their tools directly: each investigation starts DrRepo's own MCP tool server (`agents/tool_server.py`) for the clone, connects to it in memory, and the agent picks among the server's tools by their descriptions. The server exposes only the tool families of that category (a documentation investigator never sees scanner or symbol tools), every tool is annotated read-only, and paths stay sandboxed to the clone. A failed tool call comes back to the agent as an `ERROR:` result. If the server can't start, the investigation uses the same tools in-process and the category notes say so; `ENABLE_MCP_TOOLS=false` does that always. The server exists only for DrRepo's agents: nothing outside an investigation connects to it, and there is nothing to configure.
-
 ## Troubleshooting
 
 Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports, configuration, writable directories, and connectivity, and marks each item OK, WARN, or FAIL. `uv run drrepo health` checks only connectivity. Detailed logs are in `logs/app.log`; set `LOG_LEVEL=DEBUG` or pass `-v` for more.
@@ -206,7 +176,7 @@ Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports,
 | `git clone failed (repository is private or does not exist)` | private repo, typo, or renamed repo | only public repositories are supported; check the URL |
 | `Clone timed out` / `over the ...MB analysis limit` | very large repository | raise `CLONE_TIMEOUT_SECONDS` / `CLONE_MAX_SIZE_MB` |
 | `GitHub API rate limit exceeded` | 60 requests/hour unauthenticated | set `GH_TOKEN` (no scopes needed). DrRepo falls back to the clone for the README and structure |
-| a category shows `n/a` | its inputs were unavailable (see its summary): no Python code for ruff, OSV unreachable, no README source | expected; the category is excluded from the overall score |
+| a category shows `n/a` | its inputs were unavailable (see its summary): no Python code for ruff, OSV unreachable, no README source, dependency files only in formats DrRepo can't read (`yarn.lock`, `pnpm-lock.yaml`, Maven, Gradle) | expected; the category is excluded from the overall score |
 | `semgrep: skipped: semgrep timed out` | slow first run (ruleset download) or huge repo | raise `COLLECTOR_TIMEOUT_SECONDS`, or `ENABLE_SEMGREP=false` |
 | `semgrep not installed` on Windows | semgrep wheels may not support your platform | `ENABLE_SEMGREP=false`; bandit and the secret scanner still run |
 | note: `LLM summary unavailable (CircuitOpenError)` | the provider failed repeatedly (quota or outage) and the breaker opened | wait `LLM_CIRCUIT_BREAKER_TIMEOUT_SECONDS`, or check `drrepo health`. The rest of the report is unaffected |
