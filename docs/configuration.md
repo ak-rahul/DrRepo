@@ -98,6 +98,7 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `ENABLE_SCORE_HISTORY` | `true` | records each run so the next one shows deltas |
 | `STORE_BACKEND` | `json` | `json`: scores in `reports/history.json` (20 runs per repository), the latest full report of the 20 most recently analyzed repositories in `reports/latest/`, API jobs in memory. `sqlite`: scores, full reports (200 runs per repository) and API jobs in `reports/drrepo.db`, safe for several processes |
 | `STORE_PATH` | backend default | another file for the store |
+| `TUI_THEME` | `phosphor` | the terminal UI's colour theme: `phosphor`, `amber`, `synthwave`, `ice`, `paper`, or any built-in Textual theme (an unknown name falls back to `phosphor` with a notice) |
 | `SUPPRESSIONS_FILE` | empty | suppression file (`.drrepo.toml` format) applied to every analysis |
 | `TRUST_REPO_SUPPRESSIONS` | `false` | also honor the analyzed repository's own `.drrepo.toml`. Enable only for your own repositories: otherwise a repository could hide its own findings |
 

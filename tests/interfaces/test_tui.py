@@ -1,0 +1,299 @@
+"""The terminal UI, driven headless through Textual's pilot with a fake service."""
+
+import asyncio
+import threading
+from typing import Any
+
+import pytest
+from rich.text import Text
+from textual.widgets import Input, OptionList, RichLog, Static
+
+from drrepo.config import Config
+from drrepo.errors import CloneFailedError
+from drrepo.interfaces import tui
+from drrepo.interfaces.tui import DrRepoApp, IssueTable, RunCancelled
+
+HOSTILE = "[bold red]boom[/] [link=https://evil.example]x[/link]"
+
+
+def _report(name: str = "o/r") -> dict[str, Any]:
+    return {
+        "repository": {
+            "full_name": name,
+            "url": f"https://github.com/{name}",
+            "commit_sha": "a" * 40,
+        },
+        "overall_score": 81.0,
+        "issue_counts": {"critical": 0, "high": 1, "medium": 1, "low": 0},
+        "category_scores": {
+            "security": {"score": 70.0, "assessed": True, "investigation_depth": "lite"},
+            "documentation": {"score": 92.0, "assessed": True},
+        },
+        "issues": [
+            {
+                "severity": "high",
+                "category": "security",
+                "title": HOSTILE,
+                "file": "src/app.py",
+                "line": 7,
+                "source": "bandit",
+                "rule_id": "B602",
+                "recommendation": "Do not use shell=True.",
+                "locations": [{"file": "src/app.py", "line": 7}],
+            },
+            {"severity": "medium", "category": "documentation", "title": "No changelog"},
+        ],
+        "timings": {"total_seconds": 3.0},
+    }
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def runs(self, url: str) -> list[dict[str, Any]]:
+        self.asked.append(url)
+        return [{"timestamp": "2026-12-01T10:00:00", "commit_sha": "c" * 40, "overall_score": 64}]
+
+
+class FakeService:
+    def __init__(self, *, fail: BaseException | None = None, gate: threading.Event | None = None):
+        self.fail = fail
+        self.gate = gate
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.store = FakeStore()
+
+    def analyze(self, repo: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("analyze", {"repo": repo, **kwargs}))
+        progress = kwargs["progress"]
+        progress("Cloning o/r")
+        if self.gate is not None:
+            for _ in range(200):
+                if self.gate.wait(0.01):
+                    break
+                progress("still working")
+        progress("Synthesizing report")
+        if self.fail:
+            raise self.fail
+        return _report(repo)
+
+    def compare(self, repo, base, head, **kwargs):
+        self.calls.append(("compare", {"repo": repo, "base": base, "head": head}))
+        return {
+            "repository": {"full_name": repo},
+            "base": {"commit_sha": "1" * 40, "overall_score": 60},
+            "head": {"commit_sha": "2" * 40, "overall_score": 70},
+            "category_deltas": {"security": {"base": 50, "head": 60, "delta": 10.0}},
+            "new_issues": [{"severity": "high", "title": HOSTILE, "file": "x.py"}],
+            "worsened_issues": [],
+            "fixed_issues": [{"severity": "low", "title": "gone"}],
+        }
+
+    def list_reports(self) -> list[dict[str, Any]]:
+        return [{"repository": "pallets/flask", "overall_score": 77.0}]
+
+    def latest_report(self, repo: str) -> dict[str, Any] | None:
+        return _report(repo) if repo == "pallets/flask" else None
+
+
+def _app(service: FakeService, **kwargs: Any) -> DrRepoApp:
+    return DrRepoApp(Config(), service_factory=lambda _config: service, **kwargs)  # type: ignore[arg-type,return-value]
+
+
+async def _until(pilot, condition, timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.02)):
+        if condition():
+            return
+        await pilot.pause(0.02)
+    raise AssertionError("condition not reached")
+
+
+async def _submit(pilot, app: DrRepoApp, text: str) -> None:
+    prompt = app.query_one("#prompt", Input)
+    prompt.focus()
+    prompt.value = text
+    await pilot.press("enter")
+
+
+def _current(app: DrRepoApp) -> str | None:
+    return app.query_one("#body").current  # type: ignore[attr-defined,no-any-return]
+
+
+def _run(coro) -> None:
+    asyncio.run(coro)
+
+
+def test_start_screen_lists_recent_reports():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test(size=(120, 40)) as pilot:
+            recent = app.query_one("#recent", OptionList)
+            await _until(pilot, lambda: recent.option_count == 1 and "pallets/flask" in app.recent)
+            assert _current(app) == "home"
+            assert app.focused is app.query_one("#prompt", Input)
+
+    _run(scenario())
+
+
+def test_audit_from_a_pasted_url_opens_the_report():
+    async def scenario():
+        service = FakeService()
+        app = _app(service)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await _submit(pilot, app, "https://github.com/o/r")
+            await _until(pilot, lambda: app.report is not None and not app.running)
+            assert _current(app) == "report"
+            name, kwargs = service.calls[0]
+            assert name == "analyze" and kwargs["repo"] == "o/r" and kwargs["llm"] is True
+            table = app.query_one("#issues", IssueTable)
+            assert table.row_count == 2
+            title = table.get_row_at(0)[2]
+            assert isinstance(title, Text) and title.plain.startswith(HOSTILE)  # not markup
+            # Filtering by severity from the table.
+            table.focus()
+            await pilot.press("3")
+            assert table.row_count == 1
+            await pilot.press("0")
+            assert table.row_count == 2
+            assert "o/r" in app.recent
+
+    _run(scenario())
+
+
+def test_quick_and_shallow_flags_reach_the_service():
+    async def scenario():
+        service = FakeService()
+        app = _app(service)
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "/quick o/r --ref v1")
+            await _until(pilot, lambda: len(service.calls) == 1 and not app.running)
+            await _submit(pilot, app, "/audit o/r --shallow")
+            await _until(pilot, lambda: len(service.calls) == 2 and not app.running)
+        quick, shallow = service.calls[0][1], service.calls[1][1]
+        assert (quick["llm"], quick["ref"], quick["deep"]) == (False, "v1", None)
+        assert (shallow["llm"], shallow["deep"]) == (True, False)
+
+    _run(scenario())
+
+
+def test_failed_run_flatlines_and_says_why():
+    async def scenario():
+        app = _app(FakeService(fail=CloneFailedError("o/r could not be analyzed: not found")))
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: not app.running and app.query_one("#heartbeat").flat)
+            assert app.report is None
+            assert "could not be analyzed" in app.query_one("#run-status").message
+
+    _run(scenario())
+
+
+def test_escape_cancels_a_run_at_its_next_step():
+    async def scenario():
+        gate = threading.Event()
+        app = _app(FakeService(gate=gate))
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.running)
+            await pilot.press("escape")
+            await _until(pilot, lambda: not app.running)
+            gate.set()
+            assert app.report is None
+            assert app.query_one("#run-status").message == "Cancelled."
+
+    _run(scenario())
+
+
+def test_progress_raises_once_cancelled():
+    app = _app(FakeService())
+    app._cancel.set()
+    with pytest.raises(RunCancelled):
+        app._progress("anything")
+
+
+def test_diff_history_help_render_as_plain_text():
+    async def scenario():
+        service = FakeService()
+        app = _app(service)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/diff o/r v1 v2")
+            await _until(pilot, lambda: _current(app) == "text" and not app.running)
+            log = app.query_one("#text", RichLog)
+            assert any(HOSTILE in line.text for line in log.lines)
+            await _submit(pilot, app, "/history o/r")
+            await _until(pilot, lambda: service.store.asked == ["https://github.com/o/r"])
+            await _until(pilot, lambda: log.border_title == "history: o/r")
+            await _submit(pilot, app, "/help")
+            assert log.border_title == "help"
+
+    _run(scenario())
+
+
+def test_reopen_a_recent_report():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test(size=(120, 40)) as pilot:
+            recent = app.query_one("#recent", OptionList)
+            await _until(pilot, lambda: recent.option_count == 1)
+            recent.focus()
+            recent.highlighted = 0
+            await pilot.press("enter")
+            await _until(pilot, lambda: app.report is not None)
+            assert app.report["repository"]["full_name"] == "pallets/flask"
+
+    _run(scenario())
+
+
+def test_themes_switch_and_unknown_theme_falls_back():
+    async def scenario():
+        app = _app(FakeService(), theme="no-such-theme")
+        async with app.run_test() as pilot:
+            assert app.theme == "phosphor"
+            await _submit(pilot, app, "/theme synthwave")
+            assert app.theme == "synthwave"
+            assert app.palette["primary"].lower() == "#ff2bd6"
+            await pilot.press("ctrl+t")
+            assert app.theme == "ice"
+
+    _run(scenario())
+
+
+def test_export_writes_the_open_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(tui, "REPORTS_DIR", tmp_path)
+
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "/export")  # nothing open yet: a warning, no file
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.report is not None)
+            await _submit(pilot, app, "/export html,md")
+            await _until(pilot, lambda: len(list(tmp_path.iterdir())) == 2)
+
+    _run(scenario())
+    assert sorted(p.suffix for p in tmp_path.iterdir()) == [".html", ".md"]
+
+
+def test_quit_during_a_run_needs_a_second_press():
+    async def scenario():
+        gate = threading.Event()
+        app = _app(FakeService(gate=gate))
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "o/r")
+            await _until(pilot, lambda: app.running)
+            await pilot.press("ctrl+q")
+            assert app.is_running
+            await pilot.press("ctrl+q")
+            gate.set()
+
+    _run(scenario())
+
+
+def test_topbar_says_when_there_is_no_llm():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test():
+            text = app.query_one("#topbar", Static).render()
+            assert "deterministic" in str(text)
+
+    _run(scenario())

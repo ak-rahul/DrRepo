@@ -3,6 +3,7 @@
     drrepo audit <url> [--ref R] [--format json,md,sarif] [--fail-under N] [--fail-on S] ...
     drrepo quick <url>                        fast deterministic audit (no LLM)
     drrepo diff  <url> <base> [head]          new, worse and fixed issues between commits
+    drrepo             (no arguments, in a terminal)   the terminal UI; also `drrepo tui`
     drrepo ui          [--port 8501]          Streamlit web UI
     drrepo org   <owner> [--limit 20]         audit an organization's repositories, write a leaderboard
     drrepo health      [--json]               connectivity of LLM provider, GitHub, OSV.dev
@@ -58,6 +59,7 @@ SUBCOMMANDS = {
     "quick",
     "diff",
     "ui",
+    "tui",
     "health",
     "doctor",
     "eval",
@@ -369,6 +371,17 @@ def cmd_ui(args: argparse.Namespace) -> int:
     # After `--`, arguments go to the app's own sys.argv (streamlit_app.env_file()).
     cmd += ["--", "--env-file", args.env_file]
     return subprocess.call(cmd)
+
+
+def cmd_tui(args: argparse.Namespace) -> int:
+    """The terminal UI. Logs go to the log file only: stderr lines would tear the screen."""
+    from drrepo.interfaces.tui import run
+
+    config = _load_config(args.env_file)
+    configure_logging(
+        config.log_level, log_file=args.log_file, console=False, fmt=config.log_format
+    )
+    return run(config, theme=args.theme)
 
 
 def cmd_health(args: argparse.Namespace) -> int:
@@ -1002,6 +1015,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_ui)
 
+    p = sub.add_parser(
+        "tui", parents=[common], help="the terminal UI (also: `drrepo` with no arguments)"
+    )
+    p.add_argument("--theme", help="colour theme (default: TUI_THEME, phosphor)")
+    p.set_defaults(func=cmd_tui)
+
     p = sub.add_parser("health", parents=[common], help="check external connectivity")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_health)
@@ -1092,6 +1111,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv and sys.stdin.isatty() and sys.stdout.isatty():
+        argv = ["tui"]  # bare `drrepo` in a terminal; piped or in CI it stays a usage error
     if argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "audit")  # `drrepo <url>` shorthand
     args = build_parser().parse_args(argv)

@@ -88,3 +88,21 @@ def test_package_init_files_hold_only_a_docstring():
         body = ast.parse(init.read_text(encoding="utf-8")).body
         extra = [n for n in body[1:] if not isinstance(n, ast.ImportFrom | ast.FunctionDef)]
         assert isinstance(body[0], ast.Expr) and not extra, init
+
+
+def test_console_off_writes_nothing_to_stderr(capsys):
+    """The terminal UI logs with console=False: a stray stderr line would tear its
+    screen, including through Python's last-resort handler when nothing else is set."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    configure_logging("INFO", log_file=None, console=False)
+    try:
+        logger.warning("drrepo warning")
+        logging.getLogger("some.library").warning("library warning")
+        assert capsys.readouterr().err == ""
+        assert not any(isinstance(h, logging.StreamHandler) for h in logger.handlers)
+    finally:
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)

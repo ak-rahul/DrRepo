@@ -61,6 +61,7 @@ _NORMALIZE = {
     "log_level": str.upper,
     "log_format": str.lower,
     "store_backend": str.lower,
+    "tui_theme": str.lower,
     "scanner_isolation": str.lower,
 }
 
@@ -261,6 +262,9 @@ class Config:
     enable_score_history: bool = _default("enable_score_history")
     store_backend: str = _default("store_backend")
     store_path: str = _default("store_path")
+
+    # [tui]
+    tui_theme: str = _default("tui_theme")
 
     # [api]
 

@@ -519,3 +519,41 @@ def test_org_rejects_a_bad_suppressions_file(org_batch, tmp_path, capsys):
     argv = ["org", "octo", "-o", str(tmp_path), "--suppressions", str(rules), "--log-file", ""]
     assert cli.main(argv) == cli.EXIT_USAGE
     assert "config" not in org_batch
+
+
+class _Tty:
+    def __init__(self, tty: bool) -> None:
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
+    from drrepo.interfaces import tui
+
+    opened = []
+    monkeypatch.setattr(tui, "run", lambda config, theme=None: opened.append(theme) or 0)
+    monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
+    monkeypatch.setattr(cli.sys, "stdin", _Tty(True))
+    monkeypatch.setattr(cli.sys, "stdout", _Tty(True))
+    assert cli.main([]) == 0
+    assert cli.main(["tui", "--theme", "amber"]) == 0
+    assert opened == [None, "amber"]
+
+    monkeypatch.setattr(cli.sys, "stdout", _Tty(False))  # piped, or CI: no UI
+    with pytest.raises(SystemExit) as exc:
+        cli.main([])
+    assert exc.value.code == cli.EXIT_USAGE
+
+
+def test_tui_logs_to_the_file_only(monkeypatch):
+    from drrepo.interfaces import tui
+
+    seen = {}
+    monkeypatch.setattr(tui, "run", lambda config, theme=None: 0)
+    monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
+    monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: seen.update(k))
+    assert cli.main(["tui", "--log-file", ""]) == 0
+    assert seen["console"] is False and seen["log_file"] is None

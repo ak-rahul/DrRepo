@@ -40,6 +40,7 @@ mypy runs in `strict` mode over `src/` and `examples/`. Supported Python version
 - The investigator is tested by mocking `create_agent` with real `AIMessage`/`ToolMessage` objects (`GenericFakeChatModel` has no `bind_tools`). `tests/agents/test_agent_loop.py` additionally runs the *real* `create_agent` loop, real tools on a temporary clone, and the real planner, using `ScriptedChatModel`, a `BaseChatModel` that calls `read_file` and then submits `InvestigationOutput`. Extend it when changing the investigator or planner. The live provider check is in `tests/integration/test_live.py`.
 - A plain `Mock()` auto-vivifies `usage_metadata`. Keep the `isinstance(..., dict)` guards in `extract_actual_tokens`.
 - The Streamlit UI is smoke-tested with `streamlit.testing.v1.AppTest`.
+- The terminal UI is driven headless with Textual's `App.run_test()` pilot and a fake service (`tests/interfaces/test_tui.py`, run under `asyncio.run`, so no async plugin). Frames, themes and command parsing are pure functions in `tui_data.py` with plain tests. Anything a report contains is rendered as `rich.text.Text`: Textual parses a `str` in a `DataTable` cell, an `OptionList` option or `notify()` as markup.
 - `tests/test_examples.py` imports every script in `examples/` and tests its logic. Examples are linted and type-checked like `src/`.
 
 ## Evaluation

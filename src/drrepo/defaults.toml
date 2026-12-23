@@ -120,6 +120,9 @@ enable_score_history = true
 store_backend = "json"              # json: reports/history.json | sqlite: reports/drrepo.db
 store_path = ""                     # empty = the backend's default file
 
+[tui]
+tui_theme = "phosphor"             # phosphor | amber | synthwave | ice | paper (or any Textual theme)
+
 # Per-provider defaults: applied over the values above when model_provider is that
 # provider. Environment variables and .env files still win.
 [providers.groq]

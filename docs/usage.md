@@ -58,6 +58,7 @@ It writes `<owner>__<repo>_diff_<stamp>.json` and `.md` (`--format`), and with `
 Other commands:
 
 ```bash
+uv run drrepo                                       # terminal UI (also `drrepo tui [--theme T]`)
 uv run drrepo ui [--port 8501] [--headless] [--env-file F]   # Streamlit UI
 uv run drrepo health [--json]                       # LLM provider / GitHub / OSV connectivity
 uv run drrepo doctor [--offline]                    # local diagnostics: scanners where runs use them, store, connectivity
@@ -66,6 +67,24 @@ uv run drrepo config [--json]                       # every setting, its value a
 ```
 
 `doctor` creates nothing: it reports whether `reports/` and `logs/` exist or can be created. With `SCANNER_ISOLATION=container` it checks the container runtime and image and runs `ruff --version` in an offline container. `health-api`, the old name of `serve`, still works and prints a deprecation warning.
+
+## Terminal UI
+
+`drrepo` with no arguments, in a terminal, opens the terminal UI (`drrepo tui` does the same; piped or in CI, bare `drrepo` stays a usage error, so scripts never hang on a screen). Paste a repository URL or `owner/repo` at the prompt to audit it, or type a command:
+
+| Command | Does |
+|---|---|
+| `/audit <repo> [--ref R] [--shallow]` | full audit (what pasting a URL does) |
+| `/quick <repo> [--ref R]` | deterministic audit, no LLM call |
+| `/diff <repo> <base> [head]` | new, worse and fixed issues between commits |
+| `/history <repo>` | recorded scores, with a sparkline |
+| `/reports` | recent reports from the store; pick one to reopen it |
+| `/export [html,md,json,sarif,cdx,summary]` | write the open report to `reports/` (default `html`) |
+| `/theme [name]` | `phosphor`, `amber`, `synthwave`, `ice`, `paper`, or the next one |
+
+Tab completes commands, theme names and recently audited repositories. While a run goes, a heart monitor traces and each finished step is ticked off; esc cancels at the run's next step (the clone is still removed). The report view shows the score and grade in pixel digits, issue counts, a bar per category, and the issues in a table: tab moves to it, `0`-`4` filter by severity, `o` opens the issue on GitHub at the analyzed commit, `e` writes the HTML report. ctrl+t cycles themes, f1 lists every key, ctrl+q quits (twice while a run goes). The default theme is `TUI_THEME`; `TEXTUAL_ANIMATIONS=none` turns the animations off.
+
+Logs go to `logs/app.log` only (`--log-file`): a warning on stderr would tear the screen.
 
 ## Web UI
 

@@ -5,6 +5,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- A terminal UI: `drrepo` with no arguments, in a terminal (or `drrepo tui`). Paste a repository URL to audit it, or type `/quick`, `/diff`, `/history`, `/reports`, `/export` or `/theme`, with tab completion. A heart monitor runs while the audit runs, and esc cancels it at its next step. The report view has the score in pixel digits, a bar per category and an issue table with severity filters, GitHub links and HTML export. Five colour themes (`TUI_THEME`, ctrl+t). Built on Textual; the CLI commands, exit codes and Streamlit UI are unchanged, and bare `drrepo` outside a terminal is still a usage error.
 - Dependency audits cover Go (`go.mod`), Rust (`Cargo.lock`, or `Cargo.toml` without one), Ruby (`Gemfile.lock`), PHP (`composer.lock`) and two more Python lockfiles (`pdm.lock`, `Pipfile.lock`). `Cargo.lock` runtime and dev crates are split by the workspace's `Cargo.toml` files, and Go and Rust imports count as evidence like Python and npm ones. deps.dev license and maintenance lookups now include Go and Rust.
 
 ### Changed

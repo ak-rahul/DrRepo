@@ -54,6 +54,7 @@ def configure_logging(
     log_file: str | Path | None = "logs/app.log",
     console_level: str | None = None,
     fmt: str = "text",
+    console: bool = True,
 ) -> None:
     """Attach a stderr console handler (and optionally a file handler) to the DrRepo logger.
 
@@ -61,7 +62,8 @@ def configure_logging(
     the CLI keep the terminal quiet while still logging everything to disk.
     Safe to call repeatedly (e.g. on every Streamlit rerun): handlers are
     replaced, never duplicated. Console output goes to stderr, which keeps
-    stdout clean for `--json` output.
+    stdout clean for `--json` output. `console=False` attaches no console handler,
+    for the terminal UI, where stray stderr lines would tear the screen.
     """
     numeric_level = _level(level)
     numeric_console = _level(console_level, numeric_level) if console_level else numeric_level
@@ -74,10 +76,14 @@ def configure_logging(
         JsonFormatter() if fmt == "json" else logging.Formatter(_FORMAT, datefmt=_DATE_FORMAT)
     )
 
-    console = logging.StreamHandler()  # stderr
-    console.setLevel(numeric_console)
-    console.setFormatter(formatter)
-    logger.addHandler(console)
+    if console:
+        stream = logging.StreamHandler()  # stderr
+        stream.setLevel(numeric_console)
+        stream.setFormatter(formatter)
+        logger.addHandler(stream)
+    else:
+        # Without any handler, Python's last-resort handler prints warnings to stderr.
+        logger.addHandler(logging.NullHandler())
 
     if log_file:
         path = Path(log_file)
@@ -92,21 +98,22 @@ def configure_logging(
             logger.addHandler(file_handler)
 
     logger.setLevel(min(numeric_level, numeric_console))
-    _configure_root(formatter)
+    _configure_root(formatter, console)
 
 
-def _configure_root(formatter: logging.Formatter) -> None:
+def _configure_root(formatter: logging.Formatter, console: bool = True) -> None:
     """Give the root logger a WARNING-level stderr handler of DrRepo's own.
 
     Third-party warnings then print in DrRepo's format, and a library that calls
     `logging.basicConfig` itself (some SDKs do, at INFO) finds the root configured
-    and leaves it alone, so the CLI's log level holds.
+    and leaves it alone, so the CLI's log level holds. Without `console` the
+    handler discards, for the same reason.
     """
     root = logging.getLogger()
-    for handler in [h for h in root.handlers if getattr(h, _ROOT_MARK, False)]:
-        root.removeHandler(handler)
-        handler.close()
-    handler = logging.StreamHandler()  # stderr
+    for old in [h for h in root.handlers if getattr(h, _ROOT_MARK, False)]:
+        root.removeHandler(old)
+        old.close()
+    handler: logging.Handler = logging.StreamHandler() if console else logging.NullHandler()
     handler.setLevel(logging.WARNING)
     handler.setFormatter(formatter)
     setattr(handler, _ROOT_MARK, True)

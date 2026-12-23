@@ -37,6 +37,7 @@ cp .env.example .env           # optional: GROQ_API_KEY, GH_TOKEN (a .env.local 
 | `drrepo audit <url>` | audit a repository (`--ref R` for a branch, tag or SHA) |
 | `drrepo quick <url>` | fast, deterministic audit (no LLM) |
 | `drrepo diff <url> <base> [head]` | what a change made better or worse |
+| `drrepo` | terminal UI: paste a URL, browse the report (also `drrepo tui`) |
 | `drrepo ui` | web UI on http://localhost:8501 |
 | `drrepo doctor` | check the setup |
 

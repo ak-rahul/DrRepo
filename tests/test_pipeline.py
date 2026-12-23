@@ -572,3 +572,19 @@ def test_parallel_investigations_can_be_capped():
         other.start()
         other.join()
     assert acquired == [False]  # the one slot was held
+
+
+@pytest.mark.parametrize("stop_at", ["Synthesizing report", "automated pass complete"])
+def test_a_progress_callback_can_cancel_a_run(collectors, stop_at):
+    """The terminal UI cancels by raising a BaseException from the progress callback:
+    `emit` must let it through (it swallows only Exception), from the run thread and
+    from a category thread, and the clone must still be removed."""
+    from drrepo.interfaces.tui import RunCancelled
+
+    def progress(message: str) -> None:
+        if stop_at in message:
+            raise RunCancelled
+
+    with pytest.raises(RunCancelled):
+        Workflow().run(REPO, _ctx(SHALLOW, progress=progress))
+    collectors["cloned"].cleanup.assert_called_once()

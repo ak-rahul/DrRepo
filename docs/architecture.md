@@ -1,6 +1,6 @@
 # Architecture
 
-DrRepo runs one pipeline per analysis (`pipeline.Workflow`): recon collectors gather facts on a thread pool, a planner agent decides where to look harder, the five categories each run shallow or deep in parallel, and a synthesizer builds the report. Every interface (CLI, Streamlit, Python) goes through one `AnalysisService`.
+DrRepo runs one pipeline per analysis (`pipeline.Workflow`): recon collectors gather facts on a thread pool, a planner agent decides where to look harder, the five categories each run shallow or deep in parallel, and a synthesizer builds the report. Every interface (CLI, terminal UI, Streamlit, Python) goes through one `AnalysisService`.
 
 ```
 AnalysisService (one per process)
@@ -53,7 +53,7 @@ src/drrepo/
                     reports), suppressions, diff, exporters (JSON/MD/SARIF/CycloneDX/summary),
                     html (+ templates/), links (validated permalinks), provenance, schema
                     (+ report.schema.json, diff.schema.json)
-  interfaces/       cli, streamlit_app, ui_data (pure view logic), health (connectivity checks)
+  interfaces/       cli, tui (Textual terminal UI) + tui_data, streamlit_app + ui_data (pure view logic), health (connectivity checks)
 ```
 
 Package `__init__.py` files contain only a docstring (`agents/analysts/__init__.py` also has `default_analysts()`). Import from the submodule you need, so importing `drrepo.models` doesn't load LangChain or Streamlit.
