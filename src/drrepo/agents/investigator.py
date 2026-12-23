@@ -45,7 +45,7 @@ from drrepo.agents.llm import (
 from drrepo.errors import BudgetExhaustedError, CircuitOpenError, InvestigationError
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
-from drrepo.resilience import is_model_output_error, is_retryable_llm_error
+from drrepo.resilience import is_model_output_error, is_retryable_llm_error, retry_after_seconds
 from drrepo.untrusted import fence, one_line, sanitize, unfence
 
 MAX_LIST_ITEMS_IN_PROMPT = 15
@@ -63,6 +63,9 @@ _OMITTED_FIELDS = frozenset({"readme_content"})
 # and the investigation's deadline bounds the total wait anyway.
 MODEL_CALL_RETRIES = 5
 MAX_RETRY_WAIT_SECONDS = 60.0
+# Resamples of a reply the provider rejected as malformed, counted apart from the
+# retries above: rate-limit waits must not use up the resamples, or the reverse.
+MODEL_OUTPUT_RESAMPLES = 3
 # Added before resampling a reply the provider rejected for a missing or malformed
 # tool call (Groq: tool_use_failed): with the same request the model repeats it.
 TOOL_CALL_REQUIRED = (
@@ -123,18 +126,6 @@ def summarize_recon_data(recon_data: dict[str, Any]) -> dict[str, Any]:
     return {name: _summarize_value(data) for name, data in recon_data.items()}
 
 
-def retry_after_seconds(error: BaseException) -> float | None:
-    """The provider's `retry-after` hint on a rate-limit error, in seconds, if it gave one."""
-    headers = getattr(getattr(error, "response", None), "headers", None)
-    if headers is None:
-        return None
-    try:
-        value = headers.get("retry-after")
-        return max(0.0, float(value)) if value is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
 class _Cancelled(Exception):
     """Raised inside an abandoned (timed-out) investigation to stop its loop."""
 
@@ -149,6 +140,8 @@ class _Progress:
     calls_recorded: int = 0
     # Tokens the latest model call cost: the next one costs at least that much again.
     last_call_tokens: int = 0
+    # Wall time of the slowest model call so far, rate-limit waits included.
+    slowest_call_seconds: float = 0.0
 
     def check(self) -> None:
         if self.cancel.is_set():
@@ -192,7 +185,8 @@ def _model_retry_middleware(
     from langgraph.errors import GraphBubbleUp
 
     def _with_retries(request: Any, handler: Any) -> Any:
-        for attempt in range(MODEL_CALL_RETRIES + 1):
+        retries = resamples = 0
+        while True:
             if progress is not None:
                 progress.check()
             try:
@@ -200,20 +194,26 @@ def _model_retry_middleware(
             except GraphBubbleUp:
                 raise
             except Exception as error:
-                if attempt == MODEL_CALL_RETRIES or not is_retryable_llm_error(error):
+                if not is_retryable_llm_error(error):
                     raise
                 if is_model_output_error(error):
+                    if resamples == MODEL_OUTPUT_RESAMPLES:
+                        raise
+                    resamples += 1
                     # Not a provider fault: resample at once, told what was wrong.
                     logger.info("model reply was not a valid tool call; asking again")
                     request = _with_correction(request)
                     continue
+                if retries == MODEL_CALL_RETRIES:
+                    raise
                 hinted = retry_after_seconds(error)
                 if hinted is not None and hinted > MAX_RETRY_WAIT_SECONDS:
                     raise  # the provider asks for a longer wait than is worth it
                 delay = min(
                     MAX_RETRY_WAIT_SECONDS,
-                    hinted if hinted is not None else 2.0 * 2**attempt,
+                    hinted if hinted is not None else 2.0 * 2**retries,
                 )
+                retries += 1
                 if deadline is not None and time.monotonic() + delay >= deadline:
                     raise  # waiting would outlast the investigation's time budget
                 logger.info(f"model call failed ({type(error).__name__}); retrying in {delay:.0f}s")
@@ -221,7 +221,6 @@ def _model_retry_middleware(
                     time.sleep(delay)
                 elif progress.cancel.wait(delay):
                     raise _Cancelled from error
-        raise AssertionError("unreachable")  # pragma: no cover
 
     def _record(request: Any, response: Any) -> None:
         if llm is None or llm.budget is None:
@@ -252,10 +251,16 @@ def _model_retry_middleware(
             if progress is not None:
                 progress.check()
                 progress.messages = list(getattr(request, "messages", None) or [])
+            started = time.monotonic()
             if llm is None:
-                return _with_retries(request, handler)
-            response = llm.guarded(_with_retries, request, handler)
-            _record(request, response)
+                response = _with_retries(request, handler)
+            else:
+                response = llm.guarded(_with_retries, request, handler)
+                _record(request, response)
+            if progress is not None:
+                progress.slowest_call_seconds = max(
+                    progress.slowest_call_seconds, time.monotonic() - started
+                )
             return response
 
     return ProviderRetry()
@@ -295,6 +300,9 @@ BUDGET_SPENT = (
 )
 # Model turns left after the budget is spent, to read that answer and submit.
 _WRAP_UP_STEPS = 4
+# Model calls a tool call must leave time for: the one that reads its result,
+# and, if that one asks for another tool (refused), the one that submits.
+_WRAP_UP_CALLS = 2
 
 
 def _tool_budget_middleware(
@@ -302,28 +310,41 @@ def _tool_budget_middleware(
     progress: _Progress | None = None,
     llm: LLMRuntime | None = None,
     token_cap: int | None = None,
+    deadline: float | None = None,
 ) -> Any:
     """Run at most `max_tool_calls` real tool calls; answer any further call with
     BUDGET_SPENT, so the agent concludes with the evidence it has. The same answer
     comes once the run's enforced token budget can't cover another round trip
-    (the last call's cost plus a reply), or once this investigation would pass its
-    own share of it (`token_cap`), so a spent budget ends the investigation with its
-    findings instead of failing it, and one investigation can't starve the rest of
-    the plan. A cancelled investigation runs no further tool."""
+    (the last call's cost plus a reply), once this investigation would pass its
+    own share of it (`token_cap`), or once the time left before `deadline` can't
+    fit the model calls that follow a tool (each taken as long as the slowest so
+    far, which on a small rate limit is mostly waiting). So a spent budget or a
+    slow provider ends the investigation with its findings instead of failing it,
+    and one investigation can't starve the rest of the plan. A cancelled
+    investigation runs no further tool."""
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
 
-    def _tokens_left() -> bool:
+    def _tokens_left(first: bool) -> bool:
         if llm is None or llm.budget is None or progress is None:
             return True
         next_call = progress.last_call_tokens + llm.max_tokens
+        # The share never refuses the first tool: an investigation with no tool
+        # call has spent its tokens for nothing. The run's budget still can.
         if (
             token_cap
+            and not first
             and llm.budget.enforced
             and llm.budget.used_by(llm.label) + next_call > token_cap
         ):
             return False
         return llm.budget.can_afford(next_call)
+
+    def _time_left() -> bool:
+        if deadline is None or progress is None:
+            return True
+        needed = _WRAP_UP_CALLS * progress.slowest_call_seconds
+        return time.monotonic() + needed < deadline
 
     class ToolBudget(AgentMiddleware):
         def __init__(self) -> None:
@@ -335,7 +356,11 @@ def _tool_budget_middleware(
             if progress is not None:
                 progress.check()
             with self._lock:
-                allowed = self._used < max_tool_calls and _tokens_left()
+                allowed = (
+                    self._used < max_tool_calls
+                    and _tokens_left(first=self._used == 0)
+                    and _time_left()
+                )
                 self._used += allowed
             if allowed:
                 return handler(request)
@@ -465,7 +490,10 @@ def investigate(
     tools, the agent submits what it has). With `provider="anthropic"` each
     round trip reuses the provider's prompt cache for the unchanged prefix.
     `token_cap` is this investigation's share of an enforced budget: past it the
-    agent gets no more tools and submits, as when the whole budget runs out."""
+    agent gets no more tools and submits, as when the whole budget runs out. It
+    also submits once `timeout_seconds` has too little left for the calls a
+    further tool would need, so a slow (rate-limited) provider shortens an
+    investigation instead of discarding it at the timeout."""
     from langchain.agents import create_agent
     from langchain.agents.structured_output import ToolStrategy
 
@@ -480,7 +508,7 @@ def investigate(
     progress = _Progress()
     middleware: list[Any] = [
         _model_retry_middleware(deadline, llm, progress, fixed),
-        _tool_budget_middleware(max_tool_calls, progress, llm, token_cap),
+        _tool_budget_middleware(max_tool_calls, progress, llm, token_cap, deadline),
         # Outside the output cap below, so a cut never removes the closing marker.
         _spotlight_middleware(),
     ]

@@ -163,9 +163,13 @@ def retry_with_backoff(
 ) -> Callable[[F], F]:
     """Retry the decorated function with exponential backoff.
 
-    Up to `max_retries + 1` calls; delays are `initial_delay * backoff_factor**n`
-    capped at `max_delay`. `should_retry(e) -> False` re-raises immediately, for
-    errors that can't succeed on a second try (bad credentials, 404s).
+    Up to `max_retries + 1` calls; delays are `initial_delay * backoff_factor**n`,
+    or the error's `retry-after` hint when it has one, capped at `max_delay`.
+    `should_retry(e) -> False` re-raises immediately, for errors that can't succeed
+    on a second try (bad credentials, 404s).
+
+    Failures are logged by type and HTTP status only, with the raw error at INFO:
+    a provider's message can carry an account id, and WARNING reaches the console.
     """
 
     def decorator(func: F) -> F:
@@ -179,13 +183,19 @@ def retry_with_backoff(
                     if not retryable or attempt >= max_retries:
                         if retryable:
                             logger.error(
-                                f"{func.__name__} failed after {max_retries + 1} attempts: {e}"
+                                f"{func.__name__} failed after {max_retries + 1} attempts: "
+                                f"{error_brief(e)}"
                             )
+                            logger.info(f"{func.__name__}: raw error: {e!r}")
                         raise
-                    wait = min(initial_delay * (backoff_factor**attempt), max_delay)
+                    hinted = retry_after_seconds(e)
+                    backoff = initial_delay * (backoff_factor**attempt)
+                    wait = min(hinted if hinted is not None else backoff, max_delay)
                     logger.warning(
-                        f"{func.__name__} attempt {attempt + 1}/{max_retries + 1} failed: {e}. Retrying in {wait:.1f}s"
+                        f"{func.__name__} attempt {attempt + 1}/{max_retries + 1} failed: "
+                        f"{error_brief(e)}. Retrying in {wait:.1f}s"
                     )
+                    logger.info(f"{func.__name__}: raw error: {e!r}")
                     time.sleep(wait)
                 else:
                     if attempt > 0:
@@ -198,12 +208,32 @@ def retry_with_backoff(
     return decorator
 
 
+def retry_after_seconds(error: BaseException) -> float | None:
+    """The provider's `retry-after` hint on a rate-limit error, in seconds, if it gave one."""
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("retry-after")
+        return max(0.0, float(value)) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def error_brief(error: BaseException) -> str:
+    """`error`'s type and HTTP status, without its message (safe for the console)."""
+    status = _http_status(error)
+    return type(error).__name__ + (f" (HTTP {status})" if isinstance(status, int) else "")
+
+
 _PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
 # A 400 that blames the model's own output, not the request: the provider
-# rejected a malformed tool call the model generated (Groq: "tool_use_failed").
+# rejected a malformed tool call the model generated (Groq: "tool_use_failed"),
+# or reasoning text where a tool call should be (Groq: "output_parse_failed").
 # Sampling again usually succeeds.
 _MODEL_OUTPUT_ERRORS = (
     "tool_use_failed",
+    "output_parse_failed",
     "tool call validation failed",
     "failed to call a function",
 )

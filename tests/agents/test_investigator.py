@@ -254,6 +254,36 @@ class TestProviderRetry:
             middleware.wrap_model_call("r", MagicMock(side_effect=_RateLimited("42")))
         sleep.assert_not_called()
 
+    def test_resamples_are_counted_apart_from_rate_limit_waits(self):
+        """Rate-limit waits must not use up the resamples of a malformed reply."""
+        from drrepo.agents.investigator import MODEL_CALL_RETRIES
+
+        class OutputParseFailed(Exception):
+            status_code = 400
+
+        unparsed = OutputParseFailed("Error code: 400 - {'code': 'output_parse_failed'}")
+        middleware = _model_retry_middleware(deadline=None)
+        request = MagicMock(messages=[])
+        request.override.return_value = request
+        failures = [_RateLimited("1")] * MODEL_CALL_RETRIES + [unparsed]
+        handler = MagicMock(side_effect=[*failures, "ok"])
+        with patch("drrepo.agents.investigator.time.sleep"):
+            assert middleware.wrap_model_call(request, handler) == "ok"
+
+    def test_resamples_are_bounded(self):
+        from drrepo.agents.investigator import MODEL_OUTPUT_RESAMPLES
+
+        class ToolUseFailed(Exception):
+            status_code = 400
+
+        middleware = _model_retry_middleware(deadline=None)
+        request = MagicMock(messages=[])
+        request.override.return_value = request
+        handler = MagicMock(side_effect=ToolUseFailed("tool_use_failed"))
+        with pytest.raises(ToolUseFailed):
+            middleware.wrap_model_call(request, handler)
+        assert handler.call_count == MODEL_OUTPUT_RESAMPLES + 1
+
 
 def test_readme_content_stays_out_of_the_prompt():
     summary = summarize_recon_data({"repo_layout": {"readme_content": "# big", "has_ci": True}})
@@ -312,6 +342,45 @@ def test_an_investigation_stops_at_its_share_of_the_budget():
     assert middleware.wrap_tool_call(request, handler).content == "ran"
     budget.record(3000, "investigation:x")  # 8000 used + 4000 for the next call > 10000
     assert middleware.wrap_tool_call(request, handler).content == BUDGET_SPENT
+
+    # The share never refuses an investigation's first tool (the run's budget can).
+    first = _tool_budget_middleware(10, progress, llm, token_cap=1000)
+    assert first.wrap_tool_call(request, handler).content == "ran"
+    assert first.wrap_tool_call(request, handler).content == BUDGET_SPENT
+
+
+def test_an_investigation_wraps_up_before_its_deadline():
+    """On a small rate limit each call is mostly waiting: stop calling tools while
+    the slowest call so far still fits twice, so the agent can submit in time."""
+    import time
+
+    from langchain_core.messages import ToolMessage
+
+    from drrepo.agents.investigator import BUDGET_SPENT, _Progress, _tool_budget_middleware
+
+    progress = _Progress(slowest_call_seconds=5.0)
+    handler = MagicMock(return_value=ToolMessage(content="ran", tool_call_id="x"))
+    request = MagicMock(tool_call={"id": "c", "name": "read_file"})
+
+    roomy = _tool_budget_middleware(10, progress, deadline=time.monotonic() + 60)
+    assert roomy.wrap_tool_call(request, handler).content == "ran"
+    tight = _tool_budget_middleware(10, progress, deadline=time.monotonic() + 8)
+    assert tight.wrap_tool_call(request, handler).content == BUDGET_SPENT
+    # No deadline: time never ends an investigation.
+    assert _tool_budget_middleware(10, progress).wrap_tool_call(request, handler).content == "ran"
+
+
+def test_model_call_time_includes_rate_limit_waits(monkeypatch):
+    from drrepo.agents import investigator
+    from drrepo.agents.investigator import _model_retry_middleware, _Progress
+
+    clock = iter([100.0, 107.5])
+    monkeypatch.setattr(investigator.time, "monotonic", lambda: next(clock))
+    progress = _Progress()
+    middleware = _model_retry_middleware(None, None, progress)
+    request = MagicMock(messages=[])
+    middleware.wrap_model_call(request, MagicMock(return_value="reply"))
+    assert progress.slowest_call_seconds == 7.5
 
 
 def test_provider_errors_are_described_without_their_raw_message():

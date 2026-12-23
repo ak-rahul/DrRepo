@@ -190,6 +190,31 @@ class TestRetry:
             wrong_type()
         assert calls == [1]
 
+    def test_honors_retry_after_and_keeps_the_raw_error_off_warning(self, monkeypatch, caplog):
+        sleeps: list[float] = []
+        monkeypatch.setattr("drrepo.resilience.time.sleep", sleeps.append)
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        error = RateLimitError("Rate limit reached in organization `org_01secret`")
+        error.response = Mock(headers={"retry-after": "7"})  # type: ignore[attr-defined]
+        calls = []
+
+        @retry_with_backoff(max_retries=1, max_delay=30)
+        def limited() -> str:
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+            return "ok"
+
+        with caplog.at_level("INFO", logger="drrepo"):
+            assert limited() == "ok"
+        assert sleeps == [7.0]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings and all("org_" not in w for w in warnings)
+        assert "RateLimitError (HTTP 429)" in warnings[0]
+
     @pytest.mark.parametrize(
         ("status", "retryable"),
         [(401, False), (403, False), (413, False), (429, True), (500, True), (None, True)],

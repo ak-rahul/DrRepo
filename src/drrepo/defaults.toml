@@ -135,5 +135,9 @@ api_max_queued = 50                 # waiting analyses before POST /analyses ret
 llm_max_parallel_investigations = 1
 investigation_context_tokens = 7000
 investigator_timeout_seconds = 240
+# At that request size each model call costs about 5,000 tokens, and about six
+# calls fit the timeout: price a deep investigation accordingly, so the planner
+# plans what the run's budget can really carry.
+estimated_tokens_per_deep_investigation = 30000
 # The free tier's daily quota (200,000 tokens per model per day).
 llm_daily_token_limit = 200000

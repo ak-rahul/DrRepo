@@ -229,8 +229,10 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
 
 
 # Every LLM call's retry policy (the breaker sits outside it, see LLMRuntime.guarded).
+# A rate limit's retry-after is honored up to max_delay: on Groq's free tier a
+# per-minute window takes up to a minute to drain.
 _llm_retry = retry_with_backoff(
-    max_retries=2, initial_delay=2.0, max_delay=20.0, should_retry=is_retryable_llm_error
+    max_retries=2, initial_delay=2.0, max_delay=60.0, should_retry=is_retryable_llm_error
 )
 
 
