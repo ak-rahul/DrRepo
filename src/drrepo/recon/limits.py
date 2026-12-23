@@ -48,7 +48,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from drrepo import cancellation
 from drrepo.config import Config
+from drrepo.errors import RunCancelled
 from drrepo.log import logger
 
 # Where container mode mounts the clone; scanners report paths under it.
@@ -304,7 +306,10 @@ def run_capped(
     container), before `subprocess.TimeoutExpired` is raised. `over_limit` is
     called every `check_every` seconds while the process runs; when it returns
     True the tree is killed the same way and `OverLimit` is raised (a clone
-    growing past its size cap is stopped, not downloaded in full first)."""
+    growing past its size cap is stopped, not downloaded in full first). A
+    cancelled run (`drrepo.cancellation`) kills the tree the same way within
+    `check_every` seconds and raises `RunCancelled`."""
+    cancellation.check()
     group = new_process_group()
     with subprocess.Popen(
         argv,
@@ -319,21 +324,25 @@ def run_capped(
         **group,
     ) as process:
         deadline = time.monotonic() + timeout
+        watched = over_limit is not None or cancellation.current() is not None
         while True:
             left = deadline - time.monotonic()
-            wait = left if over_limit is None else min(check_every, left)
+            wait = min(check_every, left) if watched else left
             try:
                 # Retrying communicate() after a timeout loses no output.
                 stdout, stderr = process.communicate(timeout=max(0.0, wait))
                 break
             except subprocess.TimeoutExpired:
                 timed_out = time.monotonic() >= deadline
-                if not timed_out and (over_limit is None or not over_limit()):
+                stopped = cancellation.cancelled()
+                if not (timed_out or stopped or (over_limit is not None and over_limit())):
                     continue
                 kill_tree(process)
                 process.communicate()
                 if cleanup is not None:
                     cleanup()
+                if stopped:
+                    raise RunCancelled from None
                 if timed_out:
                     raise subprocess.TimeoutExpired(argv, timeout) from None
                 raise OverLimit(f"{argv[0]} stopped: over its limit") from None

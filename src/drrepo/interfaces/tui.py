@@ -51,6 +51,7 @@ from textual.widgets import ContentSwitcher, DataTable, Footer, Input, OptionLis
 from textual.widgets.option_list import Option
 
 from drrepo.config import Config
+from drrepo.errors import RunCancelled
 from drrepo.interfaces import tui_data as td
 from drrepo.interfaces import tui_fx as fx
 from drrepo.interfaces import tui_px as px
@@ -85,14 +86,6 @@ _PALETTE_KEYS = (
     "warning",
     "error",
 )
-
-
-class RunCancelled(BaseException):
-    """Raised from the progress callback to stop a run at its next step.
-
-    A BaseException, so the pipeline's degrade-don't-crash `except Exception`
-    handlers let it through and `Workflow.run`'s `finally` still removes the clone.
-    """
 
 
 def _default_service(config: Config) -> AnalysisService:
@@ -976,10 +969,17 @@ class DrRepoApp(App[None]):
                 return self._compare_reports(args["a"], args["b"], fresh=args["fresh"])
             service = self.service()
             if command.name == "diff":
-                return service.compare(repo, args["base"], args["head"], progress=self._progress)
+                return service.compare(
+                    repo,
+                    args["base"],
+                    args["head"],
+                    progress=self._progress,
+                    cancel=self._cancel,
+                )
             return service.analyze(
                 repo,
                 progress=self._progress,
+                cancel=self._cancel,
                 ref=args.get("ref"),
                 llm=command.name == "audit",
                 deep=False if args.get("shallow") else None,
@@ -1437,7 +1437,7 @@ class DrRepoApp(App[None]):
                 def tagged(message: str, tag: str = tag) -> None:
                     self._progress(f"[{tag}] {message}")
 
-                report = self.service().analyze(repo, progress=tagged)
+                report = self.service().analyze(repo, progress=tagged, cancel=self._cancel)
             else:
                 self._progress(f"[{tag}] Reused the latest report of {repo}")
             reports.append(report)
@@ -1618,7 +1618,7 @@ class DrRepoApp(App[None]):
             ("0-4", "issue table: all, critical, high, medium, low"),
             ("o / e", "issue table: open on GitHub / export HTML"),
             ("f / s", "issue table: find text / suppress the selected issue"),
-            ("esc", "cancel a run (at its next step), or back to the prompt"),
+            ("esc", "cancel a run, or back to the prompt"),
             ("ctrl+t", "next theme"),
             ("ctrl+l", "start screen"),
             ("ctrl+q", "quit"),
@@ -1638,7 +1638,7 @@ class DrRepoApp(App[None]):
     def action_escape(self) -> None:
         if self.running:
             self._cancel.set()
-            self.query_one("#run-status", RunStatus).message = "Cancelling at the next step"
+            self.query_one("#run-status", RunStatus).message = "Cancelling"
             return
         self.query_one("#prompt", Input).focus()
 

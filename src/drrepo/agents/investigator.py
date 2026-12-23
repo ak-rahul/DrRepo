@@ -35,6 +35,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from drrepo import cancellation
 from drrepo.agents.llm import (
     LLMRuntime,
     describe_llm_error,
@@ -42,7 +43,12 @@ from drrepo.agents.llm import (
     extract_actual_tokens,
     log_llm_failure,
 )
-from drrepo.errors import BudgetExhaustedError, CircuitOpenError, InvestigationError
+from drrepo.errors import (
+    BudgetExhaustedError,
+    CircuitOpenError,
+    InvestigationError,
+    RunCancelled,
+)
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
 from drrepo.resilience import is_model_output_error, is_retryable_llm_error, retry_after_seconds
@@ -145,8 +151,10 @@ def summarize_recon_data(
     }
 
 
-class _Cancelled(Exception):
-    """Raised inside an abandoned (timed-out) investigation to stop its loop."""
+class _Cancelled(BaseException):
+    """Raised inside an abandoned (timed-out or cancelled) investigation to stop its
+    loop. A BaseException, so the circuit breaker around the model call never counts
+    the stop as a provider failure, and no `except Exception` swallows it."""
 
 
 @dataclass
@@ -680,12 +688,17 @@ def investigate(
     )
 
 
+# How often a waiting investigation looks at the run's cancel signal.
+_CANCEL_POLL_SECONDS = 0.25
+
+
 def _run_with_timeout(
     func: Any, timeout_seconds: float | None, cancel: threading.Event | None = None
 ) -> Any:
-    """Run `func` on a daemon thread, raising TimeoutError if it overruns.
+    """Run `func` on a daemon thread, raising TimeoutError if it overruns, or
+    `RunCancelled` within a quarter second of the run being cancelled.
 
-    On a timeout `cancel` is set, so the loop stops at its next model or tool call,
+    Either way `cancel` is set, so the loop stops at its next model or tool call,
     and the thread gets CANCEL_GRACE_SECONDS to do so before this returns: the
     caller's investigation slot is then rarely released while the loop still runs.
 
@@ -693,7 +706,8 @@ def _run_with_timeout(
     atexit hook joins them, so a stuck call would hang interpreter shutdown.
     An abandoned daemon thread is simply killed at process exit.
     """
-    if timeout_seconds is None:
+    run_cancel = cancellation.current()
+    if timeout_seconds is None and run_cancel is None:
         return func()
     outcome: dict[str, Any] = {}
 
@@ -703,13 +717,25 @@ def _run_with_timeout(
         except BaseException as e:  # re-raised on the caller's thread below
             outcome["error"] = e
 
-    thread = threading.Thread(target=_target, daemon=True, name="drrepo-investigator")
-    thread.start()
-    thread.join(timeout=timeout_seconds)
+    thread = cancellation.spawn(_target, name="drrepo-investigator")
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+    stopped = False
+    while thread.is_alive():
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            break
+        thread.join(
+            timeout=_CANCEL_POLL_SECONDS if left is None else min(_CANCEL_POLL_SECONDS, left)
+        )
+        if run_cancel is not None and run_cancel.is_set():
+            stopped = True
+            break
     if thread.is_alive():
         if cancel is not None:
             cancel.set()
             thread.join(timeout=CANCEL_GRACE_SECONDS)
+        if stopped:
+            raise RunCancelled
         raise TimeoutError(f"investigation exceeded {timeout_seconds}s")
     if "error" in outcome:
         raise outcome["error"]

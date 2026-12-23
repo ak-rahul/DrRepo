@@ -64,7 +64,9 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
                                // duplication, secret_history, readme_analyzer, doc_checks, repo_hygiene, injection_scan,
                                // investigator:<category>. Agent titles may start with
                                // "[unverified]" (grounding) or "[disputed]" (critic)
-  "rule_id": "B602",           // tool-specific check id (null for some deterministic checks)
+  "rule_id": "B602",           // tool-specific check id (null for some deterministic checks);
+                               // duplication: duplicated-code, renamed-duplicate;
+                               // dependency-maintenance: deprecated-package, archived-package, stale-package
   "file": "app/run.py", "line": 12,       // first location (repo-relative)
   "locations": [{"file", "line"}],        // up to 100
   "occurrences": 3,

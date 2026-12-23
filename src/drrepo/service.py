@@ -31,7 +31,7 @@ from drrepo.config import Config
 from drrepo.errors import CloneFailedError
 from drrepo.log import logger
 from drrepo.models import RepoRef
-from drrepo.pipeline import ProgressCallback, RunContext, Workflow
+from drrepo.pipeline import ProgressCallback, ReconHandoff, RunContext, Workflow
 from drrepo.recon.clone import validate_ref
 from drrepo.recon.dependencies import DependencyLookupCache
 from drrepo.report.diff import diff_reports, worsened_categories
@@ -95,6 +95,8 @@ class AnalysisService:
                 failure_threshold=config.llm_circuit_breaker_threshold,
                 timeout=config.llm_circuit_breaker_timeout_seconds,
                 name="llm",
+                # A reply that didn't parse is the model's fault, not an outage.
+                neutral=(ValueError,),
             )
             if config.enable_llm_circuit_breaker
             else None
@@ -168,6 +170,9 @@ class AnalysisService:
         deep_categories: Iterable[str] | None = None,
         llm: bool = True,
         judgment: bool | None = None,
+        cancel: threading.Event | None = None,
+        keep_recon: ReconHandoff | None = None,
+        reuse_recon: ReconHandoff | None = None,
     ) -> dict[str, Any]:
         """Run one analysis and return the report dict.
 
@@ -178,6 +183,10 @@ class AnalysisService:
         `ref` is a branch, tag, or full commit SHA (default branch if None).
         `suppressions` defaults to the file named by `SUPPRESSIONS_FILE`, if any.
         `deep_categories` limits tool-calling investigations to those categories.
+        Setting `cancel` from another thread stops the run within about a second:
+        scanners are killed, investigations stop, the clone is removed, and
+        `RunCancelled` is raised. `keep_recon`/`reuse_recon` hand one run's clone
+        and recon to a later run of the same commit (see `pipeline.ReconHandoff`).
 
         Raises:
             ValueError: a non-GitHub URL or an invalid ref.
@@ -203,6 +212,8 @@ class AnalysisService:
             )
         use_history = config.enable_score_history if record_history is None else record_history
         context = self.new_context(config, progress, suppressions)
+        context.cancel = cancel
+        context.keep_recon, context.reuse_recon = keep_recon, reuse_recon
         if deep_categories is not None:
             context.deep_allowed = frozenset(deep_categories)
         if not llm:
@@ -245,6 +256,7 @@ class AnalysisService:
         deep: bool = False,
         progress: ProgressCallback | None = None,
         suppressions: list[Suppression] | None = None,
+        cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
         """What changed from commit `base` to `head` (default branch if None).
 
@@ -270,37 +282,53 @@ class AnalysisService:
         def step(label: str) -> ProgressCallback | None:
             return None if progress is None else (lambda m: progress(f"[{label}] {m}"))
 
-        common: dict[str, Any] = {"record_history": False, "suppressions": suppressions}
+        common: dict[str, Any] = {
+            "record_history": False,
+            "suppressions": suppressions,
+            "cancel": cancel,
+        }
         fixed: dict[str, Any] = {**common, "deep": False, "llm": False}
 
-        def run(label: str, ref: str | None) -> dict[str, Any]:
+        # The deep pass analyzes the head pass's commit: it takes that pass's clone
+        # and recon instead of cloning and scanning the same commit again.
+        handoff = ReconHandoff() if deep and self.llm_client is not None else None
+
+        def run(label: str, ref: str | None, keep: ReconHandoff | None = None) -> dict[str, Any]:
             try:
-                report = self.analyze(repo_url, description, ref=ref, progress=step(label), **fixed)
+                report = self.analyze(
+                    repo_url, description, ref=ref, progress=step(label), keep_recon=keep, **fixed
+                )
             except CloneFailedError as e:
                 raise CloneFailedError(f"{label} commit could not be analyzed: {e}") from e
             if reason := clone_failure(report):
                 raise CloneFailedError(f"{label} commit could not be analyzed: {reason}")
             return report
 
-        # Two independent runs: each clones and scans on its own threads, and the
-        # Workflow holds no per-run state, so running them together halves the wait.
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="drrepo-diff") as pool:
-            base_run = pool.submit(run, "base", base)
-            head_run = pool.submit(run, "head", head)
-            before, after = base_run.result(), head_run.result()
-        diff = diff_reports(before, after)
-        worse = worsened_categories(diff)
-        if deep and worse and self.llm_client is not None:
-            after = self.analyze(
-                repo_url,
-                description,
-                deep=True,
-                ref=analyzed_commit(after) or head,
-                progress=step("head, deep"),
-                deep_categories=worse,
-                judgment=False,
-                **common,
-            )
+        try:
+            # Two independent runs: each clones and scans on its own threads, and the
+            # Workflow holds no per-run state, so running them together halves the wait.
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="drrepo-diff") as pool:
+                base_run = pool.submit(run, "base", base)
+                head_run = pool.submit(run, "head", head, handoff)
+                before, after = base_run.result(), head_run.result()
+            diff = diff_reports(before, after)
+            worse = worsened_categories(diff)
+            if handoff is not None and worse:
+                after = self.analyze(
+                    repo_url,
+                    description,
+                    deep=True,
+                    ref=analyzed_commit(after) or head,
+                    progress=step("head, deep"),
+                    deep_categories=worse,
+                    judgment=False,
+                    reuse_recon=handoff,
+                    **common,
+                )
+        finally:
+            if handoff is not None:
+                handoff.release()
+        if handoff is not None and worse:
             diff = diff_reports(before, after)
             diff["deep_categories"] = sorted(
                 n

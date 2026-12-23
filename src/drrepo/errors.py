@@ -34,6 +34,16 @@ class InvestigationError(DrRepoError):
         self.reason = reason
 
 
+class RunCancelled(BaseException):
+    """The run was cancelled (see `drrepo.cancellation`), or a progress callback
+    raised it to stop the run at its next step.
+
+    A BaseException, so the pipeline's degrade-don't-crash `except Exception`
+    handlers let it through, the circuit breaker never counts it as a provider
+    failure, and `Workflow.run`'s `finally` still removes the clone.
+    """
+
+
 class CloneFailedError(DrRepoError):
     """A repository or commit could not be analyzed: nothing could be assessed at
     all, or a comparison or score gate needs a clone it didn't get (every finding

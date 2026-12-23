@@ -241,3 +241,34 @@ class TestRetry:
         error = Exception("x")
         error.response = Mock(status_code=401)  # type: ignore[attr-defined]
         assert is_retryable_llm_error(error) is False
+
+
+def test_a_neutral_error_or_a_cancelled_call_never_opens_the_breaker():
+    from drrepo.errors import RunCancelled
+
+    breaker = CircuitBreaker(failure_threshold=1, timeout=60, neutral=(ValueError,))
+    for error in (ValueError("reply did not parse"), RunCancelled()):
+
+        def fail(error=error):
+            raise error
+
+        with pytest.raises(type(error)):
+            breaker.call(fail)
+    assert breaker.get_state()["state"] == "closed" and breaker.failure_count == 0
+
+
+def test_a_cancelled_run_stops_a_retry_backoff_at_once():
+    from drrepo import cancellation
+    from drrepo.errors import RunCancelled
+    from drrepo.resilience import retry_with_backoff
+
+    @retry_with_backoff(max_retries=3, initial_delay=30)
+    def flaky():
+        raise ConnectionError("down")
+
+    event = threading.Event()
+    threading.Timer(0.2, event.set).start()
+    started = time.monotonic()
+    with cancellation.scope(event), pytest.raises(RunCancelled):
+        flaky()
+    assert time.monotonic() - started < 5

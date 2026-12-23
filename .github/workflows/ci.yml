@@ -142,3 +142,13 @@ jobs:
           docker run --rm drrepo:ci semgrep --version
           docker run --rm drrepo:ci git --version
           docker run --rm drrepo:ci sh -c 'test "$(id -u)" != 0'
+      # SCANNER_ISOLATION=container end to end: the host's DrRepo runs ruff and
+      # bandit inside the image just built, against a live daemon.
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Container isolation against a live daemon
+        run: uv run pytest -m docker -v
+        env:
+          SCANNER_IMAGE: drrepo:ci

@@ -151,7 +151,7 @@ def test_timed_out_investigation_is_cancelled_and_its_tokens_recorded():
         time.sleep(0.4)  # the caller times out here and sets the cancel signal
         try:
             tool_mw.wrap_tool_call(MagicMock(), lambda _r: "ran")
-        except Exception as e:
+        except BaseException as e:  # the stop is a BaseException: no breaker counts it
             seen["stopped_by"] = type(e).__name__
             raise
 
@@ -445,3 +445,47 @@ def test_prompt_fences_recon_and_known_issues():
         [Issue(Severity.LOW, Category.SECURITY, "t\x1b[1m", "d", "r", "bandit")],
     )
     assert "<<<RECON-" in prompt and "<<<KNOWN_ISSUES-" in prompt and "\x1b" not in prompt
+
+
+def test_a_cancelled_run_stops_its_investigation_at_once():
+    import threading
+
+    from drrepo import cancellation
+    from drrepo.errors import RunCancelled
+
+    seen = {}
+
+    def loop(*_a, **_k):
+        model_mw = seen["middleware"][0]
+        request = MagicMock(messages=[AIMessage(content="x")])
+        time.sleep(0.5)  # the run is cancelled here
+        model_mw.wrap_model_call(request, lambda _r: AIMessage(content="ok"))
+        seen["called_after_cancel"] = True
+
+    agent = MagicMock()
+    agent.invoke.side_effect = loop
+
+    def create(**kwargs):
+        seen["middleware"] = kwargs["middleware"]
+        return agent
+
+    event = threading.Event()
+    threading.Timer(0.1, event.set).start()
+    started = time.monotonic()
+    with (
+        patch("langchain.agents.create_agent", side_effect=create),
+        cancellation.scope(event),
+        pytest.raises(RunCancelled),
+    ):
+        investigate(
+            category=Category.SECURITY,
+            system_prompt="investigate",
+            tools=[],
+            llm=LLMRuntime(client=MagicMock()),
+            recon_data={},
+            known_issues=[],
+            max_tool_calls=3,
+            timeout_seconds=60,
+        )
+    assert time.monotonic() - started < 10
+    assert "called_after_cancel" not in seen  # the loop stopped at its next model call

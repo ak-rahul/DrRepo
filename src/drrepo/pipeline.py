@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
+from drrepo import cancellation
 from drrepo.agents.analysts import default_analysts
 from drrepo.agents.analysts.base import (
     MAX_AGENT_PENALTY,
@@ -50,7 +51,7 @@ from drrepo.agents.planner import LeadInvestigator
 from drrepo.agents.symbols import SymbolIndex
 from drrepo.agents.tools import build_tools
 from drrepo.config import Config
-from drrepo.errors import InvestigationError
+from drrepo.errors import InvestigationError, RunCancelled
 from drrepo.log import logger
 from drrepo.models import (
     Category,
@@ -62,7 +63,7 @@ from drrepo.models import (
     RepoRef,
     Report,
 )
-from drrepo.recon.clone import clone_repo, remove_scanner_ignore_files
+from drrepo.recon.clone import ClonedRepo, clone_repo, remove_scanner_ignore_files
 from drrepo.recon.complexity import collect_complexity
 from drrepo.recon.dependencies import DependencyLookupCache, collect_dependency_audit
 from drrepo.recon.doc_checks import collect_doc_checks
@@ -134,6 +135,52 @@ class RunTimings:
 
 
 @dataclass
+class ReconHandoff:
+    """One run's clone and recon, kept for a later run of the same commit.
+
+    `AnalysisService.compare(deep=True)` passes one to the head commit's first
+    pass (`RunContext.keep_recon`), which then leaves its clone in place, and to
+    the deep pass (`RunContext.reuse_recon`), which takes the clone and the
+    collector results instead of cloning and scanning the same commit again. The
+    taker owns the clone and removes it; `release` removes one nobody took.
+    """
+
+    clone: ClonedRepo | None = None
+    clone_result: CollectorResult | None = None
+    removed_ignore_files: list[str] = field(default_factory=list)
+    results: dict[str, CollectorResult] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def keep(
+        self,
+        clone: ClonedRepo,
+        clone_result: CollectorResult,
+        removed: list[str],
+        results: dict[str, CollectorResult],
+    ) -> None:
+        with self._lock:
+            self.release_locked()
+            self.clone, self.clone_result = clone, clone_result
+            self.removed_ignore_files, self.results = list(removed), dict(results)
+
+    def take(self) -> ClonedRepo | None:
+        """The kept clone, now the caller's to remove (None if there is none)."""
+        with self._lock:
+            clone, self.clone = self.clone, None
+            return clone
+
+    def release(self) -> None:
+        """Remove a kept clone nobody took."""
+        with self._lock:
+            self.release_locked()
+
+    def release_locked(self) -> None:
+        if self.clone is not None:
+            self.clone.cleanup()
+            self.clone = None
+
+
+@dataclass
 class RunContext:
     """Everything one run needs besides its state. Built by `AnalysisService`."""
 
@@ -154,6 +201,13 @@ class RunContext:
     symbol_index: SymbolIndex | None = None
     # Stage durations for the report's `timings`. Restarted by `Workflow.run`.
     timings: RunTimings = field(default_factory=RunTimings)
+    # Set from another thread to stop the run within about a second (see
+    # `drrepo.cancellation`); None means the run can't be cancelled.
+    cancel: threading.Event | None = None
+    # Leave this run's clone and recon here for a later run of the same commit,
+    # or take them from here instead of cloning and scanning (see ReconHandoff).
+    keep_recon: ReconHandoff | None = None
+    reuse_recon: ReconHandoff | None = None
     # Built from `config.llm_max_parallel_investigations`; None means unlimited.
     _slots: threading.BoundedSemaphore | None = field(init=False, default=None, repr=False)
 
@@ -172,6 +226,9 @@ class RunContext:
         return self.config.estimated_tokens_per_deep_investigation, "config"
 
     def emit(self, message: str) -> None:
+        """Log and report one progress step; raise `RunCancelled` if the run was cancelled."""
+        if self.cancel is not None and self.cancel.is_set():
+            raise RunCancelled
         logger.info(message)
         try:
             self.progress(message)
@@ -380,7 +437,8 @@ class Workflow:
                     # A snapshot: the collector sees its predecessors' results, and
                     # nothing another thread is writing.
                     snapshot: State = {**state, "collector_results": dict(results)}
-                    running[pool.submit(self._run_collector, spec, snapshot, ctx)] = spec
+                    future = cancellation.submit(pool, self._run_collector, spec, snapshot, ctx)
+                    running[future] = spec
                 finished, _ = wait(running, return_when=FIRST_COMPLETED)
                 for future in finished:
                     results[running.pop(future).name] = future.result()
@@ -428,17 +486,32 @@ class Workflow:
         return plan
 
     def _categories(self, state: State, ctx: RunContext) -> None:
-        """Every category in parallel; a category that raises fails the run."""
+        """Every category in parallel. A category that crashes is reported as not
+        assessed (excluded from the overall score) instead of failing the run."""
 
         def run(category: Category) -> CategoryFinding:
             # Wall time, so a wait for an investigation slot counts too.
             with ctx.timings.measure(ctx.timings.categories, category.value):
-                return self.analyze_category(category, state, ctx)
+                try:
+                    return self.analyze_category(category, state, ctx)
+                except Exception as e:  # a bug in one analyst never costs the report
+                    logger.exception(f"category {category.value} crashed")
+                    return CategoryFinding(
+                        category=category,
+                        score=0.0,
+                        summary=f"{category.label} could not be assessed: DrRepo hit an internal error.",
+                        assessed=False,
+                        notes=[
+                            f"Internal error while assessing this category ({type(e).__name__})."
+                        ],
+                    )
 
         with ThreadPoolExecutor(
             max_workers=max(1, len(self.analysts)), thread_name_prefix="drrepo-category"
         ) as pool:
-            futures = {category: pool.submit(run, category) for category in self.analysts}
+            futures = {
+                category: cancellation.submit(pool, run, category) for category in self.analysts
+            }
             state["category_findings"] = {c.value: f.result() for c, f in futures.items()}
 
     def analyze_category(
@@ -478,7 +551,18 @@ class Workflow:
         if not depth.investigates or not clone_root:
             ctx.emit(f"{category.label}: automated pass complete")
             return shallow
-        return self._deep_finding(category, depth, assessment, shallow, state, ctx, clone_root)
+        try:
+            return self._deep_finding(category, depth, assessment, shallow, state, ctx, clone_root)
+        except Exception as e:
+            # InvestigationError is handled inside; this is the net for a bug in the
+            # tools, grounding or critic: the shallow finding stands.
+            logger.exception(f"{category.value}: {depth.value} investigation crashed")
+            ctx.emit(f"{category.label}: {depth.value} investigation crashed; using automated pass")
+            shallow.notes.append(
+                f"{depth.value.capitalize()} investigation failed with an internal error "
+                f"({type(e).__name__}); showing the automated pass instead."
+            )
+            return shallow
 
     def _deep_finding(
         self,
@@ -675,17 +759,34 @@ class Workflow:
     ) -> dict[str, Any]:
         """Clone (at `ref`, or the default branch), run every stage, clean up.
 
-        Returns `Report.to_dict()` (+ `llm_usage`, `timings`).
+        Returns `Report.to_dict()` (+ `llm_usage`, `timings`). Raises `RunCancelled`
+        once `ctx.cancel` is set (the clone is still removed).
         """
+        with cancellation.scope(ctx.cancel):
+            return self._run(repo, ctx, description, ref)
+
+    def _run(
+        self, repo: RepoRef, ctx: RunContext, description: str, ref: str | None
+    ) -> dict[str, Any]:
         ctx.timings = RunTimings()
-        ctx.emit(f"Cloning {repo.full_name}" + (f" at {ref}" if ref else ""))
-        with ctx.timings.measure(ctx.timings.stages, "clone"):
-            cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
+        reused = ctx.reuse_recon
+        cloned = reused.take() if reused is not None else None
+        if cloned is not None and reused is not None and reused.clone_result is not None:
+            ctx.emit(f"Reusing the clone and recon of {repo.full_name} from the first pass")
+            clone_result = reused.clone_result
+        else:
+            reused = None
+            if cloned is not None:  # a kept clone without its recon: not usable
+                cloned.cleanup()
+            ctx.emit(f"Cloning {repo.full_name}" + (f" at {ref}" if ref else ""))
+            with ctx.timings.measure(ctx.timings.stages, "clone"):
+                cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
+        kept = False
         try:
-            removed: list[str] = []
+            removed: list[str] = list(reused.removed_ignore_files) if reused else []
             if cloned:
                 ctx.symbol_index = SymbolIndex(Path(cloned.path))
-                if not ctx.config.trust_repo_suppressions:
+                if reused is None and not ctx.config.trust_repo_suppressions:
                     # The repository doesn't configure its scanners (see recon/clone.py).
                     removed = remove_scanner_ignore_files(Path(cloned.path))
                     if removed:
@@ -706,12 +807,22 @@ class Workflow:
                 "investigation_plan": InvestigationPlan.all_shallow("not planned yet"),
                 "category_findings": {},
             }
-            self._recon(state, ctx)
+            if reused is not None:
+                # Collectors are deterministic: the same commit gives the same results.
+                state["collector_results"] = {
+                    **{n: r for n, r in reused.results.items() if n not in _INITIAL_RESULTS},
+                    **state["collector_results"],
+                }
+            else:
+                self._recon(state, ctx)
             state["investigation_plan"] = self._plan(state, ctx)
             self._categories(state, ctx)
             synthesized = self._synthesize(state, ctx)
+            if cloned and ctx.keep_recon is not None:
+                ctx.keep_recon.keep(cloned, clone_result, removed, state["collector_results"])
+                kept = True
         finally:
-            if cloned:
+            if cloned and not kept:
                 cloned.cleanup()
         report: dict[str, Any] = synthesized.to_dict()
         report["provenance"] = build_provenance(ctx.config, llm_used=ctx.llm.available)

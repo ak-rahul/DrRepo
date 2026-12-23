@@ -271,3 +271,28 @@ def test_run_capped_stops_a_process_that_goes_over_its_limit(tmp_path):
     )
     assert done.returncode == 0 and done.stdout.strip() == "ok"
     assert issubclass(limits.OverLimit, subprocess.SubprocessError)
+
+
+def test_run_capped_kills_the_scanner_when_the_run_is_cancelled(tmp_path):
+    import sys
+    import threading
+    import time
+
+    from drrepo import cancellation
+    from drrepo.errors import RunCancelled
+
+    event = threading.Event()
+    threading.Timer(0.3, event.set).start()
+    cleaned = []
+    started = time.monotonic()
+    with cancellation.scope(event), pytest.raises(RunCancelled):
+        limits.run_capped(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            timeout=30,
+            cleanup=lambda: cleaned.append(True),
+            check_every=0.1,
+        )
+    assert time.monotonic() - started < 10 and cleaned == [True]
+    with cancellation.scope(event), pytest.raises(RunCancelled):  # never starts once cancelled
+        limits.run_capped([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=30)

@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from drrepo import cancellation
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.limits import CONTAINER_ROOT
 from drrepo.recon.readme import MAX_README_CHARS
@@ -153,9 +154,11 @@ def dir_size_mb(path: Path) -> float:
 def iter_repo_files(
     root: str | Path, max_bytes: int | None = DEFAULT_MAX_FILE_BYTES
 ) -> Iterator[Path]:
-    """Yield regular files under `root`, pruning skipped dirs and never following symlinks."""
+    """Yield regular files under `root`, pruning skipped dirs and never following symlinks.
+    Raises `RunCancelled` at the next directory once the run is cancelled."""
     root_path = Path(root)
     for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        cancellation.check()
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             path = Path(dirpath) / name

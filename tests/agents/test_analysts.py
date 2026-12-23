@@ -232,6 +232,27 @@ class TestCodeQuality:
         assert complexity_issues(self._metrics(ratio=0.2, duplicated=20)) == []
         assert complexity_issues(self._metrics(ratio=0.01, duplicated=900)) == []
 
+    def test_renamed_copies_are_a_low_issue_when_common_enough(self):
+        metrics = self._metrics()
+        block = {
+            "file": "src/b.go",
+            "line": 3,
+            "end_line": 12,
+            "also_in": {"file": "src/a.go", "line": 7},
+        }
+        metrics["duplication"] = {
+            "lines": 2000,
+            "duplicated_lines": 0,
+            "ratio": 0.0,
+            "blocks": [],
+            "renamed": {"duplicated_lines": 300, "blocks": [block]},
+        }
+        (issue,) = [i for i in complexity_issues(metrics) if i.rule_id == "renamed-duplicate"]
+        assert issue.severity == Severity.LOW and issue.title.startswith("15%")
+        assert "src/b.go:3-12 like src/a.go:7" in issue.description and issue.file == "src/b.go"
+        metrics["duplication"]["renamed"]["duplicated_lines"] = 60  # 3%: too rare
+        assert not [i for i in complexity_issues(metrics) if i.rule_id == "renamed-duplicate"]
+
     def test_complexity_scores_a_repository_without_python(self):
         recon = {
             "static_analysis": ok({"findings": []}),
@@ -467,6 +488,33 @@ class TestDependencies:
         assert stale.title.startswith("2 runtime dependencies")
         assert stale.description.index("old-a") < stale.description.index("old-b")
         assert maintenance_issues([entry("fresh")]) == []
+
+    def test_archived_source_repositories_share_one_medium_issue(self):
+        def entry(name, archived, days=2000, deprecated=False):
+            return {
+                "package": name,
+                "ecosystem": "Go",
+                "version": "1",
+                "deprecated": deprecated,
+                "days_since_release": days,
+                "source_repo": f"o/{name}",
+                "archived": archived,
+            }
+
+        issues = maintenance_issues(
+            [
+                entry("errors", True),
+                entry("tools", True, deprecated=True),  # already reported as deprecated
+                entry("live", False),
+                entry("unknown", None),
+            ]
+        )
+        by_rule = {i.rule_id: i for i in issues}
+        archived = by_rule["archived-package"]
+        assert archived.severity == Severity.MEDIUM and archived.occurrences == 1
+        assert "errors (o/errors)" in archived.description and "tools" not in archived.description
+        # An archived package isn't also counted as merely stale.
+        assert by_rule["stale-package"].title.startswith("2 runtime dependencies")
 
     def test_policy_travels_in_the_collector_data(self):
         audit = {

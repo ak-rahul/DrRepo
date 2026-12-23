@@ -175,7 +175,7 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not integration' --strict-markers"
+addopts = "-m 'not integration and not docker' --strict-markers"
 timeout = 120
 filterwarnings = [
     # Upstream noise from third-party packages, not DrRepo code.
@@ -184,6 +184,7 @@ filterwarnings = [
 ]
 markers = [
     "integration: needs real credentials/network (run with `-m integration`)",
+    "docker: needs a Docker daemon and the scanner image (run with `-m docker`; CI's docker job)",
 ]
 
 [tool.coverage.run]

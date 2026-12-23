@@ -2,6 +2,7 @@
 
 from drrepo.config import Config
 from drrepo.recon.complexity import (
+    abstract_line,
     collect_complexity,
     find_duplicates,
     is_product_source,
@@ -87,3 +88,56 @@ def test_collect_skips_when_disabled_or_empty(make_repo):
     empty = collect_complexity(str(root), Config())
     assert empty.status.value == "ok" and empty.detail == "No product source code found"
     assert collect_complexity(str(root / "missing"), Config()).status.value == "skipped"
+
+
+AREA = """def area(width, height, cache, history):
+    result = width * height
+    if result < 0:
+        raise ValueError("negative area")
+    log.info("area %s for %s", result, width)
+    cache[width] = result
+    for item in history:
+        item.update(result, width)
+    return round(result, 2)
+"""
+
+
+def _renamed(text: str) -> str:
+    for old, new in (("width", "w"), ("height", "h"), ("result", "r"), ("history", "past")):
+        text = text.replace(old, new)
+    return text.replace('"negative area"', '"bad"')
+
+
+def test_abstract_line_keeps_structure_and_drops_names_and_literals():
+    assert abstract_line('total = price * 2 + "tax" if x else None') == (
+        "I = I * N + S if I else None",
+        11,
+    )
+
+
+def test_find_duplicates_finds_copies_with_renamed_identifiers():
+    files = {
+        "a.py": normalized_lines(AREA),
+        "b.py": normalized_lines(_renamed(AREA)),
+        "c.py": normalized_lines(AREA),  # an exact copy of a.py: counted there only
+    }
+    result = find_duplicates(files)
+    assert result["duplicated_lines"] == 18  # a.py and c.py
+    renamed = result["renamed"]
+    assert renamed["duplicated_lines"] == 9
+    assert [(b["file"], b["line"], b["end_line"]) for b in renamed["blocks"]] == [("b.py", 1, 9)]
+    assert renamed["blocks"][0]["also_in"]["file"] in {"a.py", "c.py"}
+
+
+def test_look_alike_lines_are_not_renamed_clones():
+    """Blocks of the same short line shape (an __init__ copying arguments, a table
+    of constants) share a structure by chance: too few tokens or distinct lines."""
+    init = "\n".join(f"self.f{i} = f{i}" for i in range(12))
+    table = "\n".join(f"LIMIT_{i} = {i * 10}  # bound {i}" for i in range(12))
+    files = {
+        "x.py": normalized_lines(init),
+        "y.py": normalized_lines(init.replace("f", "g")),
+        "t.py": normalized_lines(table),
+        "u.py": normalized_lines(table.replace("LIMIT", "CAP")),
+    }
+    assert find_duplicates(files)["renamed"] == {"duplicated_lines": 0, "blocks": []}

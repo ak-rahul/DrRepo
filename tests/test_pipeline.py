@@ -7,10 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from drrepo import cancellation
 from drrepo.agents.investigator import InvestigationResult
 from drrepo.agents.llm import LLMRuntime, TokenBudget
 from drrepo.config import Config
-from drrepo.errors import InvestigationError
+from drrepo.errors import InvestigationError, RunCancelled
 from drrepo.models import (
     Category,
     CategoryPlan,
@@ -27,6 +28,7 @@ from drrepo.models import (
 from drrepo.pipeline import (
     COLLECTORS,
     CollectorSpec,
+    ReconHandoff,
     RunContext,
     Workflow,
     check_order,
@@ -587,4 +589,94 @@ def test_a_progress_callback_can_cancel_a_run(collectors, stop_at):
 
     with pytest.raises(RunCancelled):
         Workflow().run(REPO, _ctx(SHALLOW, progress=progress))
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_set_cancel_event_stops_every_thread_of_the_run(collectors):
+    """Setting `ctx.cancel` reaches the collector threads: a collector waiting in a
+    cancellable sleep wakes at once, the run raises RunCancelled, and the clone is
+    still removed."""
+    ctx = _ctx(SHALLOW)
+    ctx.cancel = threading.Event()
+
+    def stop(_state, _ctx):
+        ctx.cancel.set()
+        return ok(name="stopper")
+
+    def waits(_state, _ctx):
+        cancellation.sleep(30)  # raises RunCancelled when the event is set
+        return ok(name="waiter")
+
+    specs = (CollectorSpec("stopper", stop), CollectorSpec("waiter", waits))
+    started = time.monotonic()
+    with pytest.raises(RunCancelled):
+        Workflow(collectors=specs).run(REPO, ctx)
+    assert time.monotonic() - started < 5
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_crashing_category_is_reported_unassessed_instead_of_failing_the_run(collectors):
+    workflow = Workflow()
+    analyst = workflow.analysts[Category.SECURITY]
+    with patch.object(analyst, "assess", side_effect=RuntimeError("analyst bug")):
+        report = workflow.run(REPO, _ctx(SHALLOW))
+    security = report["category_scores"]["security"]
+    assert security["assessed"] is False
+    assert "RuntimeError" in security["notes"][0]
+    assert report["category_scores"]["code_quality"]["assessed"] is True
+
+
+def test_a_crash_after_the_investigation_keeps_the_shallow_finding(collectors):
+    result = InvestigationResult(summary="deep", issues=[])
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", return_value=result),
+        patch(f"{P}.ground_issues", side_effect=RuntimeError("grounding bug")),
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        report = Workflow().run(REPO, _ctx())
+    security = report["category_scores"]["security"]
+    assert security["investigation_depth"] == "shallow"
+    assert "internal error (RuntimeError)" in security["notes"][-1]
+
+
+def test_a_kept_clone_and_recon_are_reused_by_the_next_run(collectors):
+    handoff = ReconHandoff()
+    first = _ctx(SHALLOW)
+    first.keep_recon = handoff
+    Workflow().run(REPO, first)
+    collectors["cloned"].cleanup.assert_not_called()  # kept for the next run
+    assert handoff.clone is collectors["cloned"]
+    assert collectors["calls"]["clone_repo"] == 1
+
+    second = _ctx(SHALLOW)
+    second.reuse_recon = handoff
+    report = Workflow().run(REPO, second)
+    assert collectors["calls"]["clone_repo"] == 1  # not cloned again
+    assert collectors["calls"]["collect_static_analysis"] == 1  # nor scanned again
+    assert report["category_scores"]["code_quality"]["issues"]  # the first pass's findings
+    collectors["cloned"].cleanup.assert_called_once()  # the taker removed it
+    handoff.release()  # nothing left to remove
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_kept_clone_nobody_takes_is_released(collectors):
+    handoff = ReconHandoff()
+    ctx = _ctx(SHALLOW)
+    ctx.keep_recon = handoff
+    Workflow().run(REPO, ctx)
+    handoff.release()
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_failed_run_keeps_nothing(collectors):
+    handoff = ReconHandoff()
+    ctx = _ctx(SHALLOW)
+    ctx.keep_recon = handoff
+    with (
+        patch(f"{P}.synthesize_report", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError),
+    ):
+        Workflow().run(REPO, ctx)
+    assert handoff.clone is None
     collectors["cloned"].cleanup.assert_called_once()

@@ -20,6 +20,7 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any, TypeVar
 
+from drrepo import cancellation
 from drrepo.errors import BudgetExhaustedError, CircuitOpenError
 from drrepo.log import logger
 
@@ -45,6 +46,12 @@ class CircuitBreaker:
                Success closes the circuit, failure re-opens it, and callers that
                arrive while the probe is in flight are rejected -- so a dead
                provider is never hit by a burst of parallel probes.
+
+    An error in `neutral` means the provider answered but the reply didn't parse
+    (the LLM breaker passes `ValueError`, which covers pydantic's ValidationError
+    and LangChain's OutputParserException): it neither counts as a failure nor
+    closes the circuit. A BaseException (a cancelled run, KeyboardInterrupt) never
+    counts.
     """
 
     def __init__(
@@ -53,6 +60,7 @@ class CircuitBreaker:
         timeout: float = 60,
         expected_exception: type[BaseException] = Exception,
         name: str = "circuit",
+        neutral: tuple[type[BaseException], ...] = (),
     ):
         if failure_threshold < 1:
             raise ValueError("failure_threshold must be >= 1")
@@ -60,6 +68,7 @@ class CircuitBreaker:
         self.timeout = timeout
         self.expected_exception = expected_exception
         self.name = name
+        self.neutral = neutral
 
         self.failure_count = 0
         self.last_failure_time: float | None = None
@@ -77,13 +86,12 @@ class CircuitBreaker:
         is_probe = self._admit()
         try:
             result = func(*args, **kwargs)
-        except self.expected_exception:
-            self._on_failure(is_probe)
-            raise
-        except BaseException:
-            # Not a counted failure (e.g. KeyboardInterrupt), but a probe slot
-            # must never leak or the breaker would reject forever.
-            if is_probe:
+        except BaseException as error:
+            if isinstance(error, self.expected_exception) and not isinstance(error, self.neutral):
+                self._on_failure(is_probe)
+            elif is_probe:
+                # Not a counted failure, but a probe slot must never leak or the
+                # breaker would reject forever.
                 with self._lock:
                     self._probe_in_flight = False
             raise
@@ -189,7 +197,7 @@ def retry_with_backoff(
                         f"{error_brief(e)}. Retrying in {wait:.1f}s"
                     )
                     logger.info(f"{func.__name__}: raw error: {e!r}")
-                    time.sleep(wait)
+                    cancellation.sleep(wait)  # a cancelled run stops waiting at once
                 else:
                     if attempt > 0:
                         logger.info(f"{func.__name__} succeeded on attempt {attempt + 1}")

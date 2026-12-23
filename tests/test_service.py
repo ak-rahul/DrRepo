@@ -167,6 +167,9 @@ def test_compare_runs_both_commits_and_goes_deep_only_where_worse(tmp_path):
     assert not base_ctx.llm.available and not head_ctx.llm.available
     assert deep_ctx.config.enable_deep_investigation and deep_ctx.deep_allowed == {"security"}
     assert deep_ctx.llm.available and not deep_ctx.config.enable_llm_judgment
+    # The deep pass takes the head pass's clone and recon instead of scanning again.
+    assert head_ctx.keep_recon is not None and deep_ctx.reuse_recon is head_ctx.keep_recon
+    assert base_ctx.keep_recon is None and base_ctx.reuse_recon is None
     assert diff["category_deltas"]["security"]["delta"] == -25.0
     assert [i["title"] for i in diff["new_issues"]] == ["New"]
     assert diff["deep_categories"] == ["security"]
@@ -314,3 +317,26 @@ def test_service_import_leaves_langchain_and_pygithub_unloaded():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == ""
+
+
+def test_compare_releases_a_kept_clone_when_the_deep_pass_is_not_needed(tmp_path):
+    kept = []
+
+    def run(repo, ctx, description, ref):
+        if ctx.keep_recon is not None:
+            clone = MagicMock()
+            ctx.keep_recon.keep(clone, MagicMock(), [], {})
+            kept.append(clone)
+        return _scored(80)
+
+    workflow = MagicMock()
+    workflow.run.side_effect = run
+    service = AnalysisService(
+        Config(),
+        llm_client=MagicMock(),
+        workflow=workflow,
+        store=JsonFileStore(tmp_path / "h.json"),
+    )
+    service.compare("https://github.com/octo/demo", "main", deep=True)
+    assert len(kept) == 1
+    kept[0].cleanup.assert_called_once()  # nothing got worse: no deep pass took it

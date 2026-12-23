@@ -220,7 +220,8 @@ def license_issues(licenses: list[dict[str, Any]], repo_license_spdx: str | None
 
 
 def maintenance_issues(entries: list[dict[str, Any]]) -> list[Issue]:
-    """Deprecated runtime packages (one issue each) and long-unreleased ones (one issue).
+    """Deprecated runtime packages (one issue each), packages whose source repository
+    is archived (one issue), and long-unreleased ones (one issue).
 
     "No release in two years" is a signal, not proof: small, finished libraries
     can be stable for years. So stale packages share one low-severity issue.
@@ -252,11 +253,41 @@ def maintenance_issues(entries: list[dict[str, Any]]) -> list[Issue]:
                 rule_id="deprecated-package",
             )
         )
+    archived = sorted(
+        (e for e in entries if e.get("archived") is True and not e.get("deprecated")),
+        key=lambda e: str(e["package"]),
+    )
+    if archived:
+        listed = ", ".join(f"{e['package']} ({e['source_repo']})" for e in archived[:8])
+        issues.append(
+            Issue(
+                severity=Severity.MEDIUM,
+                category=Category.DEPENDENCIES,
+                title=(
+                    f"{len(archived)} runtime "
+                    + ("dependency's" if len(archived) == 1 else "dependencies'")
+                    + " source repository is archived"
+                ),
+                description=(
+                    f"Archived on GitHub (read-only, so no fixes will land): {listed}"
+                    + ("..." if len(archived) > 8 else "")
+                    + "."
+                ),
+                recommendation=(
+                    "Replace each package with a maintained alternative or fork, starting "
+                    "with the ones the code imports most."
+                ),
+                source="dependency-maintenance",
+                rule_id="archived-package",
+                occurrences=len(archived),
+            )
+        )
     stale = sorted(
         (
             e
             for e in entries
             if not e.get("deprecated")
+            and e.get("archived") is not True
             and isinstance(e.get("days_since_release"), int)
             and e["days_since_release"] > STALE_RELEASE_DAYS
         ),

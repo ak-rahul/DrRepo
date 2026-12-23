@@ -6,7 +6,10 @@ installs anything. Three lookups, each bounded and cached:
 2. OSV `vulns/{id}` -> summary, severity, fixed versions (capped);
 3. deps.dev version -> declared license and upstream deprecation (no batch
    endpoint, capped; one request serves both);
-4. deps.dev package -> the newest release date, for "no release in years".
+4. deps.dev package -> the newest release date, for "no release in years";
+5. GitHub GraphQL -> whether each runtime package's source repository (from
+   deps.dev's SOURCE_REPO link) is archived: one batched query, only with a
+   GitHub token (deps.dev has no archived flag).
 
 `data` schema (status OK):
     packages_checked: int, dev_packages: int, unpinned: [name], manifests: [path],
@@ -17,7 +20,8 @@ installs anything. Three lookups, each bounded and cached:
                        aliases, fixed_versions, imported_in}],
     licenses: [{package, ecosystem, version, license}]
     maintenance: [{package, ecosystem, version, deprecated, deprecated_reason,
-                   last_release, days_since_release, latest_version}]   (runtime only)
+                   last_release, days_since_release, latest_version,
+                   source_repo: "owner/name" | None, archived: bool | None}]   (runtime only)
 
 `days_since_release` is computed at collection time, so the analyst stays a
 pure function of this data.
@@ -38,6 +42,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -45,6 +50,7 @@ from urllib.parse import quote
 
 import httpx
 
+from drrepo import cancellation
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
@@ -65,12 +71,19 @@ _OSV_BATCH_SIZE = 500  # API limit is 1000 queries per request
 MAX_VULN_DETAIL_LOOKUPS = 40
 MAX_LICENSE_LOOKUPS = 30
 MAX_MAINTENANCE_LOOKUPS = 30
+GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
+# Repositories one GraphQL request asks about (each is one aliased field).
+_ARCHIVED_BATCH_SIZE = 50
+# A GitHub repository as deps.dev names it: github.com/owner/name.
+_GITHUB_PROJECT = re.compile(
+    r"^github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})\Z"
+)
 
 
 # --------------------------------------------------------------- cache ---
 
 _MISSING = object()
-CACHE_FILE_VERSION = 1
+CACHE_FILE_VERSION = 2  # 2: version answers carry source_repo; archived answers
 MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
 
 
@@ -93,6 +106,10 @@ _KINDS: dict[str, tuple[Any, Any]] = {
     "vuln": (lambda k: isinstance(k, str), lambda v: isinstance(v, dict)),
     "version": (lambda k: _is_str_tuple(k, 3), _optional_dict),
     "package": (lambda k: _is_str_tuple(k, 2), _optional_dict),
+    "archived": (
+        lambda k: isinstance(k, str) and _GITHUB_PROJECT.match(f"github.com/{k}") is not None,
+        lambda v: isinstance(v, bool),
+    ),
 }
 
 
@@ -169,6 +186,8 @@ class DependencyLookupCache:
         # deps.dev answers; None records "not covered" (a 404) so it isn't repeated.
         self._version = _Entries(ttl_seconds, max_entries)
         self._package = _Entries(ttl_seconds, max_entries)
+        # GitHub: whether "owner/name" is archived.
+        self._archived = _Entries(ttl_seconds, max_entries)
         self._lock = threading.Lock()
         self._writes = 0  # answers stored since the cache was created or last saved
 
@@ -178,6 +197,7 @@ class DependencyLookupCache:
             "vuln": self._vuln,
             "version": self._version,
             "package": self._package,
+            "archived": self._archived,
         }
 
     @property
@@ -268,6 +288,17 @@ class DependencyLookupCache:
             self._package.set(key, meta)
             self._writes += 1
 
+    def get_archived(self, repo: str) -> bool | None:
+        """Whether GitHub repository `repo` ("owner/name") is archived, or None on a miss."""
+        with self._lock:
+            value = self._archived.get(repo)
+            return None if value is _MISSING else bool(value)
+
+    def set_archived(self, repo: str, archived: bool) -> None:
+        with self._lock:
+            self._archived.set(repo, archived)
+            self._writes += 1
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -297,6 +328,7 @@ def query_osv_ids(
     for start in range(0, len(to_query), _OSV_BATCH_SIZE):
         chunk = to_query[start : start + _OSV_BATCH_SIZE]
         queries = [{"package": {"name": n, "ecosystem": e}, "version": v} for e, n, v in chunk]
+        cancellation.check()  # a cancelled run stops between lookups
         resp = client.post(OSV_BATCH_URL, json={"queries": queries})
         resp.raise_for_status()
         results = resp.json().get("results", [])
@@ -346,6 +378,7 @@ def fetch_vuln_record(
     if cached is not None:
         return cached
     try:
+        cancellation.check()  # a cancelled run stops between lookups
         resp = client.get(OSV_VULN_URL.format(id=quote(vuln_id, safe="")))
         if resp.status_code != 200:
             return None
@@ -392,6 +425,7 @@ def _deps_dev_get(client: httpx.Client, url: str, what: str) -> tuple[dict[str, 
     """`(body, definite)`: definite is False for a failure worth retrying later
     (network error, rate limit, 5xx), so the cache doesn't keep it."""
     try:
+        cancellation.check()  # a cancelled run stops between lookups
         resp = client.get(url)
         if resp.status_code == 200:
             body = resp.json()
@@ -405,11 +439,83 @@ def _deps_dev_get(client: httpx.Client, url: str, what: str) -> tuple[dict[str, 
     return None, False
 
 
+def source_repository(body: dict[str, Any]) -> str | None:
+    """The GitHub repository ("owner/name") deps.dev links a version to, if any."""
+    for project in body.get("relatedProjects") or []:
+        if not isinstance(project, dict) or project.get("relationType") != "SOURCE_REPO":
+            continue
+        key = str((project.get("projectKey") or {}).get("id") or "").removesuffix(".git")
+        if match := _GITHUB_PROJECT.match(key):
+            return f"{match.group(1)}/{match.group(2)}"
+    return None
+
+
+def query_archived(
+    repos: list[str],
+    token: str,
+    *,
+    timeout: float,
+    cache: DependencyLookupCache | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, bool]:
+    """Whether each GitHub repository ("owner/name") is archived, from batched
+    GraphQL queries (50 repositories a request). Needs a token: without one, or
+    when a request fails, the unanswered repositories are left out (unknown, not
+    "not archived"). A repository GitHub doesn't know is left out too."""
+    answers: dict[str, bool] = {}
+    missing = []
+    for repo in dict.fromkeys(repos):
+        cached = cache.get_archived(repo) if cache else None
+        if cached is None:
+            missing.append(repo)
+        else:
+            answers[repo] = cached
+    if not missing or not token:
+        return answers
+    owned = client is None
+    client = client or httpx.Client(timeout=timeout, headers={"User-Agent": "drrepo"})
+    try:
+        for start in range(0, len(missing), _ARCHIVED_BATCH_SIZE):
+            batch = missing[start : start + _ARCHIVED_BATCH_SIZE]
+            # Names come from _GITHUB_PROJECT (no quotes or backslashes), and are
+            # sent as JSON strings inside the query all the same.
+            fields = " ".join(
+                f"r{i}: repository(owner: {json.dumps(r.split('/')[0])}, "
+                f"name: {json.dumps(r.split('/')[1])}) {{ isArchived }}"
+                for i, r in enumerate(batch)
+            )
+            cancellation.check()
+            try:
+                resp = client.post(
+                    GITHUB_GRAPHQL_URL,
+                    json={"query": f"query {{ {fields} }}"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                body = resp.json() if resp.status_code == 200 else None
+            except (httpx.HTTPError, ValueError) as e:
+                logger.warning(f"GitHub archived-repository lookup failed: {e}")
+                break
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, dict):
+                logger.warning(f"GitHub archived-repository lookup failed: HTTP {resp.status_code}")
+                break
+            for i, repo in enumerate(batch):
+                entry = data.get(f"r{i}")
+                if isinstance(entry, dict) and isinstance(entry.get("isArchived"), bool):
+                    answers[repo] = entry["isArchived"]
+                    if cache:
+                        cache.set_archived(repo, entry["isArchived"])
+    finally:
+        if owned:
+            client.close()
+    return answers
+
+
 def version_metadata(
     client: httpx.Client, pkg: Package, cache: DependencyLookupCache | None = None
 ) -> dict[str, Any] | None:
-    """deps.dev facts about one exact version: `{license, deprecated, deprecated_reason}`,
-    or None when deps.dev doesn't cover the ecosystem or the lookup failed."""
+    """deps.dev facts about one exact version: `{license, deprecated, deprecated_reason,
+    source_repo}`, or None when deps.dev doesn't cover the ecosystem or the lookup failed."""
     ecosystem, name, version = pkg
     hit, meta = cache.get_version_meta(pkg) if cache else (False, None)
     if hit:
@@ -430,6 +536,7 @@ def version_metadata(
             "license": licenses[0] if licenses else None,
             "deprecated": bool(body.get("isDeprecated")),
             "deprecated_reason": one_line(body.get("deprecatedReason"), 300),
+            "source_repo": source_repository(body),
         }
     if cache and definite:
         cache.set_version_meta(pkg, meta)
@@ -498,8 +605,11 @@ def query_maintenance(
     packages: list[Package],
     cache: DependencyLookupCache | None = None,
     now: datetime | None = None,
+    archived: Callable[[list[str]], dict[str, bool]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Upstream deprecation and the newest release per package (deps.dev ecosystems only)."""
+    """Upstream deprecation, the newest release and (with `archived`, given the
+    source repositories) whether the source repository is archived, per package
+    (deps.dev ecosystems only)."""
     now = now or datetime.now(UTC)
     results: list[dict[str, Any]] = []
     covered = [p for p in packages if p[0] in _DEPS_DEV_SYSTEM][:MAX_MAINTENANCE_LOOKUPS]
@@ -519,8 +629,16 @@ def query_maintenance(
                 "last_release": last_release,
                 "days_since_release": _days_since(last_release, now),
                 "latest_version": (package_meta or {}).get("latest_version"),
+                "source_repo": (version_meta or {}).get("source_repo"),
+                "archived": None,
             }
         )
+    repos = [str(r["source_repo"]) for r in results if r["source_repo"]]
+    if archived is not None and repos:
+        answers = archived(repos)
+        for r in results:
+            if r["source_repo"] in answers:
+                r["archived"] = answers[r["source_repo"]]
     return results
 
 
@@ -679,7 +797,18 @@ def collect_dependency_audit(
         if config.enable_maintenance_audit:
             try:
                 # Shares the license pass's version lookups through the cache.
-                maintenance = query_maintenance(client, runtime, lookup_cache)
+                maintenance = query_maintenance(
+                    client,
+                    runtime,
+                    lookup_cache,
+                    archived=lambda repos: query_archived(
+                        repos,
+                        config.github_token,
+                        timeout=config.collector_timeout_seconds,
+                        cache=lookup_cache,
+                        client=http_client,
+                    ),
+                )
             except Exception as e:
                 logger.warning(f"deps.dev maintenance audit failed: {e}")
                 degraded.append(f"maintenance audit failed ({type(e).__name__})")

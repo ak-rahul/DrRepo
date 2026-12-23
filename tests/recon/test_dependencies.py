@@ -11,9 +11,11 @@ from drrepo.recon.dependencies import (
     build_vulnerabilities,
     collect_dependency_audit,
     import_evidence,
+    query_archived,
     query_licenses,
     query_maintenance,
     query_osv_ids,
+    source_repository,
 )
 from tests.conftest import mock_http
 
@@ -340,7 +342,7 @@ class TestCache:
         path.write_text(
             json.dumps(
                 {
-                    "format": 1,
+                    "format": 2,
                     "osv": [
                         [["PyPI", "old", "1"], now - 7200, ["GHSA-old"]],  # past the TTL
                         [["PyPI", "future", "1"], now + 60, []],  # stamped in the future
@@ -425,6 +427,8 @@ def test_query_maintenance_reads_deprecation_and_the_newest_release():
         "last_release": "2018-04-09T01:10:45Z",
         "days_since_release": 3154,
         "latest_version": "1.3.0",
+        "source_repo": None,
+        "archived": None,
     }
     # The license pass's version lookup is reused; failed lookups aren't repeated.
     assert requests_seen.count("/v3/systems/npm/packages/left-pad/versions/1.3.0") == 1
@@ -444,3 +448,61 @@ def test_collect_reports_maintenance_for_runtime_packages_only(make_repo):
     assert [m["package"] for m in data["maintenance"]] == ["left-pad"]
     off = Config(enable_maintenance_audit=False)
     assert collect_dependency_audit(str(root), off, http_client=client).data["maintenance"] == []
+
+
+def test_a_version_names_its_github_source_repository():
+    def related(project_id, relation="SOURCE_REPO"):
+        return {"relatedProjects": [{"projectKey": {"id": project_id}, "relationType": relation}]}
+
+    assert source_repository(related("github.com/psf/requests")) == "psf/requests"
+    assert source_repository(related("github.com/psf/requests.git")) == "psf/requests"
+    assert source_repository(related("github.com/psf/requests", "ISSUE_TRACKER")) is None
+    assert source_repository(related("gitlab.com/a/b")) is None
+    assert source_repository(related('github.com/a/b") { x }')) is None  # never a query
+    assert source_repository({}) is None
+
+
+def test_archived_repositories_come_from_one_batched_query_and_are_cached():
+    seen = []
+
+    def graphql(request):
+        seen.append(json.loads(request.content)["query"])
+        assert request.headers["authorization"] == "Bearer tok"
+        return httpx.Response(
+            200,
+            json={"data": {"r0": {"isArchived": True}, "r1": {"isArchived": False}, "r2": None}},
+        )
+
+    client = mock_http({"POST graphql": graphql})
+    cache = DependencyLookupCache()
+    repos = ["pkg/errors", "psf/requests", "gone/missing", "pkg/errors"]
+    answers = query_archived(repos, "tok", timeout=5, cache=cache, client=client)
+    assert answers == {"pkg/errors": True, "psf/requests": False}  # unknown: left out
+    assert len(seen) == 1 and 'owner: "pkg", name: "errors"' in seen[0]
+    assert query_archived(repos[:2], "tok", timeout=5, cache=cache, client=client) == answers
+    assert len(seen) == 1  # answered from the cache
+    # No token: nothing is asked, and nothing is claimed.
+    assert query_archived(["a/b"], "", timeout=5, client=client) == {}
+    failing = mock_http({"POST graphql": httpx.Response(401, json={"message": "Bad credentials"})})
+    assert query_archived(["a/b"], "tok", timeout=5, client=failing) == {}
+
+
+def test_maintenance_marks_packages_whose_source_repository_is_archived():
+    version = {
+        "licenses": ["MIT"],
+        "relatedProjects": [
+            {"projectKey": {"id": "github.com/pkg/errors"}, "relationType": "SOURCE_REPO"}
+        ],
+    }
+    client = mock_http({"GET versions/0.9.1": version, "GET packages/github.com": {"versions": []}})
+    asked = []
+
+    def archived(repos):
+        asked.append(repos)
+        return {"pkg/errors": True}
+
+    [entry] = query_maintenance(
+        client, [("Go", "github.com/pkg/errors", "0.9.1")], now=NOW, archived=archived
+    )
+    assert asked == [["pkg/errors"]]
+    assert entry["source_repo"] == "pkg/errors" and entry["archived"] is True

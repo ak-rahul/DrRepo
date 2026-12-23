@@ -87,9 +87,9 @@ These decisions shape the trade-offs everywhere else. Each says when it is worth
 | tree-sitter for the symbol index | Native grammar wheels to audit and pin; Python uses `ast` (exact) and other languages conservative line patterns. | Evals show the line patterns missing definitions that matter. |
 
 **Known gaps** (deliberately left, each small on its own):
-- Duplicate detection compares normalized lines, so a copy with renamed identifiers isn't found (no token-based clone detection).
-- deps.dev has no archived-repository flag, so an archived upstream package isn't detected; that needs a GitHub API call per package.
-- `diff --deep` clones and scans the head commit again instead of reusing its first pass (the base and head passes run side by side, and the deep pass is pinned to the commit the first one saw).
+- Duplicate detection finds exact copies and copies with renamed identifiers or literals, not reordered ones.
+- Archived upstream packages are detected only with a GitHub token (one batched GraphQL query); without one, `archived` stays unknown.
+- A cancelled run stops a network lookup that is already in flight (PyGithub, OSV, deps.dev) only when it returns, usually within two seconds.
 - There is no Postgres store. The OSV/deps.dev lookup cache is shared in memory within a process and kept in `reports/dependency_cache.json` between processes (last writer wins: two processes saving at once can drop each other's new answers, which only costs a lookup).
 - Clones go to the ordinary temporary directory, not a size-limited filesystem; `prlimit`'s file-size cap bounds single files only.
 - Collectors run on threads, so the pure-Python scans (injection, secrets, layout, docs, complexity) share one core; on fastapi recon takes about 40 s, against about 20 s for the same scans run one at a time. Processes would need picklable collectors and a second start-up per run.
@@ -142,7 +142,11 @@ The `Analyst` contract (`analysts/base.py`):
 - `rescore(assessment, new_issues)` applies the investigator's new issues on top of the deterministic score, lowering it by at most `MAX_AGENT_PENALTY` (25) points, and says whether that bound applied.
 - `unassessed(reason)` is used when inputs are missing. The category is then excluded from the overall score instead of counting as a fake 50.
 
-`analyze_category` calls `assess` once, then `narrate`. If the plan says deep, it builds the tools for `analyst.tool_families` and calls `investigate(...)`, passing the known issues so the agent doesn't repeat them. It merges the agent's new issues and rescores. If an `InvestigationError` is raised, it returns the shallow finding plus a note. Recon findings are never discarded.
+`analyze_category` calls `assess` once, then `narrate`. If the plan says deep, it builds the tools for `analyst.tool_families` and calls `investigate(...)`, passing the known issues so the agent doesn't repeat them. It merges the agent's new issues and rescores. If an `InvestigationError` is raised, it returns the shallow finding plus a note; any other exception in the deep path (a bug in a tool, grounding or the critic) does the same, with the error type in the note. A category whose own assessment crashes is reported as not assessed, so one analyst bug never costs the whole report. Recon findings are never discarded.
+
+**Cancellation** (`cancellation.py`). `AnalysisService.analyze(cancel=event)` makes the event the run's cancel signal; the pipeline starts its collector, category and investigation threads in a copy of the caller's context, so every thread sees it. Setting it kills a running scanner's process tree within a second (`limits.run_capped`), stops file walks at the next directory, stops dependency lookups between requests, wakes retry backoffs, and stops an investigation at its next model or tool call. The run raises `RunCancelled` (a BaseException: no `except Exception` swallows it, and the breaker never counts it), and `Workflow.run`'s `finally` still removes the clone. The terminal UI's esc sets it.
+
+**Diff reuse.** `compare(deep=True)` hands the head pass's clone and collector results to the deep pass (`pipeline.ReconHandoff`), so the same commit is cloned and scanned once; a clone nobody takes (nothing got worse) is removed when `compare` returns.
 
 **Investigator** (`agents/investigator.py`) is a ReAct loop on `langchain.agents.create_agent` (not the deprecated `langgraph.prebuilt.create_react_agent`). It has three bounds:
 
@@ -167,7 +171,7 @@ LLMRuntime.complete / structured / guarded
          client.invoke))           SDK retries disabled (max_retries=0)
 ```
 
-The breaker wraps the retry loop. Investigators follow the same layering per model call (`_model_retry_middleware`), so a tool error or a spent step budget never counts as a provider failure. In half-open state it lets exactly one probe through. Calls already in flight when it opens can each fail once; every later call, including the whole next run, short-circuits.
+The breaker wraps the retry loop. Investigators follow the same layering per model call (`_model_retry_middleware`), so a tool error or a spent step budget never counts as a provider failure. Neither does a reply that didn't parse (`ValueError`, which covers pydantic and LangChain parser errors: the provider answered) nor a stopped call (a timed-out or cancelled investigation raises a BaseException), so a few slow investigations can't open the circuit for the rest of the run. In half-open state it lets exactly one probe through. Calls already in flight when it opens can each fail once; every later call, including the whole next run, short-circuits.
 
 ## Security model
 

@@ -136,6 +136,36 @@ def complexity_issues(data: dict[str, Any]) -> list[Issue]:
                 locations=[Location(b["file"], b["line"]) for b in blocks[:_SAMPLES]],
             )
         )
+
+    # Copies with renamed identifiers: never above low, since a shared shape is
+    # weaker evidence than identical text.
+    renamed = duplication.get("renamed") or {}
+    renamed_lines = int(renamed.get("duplicated_lines") or 0)
+    total = int(duplication.get("lines") or 0)
+    if total and renamed_lines >= MIN_DUPLICATED_LINES and renamed_lines / total >= DUPLICATION_LOW:
+        renamed_blocks: list[dict[str, Any]] = renamed.get("blocks") or []
+        examples = "; ".join(
+            f"{b['file']}:{b['line']}-{b['end_line']} like {b['also_in']['file']}:{b['also_in']['line']}"
+            for b in renamed_blocks[:_SAMPLES]
+        )
+        issues.append(
+            Issue(
+                severity=Severity.LOW,
+                category=Category.CODE_QUALITY,
+                title=(
+                    f"{renamed_lines / total:.0%} of code lines repeat other code with renamed "
+                    f"identifiers ({renamed_lines:,} lines)"
+                ),
+                description=(
+                    f"Blocks of {thresholds.get('window', 8)} or more code lines with the same "
+                    f"structure as code elsewhere, differing only in names and literals. Largest: {examples}."
+                ),
+                recommendation="Turn each repeated shape into one function that takes the differing names or values as parameters.",
+                source="duplication",
+                rule_id="renamed-duplicate",
+                locations=[Location(b["file"], b["line"]) for b in renamed_blocks[:_SAMPLES]],
+            )
+        )
     return issues
 
 
