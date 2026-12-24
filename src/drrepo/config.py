@@ -103,6 +103,12 @@ def _load_defaults() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 _DEFAULTS, _PROVIDER_DEFAULTS = _load_defaults()
 
 
+def local_env_file(env_file: str | Path) -> Path:
+    """The `.env.local` beside `env_file`: loaded first, so its values win."""
+    path = Path(env_file)
+    return path.with_name(path.name + ".local")
+
+
 def _default(name: str) -> Any:
     try:
         return _DEFAULTS[name]
@@ -345,8 +351,7 @@ class Config:
         if env_file:
             # `.env.local` (machine-specific secrets, never committed) wins over `.env`;
             # real environment variables win over both (load_dotenv never overrides).
-            local = Path(env_file).with_name(Path(env_file).name + ".local")
-            for path in (local, Path(env_file)):
+            for path in (local_env_file(env_file), Path(env_file)):
                 if path.is_file():
                     files.append((str(path), set(dotenv_values(path))))
                     load_dotenv(path)

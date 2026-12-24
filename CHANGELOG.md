@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - `MODEL_PROVIDER=openrouter` with its own `OPENROUTER_API_KEY`: one key for hundreds of models (`MODEL_NAME=vendor/model`, default `openai/gpt-oss-120b`). Structured outputs default to function calling. `drrepo health` checks the key at OpenRouter's `/key` endpoint, since its model listing needs none. Before, OpenRouter worked only as `MODEL_PROVIDER=openai` with `OPENAI_BASE_URL`, sharing the OpenAI key.
 - The secret scanner names OpenRouter keys (`sk-or-v1-…`), which it reported as OpenAI keys.
+- `drrepo keys set <provider>` saves an API key (groq, openai, anthropic, openrouter, github) to the `.env.local` beside `--env-file`. The key is typed at a hidden prompt or piped on stdin, so it stays out of shell history. It is then checked with the provider's model listing, which spends no tokens. `--default` also sets `MODEL_PROVIDER`. Input with whitespace, quotes or line breaks is refused, so a paste can't add a second setting. The command warns when an environment variable would override the file, or when git would commit it. `drrepo keys list` shows which keys are set (masked) and where they come from; `drrepo keys unset` removes one.
 
 ### Security
 - A key in the analyzed repository with a zero-width character, bidi mark, control character or ANSI escape inside it reached the LLM provider whole: `fence` redacted secrets before sanitizing, so the hidden character broke the pattern match and sanitizing then removed it. Redaction now runs on the sanitized text.

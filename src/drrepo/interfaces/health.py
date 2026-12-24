@@ -140,10 +140,15 @@ def check_osv(client: httpx.Client) -> ComponentHealth:
     return _timed("osv_api", probe)
 
 
+def new_client() -> httpx.Client:
+    """The HTTP client the checks use when none is given."""
+    return httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": "drrepo-health"})
+
+
 def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, Any]:
     """Run every check; `status` is "healthy" only if all components are up."""
     own_client = client is None
-    http = client or httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": "drrepo-health"})
+    http = client or new_client()
     try:
         components = [check_llm(config, http), check_github(config, http), check_osv(http)]
     finally:

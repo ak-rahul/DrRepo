@@ -12,6 +12,8 @@
     drrepo baseline    <url> [-o .drrepo.toml]         accept current findings as suppressions
     drrepo history     <repo>                 recorded scores of a repository
     drrepo config                             every setting, its value and where it came from
+    drrepo keys set <provider> [--default]    save an API key to .env.local (hidden input)
+    drrepo keys list | unset <provider>       which keys are set and where; remove one
 
 `drrepo <url>` is shorthand for `drrepo audit <url>`; `analyze` is an alias of `audit`.
 A repository is a URL or `owner/repo`.
@@ -66,6 +68,7 @@ SUBCOMMANDS = {
     "label",
     "history",
     "config",
+    "keys",
 }
 
 
@@ -542,6 +545,111 @@ def cmd_config(args: argparse.Namespace) -> int:
     for row in rows:
         print(f"{row['setting']:<{width}}  {row['value']!s:<30}  {row['source']}")
     return EXIT_OK
+
+
+def _read_secret(prompt: str) -> str:
+    """A key typed with hidden input, or one line piped in (from a password manager)."""
+    if sys.stdin.isatty():
+        import getpass
+
+        return getpass.getpass(prompt)
+    return sys.stdin.readline()
+
+
+def _git_would_commit(path: Path) -> bool:
+    """True if `path` is in a git work tree and not ignored. A safe answer (False)
+    when git is missing, slow or the folder isn't a repository."""
+    git = shutil.which("git")
+    if git is None:
+        return False
+    try:
+        result = subprocess.run(
+            [git, "-c", "core.fsmonitor=false", "check-ignore", "-q", path.name],
+            cwd=path.parent,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 1  # 0 ignored, 128 not a repository
+
+
+def _check_saved_key(config: Config, target: str) -> tuple[bool, str]:
+    """(usable, one-line status) for `target`'s key in `config`, spending no tokens."""
+    from drrepo.interfaces.health import check_github, check_llm, new_client
+
+    with new_client() as http:
+        if target == "github":
+            result = check_github(config, http)
+        else:
+            result = check_llm(dataclasses.replace(config, model_provider=target), http)
+    return result.healthy, result.status + (f" ({result.detail})" if result.detail else "")
+
+
+def cmd_keys(args: argparse.Namespace) -> int:
+    """`drrepo keys set|list|unset`: API keys in the `.env.local` beside --env-file."""
+    from drrepo.config import local_env_file
+    from drrepo.interfaces import keys
+
+    if not args.env_file:
+        print("error: drrepo keys needs an --env-file (keys go to its .env.local)", file=sys.stderr)
+        return EXIT_USAGE
+    local = local_env_file(args.env_file)
+    config, sources = Config.from_env_with_sources(args.env_file)
+
+    if args.keys_command == "list":
+        print(f"provider: {config.model_provider}  (keys file: {local})")
+        for target, field_name in keys.KEY_TARGETS.items():
+            value = getattr(config, field_name)
+            shown = keys.mask(value) if value else "not set"
+            name = "/".join(keys.variables(target))
+            print(f"  {target:<11} {name:<22} {shown:<16} {sources[field_name]}")
+        return EXIT_OK
+
+    target, field_name = args.target, keys.KEY_TARGETS[args.target]
+    if args.keys_command == "unset":
+        removed = keys.remove_key(local, target)
+        print(f"removed {', '.join(removed)} from {local}" if removed else f"not in {local}")
+        if elsewhere := set(keys.variables(target)) & keys.file_keys(Path(args.env_file)):
+            print(
+                f"warning: still set in {args.env_file}: {', '.join(sorted(elsewhere))}",
+                file=sys.stderr,
+            )
+        if sources[field_name] == "environment":
+            print("warning: still set as an environment variable, which wins", file=sys.stderr)
+        return EXIT_OK
+
+    try:
+        key, warning = keys.validate_key(target, _read_secret(f"{keys.variable(target)}: "))
+    except keys.InvalidKeyError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if warning:
+        print(f"warning: {warning}", file=sys.stderr)
+    name = keys.write_key(local, target, key)
+    print(f"{name} saved to {local} ({keys.mask(key)})")
+    if args.default and target != "github":
+        keys.set_value(local, "MODEL_PROVIDER", target)
+        print(f"MODEL_PROVIDER={target} saved to {local}")
+        if sources["model_provider"] == "environment":
+            print(
+                "warning: MODEL_PROVIDER is also an environment variable, which wins",
+                file=sys.stderr,
+            )
+    if sources[field_name] == "environment":
+        print(
+            f"warning: {name} is also set as an environment variable, which wins over the file",
+            file=sys.stderr,
+        )
+    if _git_would_commit(local):
+        print(f"warning: git does not ignore {local}: add it to .gitignore", file=sys.stderr)
+    if args.no_check:
+        return EXIT_OK
+    saved: dict[str, Any] = {field_name: key}
+    usable, status = _check_saved_key(dataclasses.replace(config, **saved), target)
+    print(f"check: {status}")
+    return EXIT_OK if usable else EXIT_ERROR
 
 
 _INSTALL_HINT = {"semgrep": "; install with `uv tool install semgrep` (Linux/macOS)"}
@@ -1094,6 +1202,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_config)
+
+    from drrepo.interfaces.keys import KEY_TARGETS
+
+    p = sub.add_parser("keys", help="save, list or remove API keys in .env.local")
+    keys_sub = p.add_subparsers(dest="keys_command", required=True)
+    k = keys_sub.add_parser(
+        "set",
+        parents=[common],
+        help="save a key (typed hidden, or piped on stdin) and check it",
+    )
+    k.add_argument("target", choices=list(KEY_TARGETS))
+    k.add_argument("--default", action="store_true", help="also make it MODEL_PROVIDER")
+    k.add_argument("--no-check", action="store_true", help="don't test the key with the provider")
+    k = keys_sub.add_parser("unset", parents=[common], help="remove a key from .env.local")
+    k.add_argument("target", choices=list(KEY_TARGETS))
+    keys_sub.add_parser("list", parents=[common], help="which keys are set, and where")
+    p.set_defaults(func=cmd_keys)
     return parser
 
 

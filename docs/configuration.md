@@ -27,6 +27,8 @@ The tables below list each variable with its default. Invalid values (`ENABLE_SE
 
 All roles share one circuit breaker and one per-run token budget, so routing roles to different models can't hide an outage or double the spend. `drrepo health` checks that the provider offers every configured model. Optional providers are installed as extras: `uv sync --extra anthropic` or `uv sync --extra ollama` (`pip install "drrepo[anthropic]"` from a wheel).
 
+Set a key with `drrepo keys set <provider>`: hidden input, saved to `.env.local`, checked without spending tokens (see [usage](usage.md#cli)).
+
 If the provider's key is missing, DrRepo runs without an LLM: findings and scores are produced as usual, summaries come from templates, and the plan is all-shallow.
 
 ## GitHub

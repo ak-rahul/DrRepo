@@ -5,7 +5,8 @@
 ```bash
 uv run poe install             # `drrepo` on PATH, running this checkout at uv.lock's versions
 uv tool install semgrep        # optional: the semgrep scanner, in its own isolated environment
-cp .env.example .env           # set GROQ_API_KEY; GH_TOKEN recommended (other settings: src/drrepo/defaults.toml)
+cp .env.example .env           # optional settings (src/drrepo/defaults.toml lists them all)
+drrepo keys set groq           # paste the key at the hidden prompt; also openai, anthropic, openrouter, github
 drrepo doctor                  # verifies git, scanners, config, connectivity
 ```
 
@@ -79,7 +80,12 @@ uv run drrepo health [--json]                       # LLM provider / GitHub / OS
 uv run drrepo doctor [--offline]                    # local diagnostics: scanners where runs use them, store, connectivity
 uv run drrepo history owner/repo [--json]           # recorded scores, overall and per category
 uv run drrepo config [--json]                       # every setting, its value and where it came from (secrets masked)
+uv run drrepo keys set <provider> [--default]       # save a key to .env.local (hidden prompt), then check it
+uv run drrepo keys list                             # which keys are set (masked) and where
+uv run drrepo keys unset <provider>                 # remove a key from .env.local
 ```
+
+**API keys.** `drrepo keys set openrouter` asks for the key with hidden input, so it never reaches your shell history. It saves the key to the `.env.local` beside `--env-file` (default `./.env.local`, which git ignores here) and checks it with the provider's model listing, which spends no tokens. A failed check exits 1, but the key stays saved. `--default` also sets `MODEL_PROVIDER`, `--no-check` skips the check, and a key piped on stdin is read instead of the prompt (`pass show openrouter | drrepo keys set openrouter`). Input with spaces, quotes or line breaks is refused, so a paste can't slip a second setting into the file. A key that doesn't start the way that provider's keys do gets a warning, but is saved anyway. You also get a warning if a real environment variable of the same name would win over the file, or if git would commit the file. The key is stored in plain text: anything running as your user can read it. Output shows only its first and last four characters.
 
 `doctor` creates nothing: it reports whether `reports/` and `logs/` exist or can be created. With `SCANNER_ISOLATION=container` it checks the container runtime and image and runs `ruff --version` in an offline container. `health-api`, the old name of `serve`, still works and prints a deprecation warning.
 
