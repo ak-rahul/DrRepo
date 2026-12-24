@@ -8,8 +8,8 @@ The tables below list each variable with its default. Invalid values (`ENABLE_SE
 
 | Variable | Default | Notes |
 |---|---|---|
-| `MODEL_PROVIDER` | `groq` | `groq`, `openai`, `anthropic` (extra `anthropic`), or `ollama` (extra `ollama`, local models: code never leaves the machine) |
-| `MODEL_NAME` | provider default | groq `openai/gpt-oss-120b` (Groq retired `llama-3.3-70b-versatile`), openai `gpt-4o-mini`, anthropic `claude-sonnet-5-5`, ollama `llama3.1`. Must support tool calling for deep mode |
+| `MODEL_PROVIDER` | `groq` | `groq`, `openai`, `anthropic` (extra `anthropic`), `openrouter` (one key, hundreds of models), or `ollama` (extra `ollama`, local models: code never leaves the machine) |
+| `MODEL_NAME` | provider default | groq `openai/gpt-oss-120b` (Groq retired `llama-3.3-70b-versatile`), openai `gpt-4o-mini`, anthropic `claude-sonnet-5-5`, openrouter `openai/gpt-oss-120b` (OpenRouter ids are `vendor/model`), ollama `llama3.1`. Must support tool calling for deep mode |
 | `MODEL_NAME_PLANNER` | `MODEL_NAME` | model for the Lead Investigator and the documentation rubric (structured output) |
 | `MODEL_NAME_NARRATIVE` | `MODEL_NAME` | model for the short category summaries (a small, cheap model is fine) |
 | `MODEL_NAME_INVESTIGATION` | `MODEL_NAME` | model for deep tool-calling investigations (pick your most reliable tool-user) |
@@ -17,9 +17,10 @@ The tables below list each variable with its default. Invalid values (`ENABLE_SE
 | `GROQ_API_KEY` | — | required when the provider is `groq` |
 | `OPENAI_API_KEY` | — | required when the provider is `openai` |
 | `ANTHROPIC_API_KEY` | — | required when the provider is `anthropic` |
+| `OPENROUTER_API_KEY` | — | required when the provider is `openrouter` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server for the `ollama` provider (no key) |
 | `OPENAI_BASE_URL` | empty | any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek, NVIDIA, vLLM…) with `MODEL_PROVIDER=openai`; needs `OPENAI_API_KEY` and `MODEL_NAME` |
-| `STRUCTURED_OUTPUT_METHOD` | empty | how structured outputs are requested: `function_calling`, `json_schema` or `json_mode`. Empty is the provider's default, or `function_calling` when `OPENAI_BASE_URL` is set (compatible servers support it more widely) |
+| `STRUCTURED_OUTPUT_METHOD` | empty | how structured outputs are requested: `function_calling`, `json_schema` or `json_mode`. Empty is the provider's default, or `function_calling` with `openrouter` or when `OPENAI_BASE_URL` is set (compatible servers support it more widely) |
 | `TEMPERATURE` | `0.3` | |
 | `MAX_TOKENS` | `2000` | max completion tokens per call |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `60` | per HTTP request to the provider |
@@ -116,4 +117,5 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 - **Free-tier Groq** (8,000 tokens per minute per model) is the default: `[providers.groq]` sets `LLM_MAX_PARALLEL_INVESTIGATIONS=1`, `INVESTIGATION_CONTEXT_TOKENS=7000`, `INVESTIGATOR_TIMEOUT_SECONDS=240` and `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION=30000`. Investigations then run one at a time, each request fits the per-minute limit, and rate-limit waits (the provider's `retry-after`) fit in the time budget. At about 5,000 tokens a request, only one or two model calls fit in a minute, so an investigation stops calling tools once the time left can't fit the calls it needs to submit, and the planner plans about one deep and one lite investigation per run. A run takes several minutes. If the provider keeps failing, the breaker opens after 3 failures and the rest of the run finishes deterministically. On a paid Groq tier, raise the first three in `.env.local` (for example `0`, `32000` and `90`) and lower the estimate (score history then measures it).
 - **Thorough:** raise `LLM_TOKEN_BUDGET_PER_RUN` to `150000` and `MAX_TOOL_CALLS_PER_INVESTIGATOR` to `15`.
 - **Batches on a free tier** (`drrepo org`, `drrepo eval`): `LLM_DAILY_TOKEN_LIMIT` keeps every run together under the provider's daily quota (Groq's free tier sets it to 200,000); once it is spent, later runs finish deterministically instead of failing on the provider's 429.
-- **Another provider through an OpenAI-compatible API:** `MODEL_PROVIDER=openai`, `OPENAI_BASE_URL=https://openrouter.ai/api/v1`, `OPENAI_API_KEY=…`, `MODEL_NAME=<a model that endpoint serves>`. If structured outputs fail, try `STRUCTURED_OUTPUT_METHOD=json_mode`.
+- **OpenRouter:** `MODEL_PROVIDER=openrouter`, `OPENROUTER_API_KEY=…`, and optionally `MODEL_NAME=anthropic/claude-sonnet-4.5` (any id from openrouter.ai/models).
+- **Another provider through an OpenAI-compatible API:** `MODEL_PROVIDER=openai`, `OPENAI_BASE_URL=https://api.example.com/v1`, `OPENAI_API_KEY=…`, `MODEL_NAME=<a model that endpoint serves>`. If structured outputs fail, try `STRUCTURED_OUTPUT_METHOD=json_mode`.

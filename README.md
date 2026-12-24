@@ -44,7 +44,7 @@ Then open a new terminal and type `drrepo`: the terminal UI opens, like `claude`
 
 `drrepo <url>` is short for `drrepo audit <url>`, and `drrepo --help` lists every command. Without the tool install, prefix commands with `uv run` inside the checkout. semgrep is optional: `uv tool install semgrep` (the Docker image includes it).
 
-Providers: Groq (default), OpenAI, Anthropic (`uv sync --extra anthropic`), or local models through Ollama (`uv sync --extra ollama`), with an optional model per role. Without an API key DrRepo still runs. The report is then fully deterministic, with no LLM summaries and no deep investigation.
+Providers: Groq (default), OpenAI, Anthropic (`uv sync --extra anthropic`), OpenRouter, or local models through Ollama (`uv sync --extra ollama`), with an optional model per role. Without an API key DrRepo still runs. The report is then fully deterministic, with no LLM summaries and no deep investigation.
 
 ## Interfaces
 

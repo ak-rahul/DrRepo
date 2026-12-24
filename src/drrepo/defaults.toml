@@ -6,22 +6,22 @@
 # which wins over this file. Reference: docs/configuration.md.
 #
 # API keys are not here: they come from the environment only (GROQ_API_KEY,
-# OPENAI_API_KEY, ANTHROPIC_API_KEY, GH_TOKEN or GITHUB_TOKEN).
+# OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GH_TOKEN or GITHUB_TOKEN).
 #
 # Section names only group the keys; every key is unique across the file.
 
 [llm]
-model_provider = "groq"             # groq | openai | anthropic | ollama
+model_provider = "groq"             # groq | openai | anthropic | openrouter | ollama
 # Empty model names fall back: role model -> model_name -> the provider's default
 # (groq openai/gpt-oss-120b, openai gpt-4o-mini, anthropic claude-sonnet-5-5,
-# ollama llama3.1). Deep mode needs a model that supports tool calling.
+# openrouter openai/gpt-oss-120b, ollama llama3.1). Deep mode needs a model that supports tool calling.
 model_name = ""
 model_name_planner = ""             # Lead Investigator and documentation rubric
 model_name_narrative = ""           # short category summaries
 model_name_investigation = ""       # deep tool-calling investigations
 model_name_critic = ""              # second look at severe agent findings
 ollama_base_url = "http://localhost:11434"
-# Any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek,
+# Any other OpenAI-compatible endpoint (Gemini, Cerebras, Mistral, DeepSeek,
 # NVIDIA...) with MODEL_PROVIDER=openai, OPENAI_API_KEY and MODEL_NAME set.
 openai_base_url = ""
 # How structured outputs are requested: "" = the provider's default,

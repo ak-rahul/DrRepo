@@ -79,14 +79,18 @@ def fence(label: str, text: object, max_chars: int | None = None) -> str:
 
     The nonce is random per call, so text inside can't contain the closing marker.
     Every prompt input and tool result passes through here, so this is where a
-    key found in the analyzed repository is kept from the LLM provider.
+    key found in the analyzed repository is kept from the LLM provider. Redaction
+    runs after sanitizing (a zero-width character or escape inside a key would
+    otherwise hide it from the patterns, then be removed) and before the cut (a
+    key cut short no longer matches).
     """
     from drrepo.recon.secrets import redact_secrets  # here: keeps this module a leaf
 
     if not _LABEL_RE.match(label):
         raise ValueError(f"fence label must be upper-case letters, digits or _: {label!r}")
     marker = f"{label}-{secrets.token_hex(4)}"
-    return f"<<<{marker}\n{sanitize(redact_secrets(str(text or '')), max_chars)}\n{marker}>>>"
+    body = sanitize(redact_secrets(sanitize(text)), max_chars)
+    return f"<<<{marker}\n{body}\n{marker}>>>"
 
 
 def unfence(text: str) -> str:

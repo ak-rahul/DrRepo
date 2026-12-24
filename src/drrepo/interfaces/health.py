@@ -24,7 +24,10 @@ _PROVIDER_MODELS_URL = {
     "groq": "https://api.groq.com/openai/v1/models",
     "openai": "https://api.openai.com/v1/models",
     "anthropic": "https://api.anthropic.com/v1/models",
+    "openrouter": "https://openrouter.ai/api/v1/models",
 }
+# OpenRouter lists models without a key, so the key is checked here first (no tokens).
+_OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 
 def _list_models(config: Config, client: httpx.Client) -> tuple[int, set[str]]:
@@ -40,6 +43,10 @@ def _list_models(config: Config, client: httpx.Client) -> tuple[int, set[str]]:
         headers = {"x-api-key": config.api_key(), "anthropic-version": "2023-06-01"}
     else:
         headers = {"Authorization": f"Bearer {config.api_key()}"}
+    if config.model_provider == "openrouter":
+        key = client.get(_OPENROUTER_KEY_URL, headers=headers)
+        if key.status_code != 200:
+            return key.status_code, set()
     resp = client.get(_PROVIDER_MODELS_URL[config.model_provider], headers=headers)
     if resp.status_code != 200:
         return resp.status_code, set()

@@ -171,6 +171,7 @@ def test_provider_keys_are_named_by_their_provider():
     body = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6" * 3
     assert match_secret("k = 'sk-ant-" + "api03-" + body + "'") == "Anthropic API Key"
     assert match_secret("k = 'sk-" + body[:48] + "'") == "OpenAI API Key"
+    assert match_secret("k = 'sk-or-" + "v1-" + "3f9a1c7e" * 8 + "'") == "OpenRouter API Key"
     assert match_secret("k = 'glpat-" + body[:20] + "'") == "GitLab Token"
     assert match_secret("k = 'npm_" + body[:36] + "'") == "npm Token"
 

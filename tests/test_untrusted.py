@@ -109,3 +109,16 @@ def test_fence_redacts_secrets():
     key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
     fenced = fence("TOOL_OUTPUT", f'TOKEN = "{key}"')
     assert key not in fenced and "[REDACTED GitHub Token]" in fenced
+
+
+@pytest.mark.parametrize("hidden", ["\u200b", "\x1b[0m", "\u202e", "\x07"])
+def test_fence_redacts_a_key_split_by_a_character_sanitize_removes(hidden):
+    key = "sk-or-v1-" + "3f9a1c7e" * 8
+    fenced = fence("TOOL_OUTPUT", f'KEY = "sk-or-v1-{hidden}{key[9:]}"')
+    assert key not in fenced and "[REDACTED OpenRouter API Key]" in fenced
+
+
+def test_fence_redacts_before_cutting_a_long_text():
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    fenced = fence("TOOL_OUTPUT", f'TOKEN = "{key}"', max_chars=30)
+    assert key[:12] not in fenced

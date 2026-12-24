@@ -216,7 +216,15 @@ class TestRetry:
 
     @pytest.mark.parametrize(
         ("status", "retryable"),
-        [(401, False), (403, False), (413, False), (429, True), (500, True), (None, True)],
+        [
+            (401, False),
+            (402, False),
+            (403, False),
+            (413, False),
+            (429, True),
+            (500, True),
+            (None, True),
+        ],
     )
     def test_is_retryable_llm_error(self, status, retryable):
         error = Exception("x")
@@ -233,6 +241,15 @@ class TestRetry:
         daily = Exception("Rate limit reached ... on tokens per day (TPD): Limit 200000")
         daily.status_code = 429  # type: ignore[attr-defined]
         assert is_retryable_llm_error(daily) is False
+        free_daily = Exception(
+            "Error code: 429 - {'error': {'message': 'Rate limit exceeded: free-models-per-day. "
+            "Add 10 credits to unlock 1000 free model requests per day', 'code': 429}}"
+        )
+        free_daily.status_code = 429  # type: ignore[attr-defined]
+        assert is_retryable_llm_error(free_daily) is False
+        per_minute = Exception("Rate limit exceeded: free-models-per-min.")
+        per_minute.status_code = 429  # type: ignore[attr-defined]
+        assert is_retryable_llm_error(per_minute) is True
         bad = Exception("Error code: 400 - context length exceeded")
         bad.status_code = 400  # type: ignore[attr-defined]
         assert is_retryable_llm_error(bad) is False

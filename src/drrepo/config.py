@@ -28,7 +28,7 @@ from typing import Any
 
 from drrepo.errors import ConfigurationError
 
-SUPPORTED_PROVIDERS = ("groq", "openai", "anthropic", "ollama")
+SUPPORTED_PROVIDERS = ("groq", "openai", "anthropic", "openrouter", "ollama")
 STORE_BACKENDS = ("json", "sqlite")
 SCANNER_ISOLATIONS = ("process", "container")
 STRUCTURED_OUTPUT_METHODS = ("", "function_calling", "json_schema", "json_mode")
@@ -37,8 +37,11 @@ DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-sonnet-5-5",
+    "openrouter": "openai/gpt-oss-120b",
     "ollama": "llama3.1",
 }
+# OpenRouter speaks the OpenAI API at this endpoint (the `openrouter` provider).
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # Roles a model can be chosen for. "planner" also serves the documentation rubric
 # (both are structured-output calls); "narrative" writes summaries; "investigation"
 # runs the tool-calling deep investigations.
@@ -51,6 +54,7 @@ _SECRETS = {
     "groq_api_key": ("GROQ_API_KEY",),
     "openai_api_key": ("OPENAI_API_KEY",),
     "anthropic_api_key": ("ANTHROPIC_API_KEY",),
+    "openrouter_api_key": ("OPENROUTER_API_KEY",),
     "github_token": ("GH_TOKEN", "GITHUB_TOKEN"),
 }
 # Secret field -> the variables it reads, for display (`drrepo config`).
@@ -173,6 +177,7 @@ class Config:
     groq_api_key: str = field(default="", repr=False)
     openai_api_key: str = field(default="", repr=False)
     anthropic_api_key: str = field(default="", repr=False)
+    openrouter_api_key: str = field(default="", repr=False)
     github_token: str = field(default="", repr=False)
 
     # [llm]
@@ -386,10 +391,13 @@ class Config:
 
     def structured_method(self) -> str:
         """How structured outputs are requested ("" = the provider's default).
-        OpenAI-compatible endpoints default to function calling: many lack `json_schema`."""
+        OpenAI-compatible endpoints (OpenRouter included) default to function calling:
+        many of the models behind them lack `json_schema`."""
         if self.structured_output_method:
             return self.structured_output_method
-        if self.model_provider == "openai" and self.openai_base_url:
+        if self.model_provider == "openrouter" or (
+            self.model_provider == "openai" and self.openai_base_url
+        ):
             return "function_calling"
         return ""
 
@@ -402,6 +410,7 @@ class Config:
             "groq": self.groq_api_key,
             "openai": self.openai_api_key,
             "anthropic": self.anthropic_api_key,
+            "openrouter": self.openrouter_api_key,
         }.get(self.model_provider, "")
 
     def validate_for_llm(self) -> list[str]:

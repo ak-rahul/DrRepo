@@ -227,7 +227,8 @@ def error_brief(error: BaseException) -> str:
     return type(error).__name__ + (f" (HTTP {status})" if isinstance(status, int) else "")
 
 
-_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
+# 402: out of credits (OpenRouter); no retry within a run tops the account up.
+_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404, 413, 422})
 # A 400 that blames the model's own output, not the request: the provider
 # rejected a malformed tool call the model generated (Groq: "tool_use_failed"),
 # or reasoning text where a tool call should be (Groq: "output_parse_failed").
@@ -239,7 +240,8 @@ _MODEL_OUTPUT_ERRORS = (
     "failed to call a function",
 )
 # A 429 for a daily quota won't clear within a run: retrying only burns time.
-_DAILY_QUOTA_ERRORS = ("tokens per day", "requests per day", "(tpd)", "(rpd)")
+# Groq: "tokens per day (TPD)"; OpenRouter: "Rate limit exceeded: free-models-per-day".
+_DAILY_QUOTA_ERRORS = ("tokens per day", "requests per day", "(tpd)", "(rpd)", "per-day")
 
 
 def _http_status(error: BaseException) -> object:
@@ -247,6 +249,12 @@ def _http_status(error: BaseException) -> object:
     if status is None:
         status = getattr(getattr(error, "response", None), "status_code", None)
     return status
+
+
+def is_daily_quota_error(error: BaseException) -> bool:
+    """True for a 429 that names a daily quota, which won't reset within a run."""
+    message = str(error).lower()
+    return _http_status(error) == 429 and any(m in message for m in _DAILY_QUOTA_ERRORS)
 
 
 def is_model_output_error(error: BaseException) -> bool:
@@ -259,8 +267,8 @@ def is_model_output_error(error: BaseException) -> bool:
 def is_retryable_llm_error(error: BaseException) -> bool:
     """False for LLM errors that fail identically on every retry.
 
-    An open circuit and HTTP 400/401/403/404/413/422 (bad request, auth, too
-    large) are permanent for the run; retrying only burns backoff. Rate limits
+    An open circuit and HTTP 400/401/402/403/404/413/422 (bad request, auth,
+    out of credits, too large) are permanent for the run; retrying only burns backoff. Rate limits
     (429, except a daily quota), 5xx, and a 400 caused by a malformed tool call
     the model generated are retried. Duck-typed on `status_code` so it works for the Groq and
     OpenAI SDKs without importing either.
@@ -269,8 +277,7 @@ def is_retryable_llm_error(error: BaseException) -> bool:
         return False
     if is_model_output_error(error):
         return True
-    status = _http_status(error)
-    message = str(error).lower()
-    if status == 429 and any(m in message for m in _DAILY_QUOTA_ERRORS):
+    if is_daily_quota_error(error):
         return False
+    status = _http_status(error)
     return not (isinstance(status, int) and status in _PERMANENT_HTTP_STATUSES)

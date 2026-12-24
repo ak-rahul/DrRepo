@@ -417,6 +417,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     for module in (
         "langchain",
         "langchain_groq",
+        "langchain_openai",
         "github",
         "httpx",
         "lizard",

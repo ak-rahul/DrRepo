@@ -29,7 +29,8 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
     ("npm Token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), 3.0),
     ("PyPI Token", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}"), 3.0),
     ("Hugging Face Token", re.compile(r"\bhf_[A-Za-z]{34}\b"), 3.0),
-    # Before the OpenAI rule, whose `sk-` prefix would also match it.
+    # Before the OpenAI rule, whose `sk-` prefix would also match them.
+    ("OpenRouter API Key", re.compile(r"\bsk-or-v1-[0-9a-f]{64}\b"), 3.0),
     ("Anthropic API Key", re.compile(r"\bsk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_-]{80,}"), 3.5),
     ("OpenAI API Key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"), 3.5),
     ("Groq API Key", re.compile(r"\bgsk_[A-Za-z0-9]{40,}\b"), 3.5),
@@ -61,6 +62,7 @@ _LITERALS: dict[str, tuple[str, ...]] = {
     "npm Token": ("npm_",),
     "PyPI Token": ("pypi-AgEIcHlwaS5vcmc",),
     "Hugging Face Token": ("hf_",),
+    "OpenRouter API Key": ("sk-or-v1-",),
     "Anthropic API Key": ("sk-ant-",),
     "OpenAI API Key": ("sk-",),
     "Groq API Key": ("gsk_",),

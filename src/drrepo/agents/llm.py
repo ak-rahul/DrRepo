@@ -20,10 +20,15 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from drrepo.config import Config
+from drrepo.config import OPENROUTER_BASE_URL, Config
 from drrepo.errors import BudgetExhaustedError, ConfigurationError
 from drrepo.log import logger
-from drrepo.resilience import CircuitBreaker, is_retryable_llm_error, retry_with_backoff
+from drrepo.resilience import (
+    CircuitBreaker,
+    is_daily_quota_error,
+    is_retryable_llm_error,
+    retry_with_backoff,
+)
 
 # -------------------------------------------------------------- budget ---
 # Token counts are approximate: real usage is read from provider metadata when
@@ -64,6 +69,7 @@ def extract_actual_tokens(response: Any) -> int | None:
 _STATUS_REASONS = {
     400: "the provider rejected the request",
     401: "the provider rejected the API key",
+    402: "the provider account is out of credits",
     403: "the provider refused access",
     404: "the provider doesn't offer this model",
     413: "the request is larger than the provider's per-request limit",
@@ -79,7 +85,7 @@ def describe_llm_error(error: BaseException) -> str:
         status = getattr(getattr(error, "response", None), "status_code", None)
     if isinstance(status, int):
         reason = _STATUS_REASONS.get(status, "the provider failed")
-        if status == 429 and "per day" in str(error).lower():
+        if is_daily_quota_error(error):
             reason = "the provider's daily quota is used up"
         return f"{type(error).__name__} (HTTP {status}): {reason}"
     return f"{type(error).__name__}: {str(error)[:200]}"
@@ -197,6 +203,18 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
             api_key=SecretStr(config.openai_api_key),
             # Any OpenAI-compatible endpoint; None is api.openai.com.
             base_url=config.openai_base_url or None,
+        )
+    if config.model_provider == "openrouter":
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=model,
+            temperature=config.temperature,
+            max_completion_tokens=config.max_tokens,
+            timeout=config.llm_request_timeout_seconds,
+            max_retries=0,
+            api_key=SecretStr(config.openrouter_api_key),
+            base_url=OPENROUTER_BASE_URL,
         )
     if config.model_provider == "anthropic":
         anthropic = _optional_import("langchain_anthropic", "anthropic")

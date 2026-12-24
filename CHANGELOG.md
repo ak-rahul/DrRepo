@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- `MODEL_PROVIDER=openrouter` with its own `OPENROUTER_API_KEY`: one key for hundreds of models (`MODEL_NAME=vendor/model`, default `openai/gpt-oss-120b`). Structured outputs default to function calling. `drrepo health` checks the key at OpenRouter's `/key` endpoint, since its model listing needs none. Before, OpenRouter worked only as `MODEL_PROVIDER=openai` with `OPENAI_BASE_URL`, sharing the OpenAI key.
+- The secret scanner names OpenRouter keys (`sk-or-v1-…`), which it reported as OpenAI keys.
+
+### Security
+- A key in the analyzed repository with a zero-width character, bidi mark, control character or ANSI escape inside it reached the LLM provider whole: `fence` redacted secrets before sanitizing, so the hidden character broke the pattern match and sanitizing then removed it. Redaction now runs on the sanitized text.
+
+### Fixed
+- An LLM call that fails with HTTP 402 (out of credits, as OpenRouter answers) is no longer retried with backoff, and its note says the account is out of credits.
+- OpenRouter's daily cap on free models (`free-models-per-day`) counts as a daily quota: the call fails at once instead of waiting on retry-after twice.
+
 ## [5.0.0] - 2026-12-24
 
 ### Security

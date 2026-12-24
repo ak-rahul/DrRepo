@@ -32,6 +32,25 @@ def test_keys_per_provider():
     assert Config(model_provider="ollama").validate_for_llm() == []
     assert Config(model_provider="anthropic").validate_for_llm() == ["ANTHROPIC_API_KEY"]
     assert Config(model_provider="openai", openai_api_key="k").validate_for_llm() == []
+    assert Config(model_provider="openrouter").validate_for_llm() == ["OPENROUTER_API_KEY"]
+    assert Config(model_provider="openrouter", openrouter_api_key="k").api_key() == "k"
+
+
+def test_openrouter_uses_its_endpoint_its_key_and_function_calling(monkeypatch):
+    captured = {}
+
+    def ctor(**params):
+        captured.update(params)
+        return SimpleNamespace(**params)
+
+    monkeypatch.setitem(sys.modules, "langchain_openai", SimpleNamespace(ChatOpenAI=ctor))
+    config = Config(model_provider="openrouter", openrouter_api_key="or-key", openai_api_key="oa")
+    build_chat_model(config)
+    assert captured["base_url"] == "https://openrouter.ai/api/v1"
+    assert captured["api_key"].get_secret_value() == "or-key"
+    assert captured["model"] == DEFAULT_MODELS["openrouter"] and captured["max_retries"] == 0
+    assert config.structured_method() == "function_calling"
+    assert "or-key" not in repr(config)
 
 
 def test_role_runtimes_share_breaker_and_budget():

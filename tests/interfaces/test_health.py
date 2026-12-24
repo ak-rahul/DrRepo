@@ -71,6 +71,29 @@ def test_anthropic_uses_its_own_auth_header_and_checks_every_role_model():
     assert result.status == "degraded" and "claude-opus-5-5" in result.detail
 
 
+def test_openrouter_checks_the_key_before_the_public_model_listing():
+    seen = {}
+
+    def key(request):
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": {}})
+
+    models = {"data": [{"id": "openai/gpt-oss-120b"}]}
+    client = mock_http(
+        {"GET openrouter.ai/api/v1/key": key, "GET openrouter.ai/api/v1/models": models}
+    )
+    config = Config(model_provider="openrouter", openrouter_api_key="k")
+    assert check_llm(config, client).status == "up"
+    assert seen["auth"] == "Bearer k"
+    rejected = mock_http(
+        {
+            "GET openrouter.ai/api/v1/key": httpx.Response(401),
+            "GET openrouter.ai/api/v1/models": models,
+        }
+    )
+    assert check_llm(config, rejected).status == "down"
+
+
 def test_ollama_needs_no_key_and_matches_latest_tags():
     client = mock_http({"GET localhost:11434/api/tags": {"models": [{"name": "llama3.1:latest"}]}})
     assert check_llm(Config(model_provider="ollama"), client).status == "up"
