@@ -4,7 +4,7 @@
           ─► 5 categories (in parallel) ─► synthesizer
 
     repo_layout ─────┐
-    github_metadata ─┴─► readme        security ─► secret_history
+    github_metadata ─┴─► readme, claims        security ─► secret_history
 
 Design:
 - **Built once, run many times.** `Workflow` holds no per-run state. Every
@@ -65,6 +65,7 @@ from drrepo.models import (
     RepoRef,
     Report,
 )
+from drrepo.recon.claims import collect_claims
 from drrepo.recon.clone import ClonedRepo, clone_repo, remove_scanner_ignore_files
 from drrepo.recon.complexity import collect_complexity
 from drrepo.recon.dependencies import DependencyLookupCache, collect_dependency_audit
@@ -359,6 +360,18 @@ COLLECTORS: tuple[CollectorSpec, ...] = (
         after=("security",),
     ),
     CollectorSpec("readme", _readme, after=("github_metadata", "repo_layout")),
+    CollectorSpec(
+        "claims",
+        lambda s, c: collect_claims(
+            s["clone_path"] or "",
+            collector_data(s["collector_results"], "repo_layout"),
+            collector_data(s["collector_results"], "github_metadata"),
+            s["repo"],
+        ),
+        "Checking the repository's claims about itself",
+        needs_clone=True,
+        after=("github_metadata", "repo_layout"),
+    ),
 )
 
 
@@ -880,6 +893,7 @@ def recon_summary(results: Recon) -> dict[str, Any]:
     layout = collector_data(results, "repo_layout") or {}
     readme = collector_data(results, "readme") or {}
     doc_checks = collector_data(results, "doc_checks")
+    claims = collector_data(results, "claims")
     static = collector_data(results, "static_analysis")
     security = collector_data(results, "security")
     deps = collector_data(results, "dependency_audit")
@@ -896,6 +910,8 @@ def recon_summary(results: Recon) -> dict[str, Any]:
         "broken_doc_links": len(doc_checks.get("broken_links", []))
         if doc_checks
         else "unavailable",
+        # README or manifest claims the repository contradicts (license, Python, CI...).
+        "false_claims": len(claims.get("mismatches", [])) if claims else "unavailable",
         "static_analysis_findings": len(static["findings"]) if static else "unavailable",
         "security_findings": len(findings) if security is not None else "unavailable",
         "possible_secrets": sum(1 for f in findings if f.get("tool") == "secret_scan"),

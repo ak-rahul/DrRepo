@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from drrepo import rules
 from drrepo.models import CollectorResult, CollectorStatus
 
 NAME = "readme"
@@ -40,15 +41,8 @@ _TOC_HEADING_RE = re.compile(r"^(table of )?contents$|^toc$", re.IGNORECASE)
 # this function.
 MAX_README_CHARS = 100_000
 
-_ESSENTIAL_SECTIONS: dict[str, tuple[str, ...]] = {
-    "Installation": ("install", "setup", "getting started", "quick start", "quickstart"),
-    "Usage": ("usage", "how to use", "quick start", "quickstart", "getting started", "example"),
-    "Features": ("feature", "capabilities", "overview", "what is", "about", "why"),
-    "Documentation": ("documentation", "docs", "api reference", "reference", "guide"),
-    "Contributing": ("contribut", "development", "developing"),
-    "License": ("license", "licence"),
-    "Examples": ("example", "demo", "tutorial", "usage"),
-}
+# The sections DrRepo expects and the heading words for each: `rules.toml` [readme.sections].
+_ESSENTIAL_SECTIONS = rules.load().readme_sections
 
 
 def _headings(content: str) -> list[str]:

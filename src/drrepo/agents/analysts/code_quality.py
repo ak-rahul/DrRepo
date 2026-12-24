@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from drrepo import rules
 from drrepo.agents.analysts.base import (
     Analyst,
     Assessment,
@@ -20,8 +21,9 @@ from drrepo.models import Category, Issue, Location, Severity
 
 # Real bugs (undefined names, syntax errors, broken comparisons) vs. likely bugs
 # (bugbear) vs. hygiene (unused imports/variables, style).
-_HIGH_PREFIXES = ("E9", "F63", "F7", "F82", "PLE", "syntax-error")
-_MEDIUM_PREFIXES = ("B", "F50", "F52", "F60")
+# ruff rule prefixes scored high and medium: `rules.toml` [code_quality].
+_HIGH_PREFIXES = rules.load().ruff_high_prefixes
+_MEDIUM_PREFIXES = rules.load().ruff_medium_prefixes
 # Penalty per 1k lines of Python that maps to ~37/100.
 _PENALTY_PER_KLOC_SCALE = 30.0
 _ABSOLUTE_SCALE = 80.0

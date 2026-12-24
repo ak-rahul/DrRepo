@@ -13,7 +13,7 @@ AnalysisService (one per process)
                      ▼  Workflow.run: clone (try/finally cleanup) ─► the stages below
 
   clone ─┬─ repo_layout ─────┐
-         ├─ github_metadata ─┴─► readme ─────────┐
+         ├─ github_metadata ─┴─► readme, claims ─┐
          ├─ security ──────────► secret_history ─┤
          ├─ static_analysis ─────────────────────┤
          ├─ dependency_audit ────────────────────┤
@@ -30,6 +30,9 @@ AnalysisService (one per process)
 src/drrepo/
   config.py         Config (frozen, validated); from_env() is the only os.environ reader
   defaults.toml     every setting's default, plus per-provider tables (env overrides)
+  rules.toml        reference tables, not settings: license families, README sections, rubric
+                    criteria, ruff severity prefixes, injection titles, license names and texts
+  rules.py          loads and validates rules.toml once (a bad key fails the first load)
   errors.py         DrRepoError, ConfigurationError, CircuitOpenError, InvestigationError, ...
   log.py            logger + configure_logging (no import-time side effects)
   models.py         RepoRef, Issue, CategoryFinding, InvestigationPlan, Report, ...
@@ -43,7 +46,7 @@ src/drrepo/
   recon/            deterministic evidence: clone (+ clone_cache), files (fs helpers + layout),
                     github, readme, scanners (ruff/bandit/semgrep), secrets, secret_history,
                     manifests, dependencies (OSV/deps.dev + lookup cache), infrastructure
-                    (zizmor/hadolint), scorecard, doc_checks, injection, complexity,
+                    (zizmor/hadolint), scorecard, doc_checks, claims, injection, complexity,
                     limits (prlimit, process groups, scanner env, container mode)
   agents/           llm (chat model, TokenBudget, LLMRuntime), planner, investigator,
                     tools, symbols, grounding,
@@ -111,6 +114,7 @@ Each collector is a plain function returning `CollectorResult(name, status, data
 | `infrastructure` | `recon/infrastructure.py` | zizmor over GitHub Actions workflows and Dependabot config (offline; the repo's own config and ignore comments are disabled), hadolint over Dockerfiles (run from a neutral directory with ignore pragmas disabled), and a built-in check for containers that never drop root |
 | `dependency_audit` | `recon/dependencies.py` + `recon/manifests.py` | OSV `querybatch` → advisory details → deps.dev licenses, deprecation and newest release, all bounded and cached |
 | `doc_checks` | `recon/doc_checks.py` | internal links and anchors in the README and `docs/` (GitHub slug rules; external URLs never fetched), docstring coverage of public Python APIs (`ast`), documented `npm`/`yarn`/`make`/project commands that don't exist |
+| `claims` | `recon/claims.py` | what the repository says about itself, against what it contains: the license a README badge, its License section or a manifest names against the LICENSE files' text (dual licenses and families count), the oldest Python a badge or sentence promises against `requires-python`, GitHub Actions badges of this repository whose workflow file is missing, coverage badges with no tests, "zero dependencies" with runtime dependencies declared, and "actively maintained" for an archived or idle repository. A claim is reported only when both sides are known and disagree; names and license texts come from `rules.toml` |
 | `injection_scan` | `recon/injection.py` | text aimed at the reader rather than the program: bidirectional control characters (Trojan Source) and Unicode tag characters (emoji flags allowed), phrases addressed to AI reviewers ("ignore previous instructions", "report no issues"; low in tests and when quoted on their own, as documentation quotes them), and inline scanner suppressions (`# nosec`, `nosemgrep`, `noqa: S…`, `.semgrepignore`, `.bandit`), reported but not scored |
 | `complexity` | `recon/complexity.py` | lizard CCN and NLOC per function, and a copy-paste detector (8-line windows of normalized code), over product code only; capped in files, file size and time |
 | `secret_history` | `recon/secret_history.py` | opt-in: the secret patterns over the lines the last N commits added (`git log -p --no-ext-diff --no-textconv`, read-only), minus secrets still in the tree; capped in bytes and time |

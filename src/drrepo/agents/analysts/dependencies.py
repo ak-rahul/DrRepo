@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from drrepo import rules
 from drrepo.agents.analysts.base import (
     Analyst,
     Assessment,
@@ -25,32 +26,9 @@ STALE_RELEASE_DAYS = 730
 
 # SPDX ids grouped by how they interact with a permissively licensed project.
 # A heuristic, not legal advice -- see `license_issues`.
-PERMISSIVE_LICENSES = {
-    "MIT",
-    "MIT-0",
-    "APACHE-2.0",
-    "BSD-2-CLAUSE",
-    "BSD-3-CLAUSE",
-    "ISC",
-    "PYTHON-2.0",
-    "PSF-2.0",
-    "UNLICENSE",
-    "0BSD",
-    "CC0-1.0",
-    "ZLIB",
-    "BSL-1.0",
-}
-STRONG_COPYLEFT_LICENSES = {
-    "GPL-2.0",
-    "GPL-2.0-ONLY",
-    "GPL-2.0-OR-LATER",
-    "GPL-3.0",
-    "GPL-3.0-ONLY",
-    "GPL-3.0-OR-LATER",
-    "AGPL-3.0",
-    "AGPL-3.0-ONLY",
-    "AGPL-3.0-OR-LATER",
-}
+# License families: `rules.toml` [licenses].
+PERMISSIVE_LICENSES = rules.load().permissive_licenses
+STRONG_COPYLEFT_LICENSES = rules.load().strong_copyleft_licenses
 
 
 def license_category(spdx_id: str | None) -> str:

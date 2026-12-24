@@ -65,12 +65,14 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "description": "…", "recommendation": "…",
   "source": "bandit",          // collector/tool: ruff, bandit, semgrep, secret_scan, osv.dev,
                                // license-audit, license-policy, dependency-maintenance, dependency_audit, lizard,
-                               // duplication, secret_history, readme_analyzer, doc_checks, repo_hygiene, injection_scan,
+                               // duplication, secret_history, readme_analyzer, doc_checks, claims, repo_hygiene, injection_scan,
                                // investigator:<category>. Agent titles may start with
                                // "[unverified]" (grounding) or "[disputed]" (critic)
   "rule_id": "B602",           // tool-specific check id (null for some deterministic checks);
                                // duplication: duplicated-code, renamed-duplicate;
                                // dependency-maintenance: deprecated-package, archived-package, stale-package
+                               // claims: claim-license, claim-python-version, claim-ci-badge,
+                               // claim-coverage-badge, claim-zero-dependencies, claim-maintained
   "file": "app/run.py", "line": 12,       // first location (repo-relative)
   "locations": [{"file", "line"}],        // up to 100
   "occurrences": 3,

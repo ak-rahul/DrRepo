@@ -22,23 +22,16 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
+from drrepo import rules
 from drrepo.agents import prompts
 from drrepo.agents.llm import LLMRuntime
 from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
 from drrepo.untrusted import fence, sanitize
 
-CRITERIA: dict[str, str] = {
-    "purpose": "states what the project does and who it is for",
-    "installation": "gives install instructions consistent with the build config",
-    "usage": "shows a usage example consistent with the real entry points",
-    "configuration": "documents configuration options or environment variables",
-    "contributing": "explains how to set up development, run tests, and contribute",
-    "status": "states maintenance status, where to get support, and the license",
-}
 CriterionName = Literal[
     "purpose", "installation", "usage", "configuration", "contributing", "status"
 ]
@@ -48,14 +41,15 @@ MAX_ADJUSTMENT = 25.0
 MAX_REASON_CHARS = 300
 MAX_README_CHARS_SENT = 12_000
 
-# Metric issues ("README has no 'X' section") that a "met" verdict shows to be a
-# heading-name false positive: content present under another heading.
-SECTIONS_BY_CRITERION = {
-    "installation": ("Installation",),
-    "usage": ("Usage", "Examples"),
-    "contributing": ("Contributing",),
-    "purpose": ("Features",),
-}
+# The criteria's wording ("the README <text>"), and the README sections whose
+# "missing" finding a "met" verdict shows to be a heading-name false positive
+# (content present under another heading): `rules.toml` [rubric].
+CRITERIA: dict[str, str] = rules.load().rubric_criteria
+SECTIONS_BY_CRITERION: dict[str, tuple[str, ...]] = rules.load().rubric_sections
+if set(CRITERIA) != set(get_args(CriterionName)) or not set(SECTIONS_BY_CRITERION) <= set(CRITERIA):
+    raise ValueError(
+        f"rules.toml [rubric]: criteria must be exactly {sorted(get_args(CriterionName))}"
+    )
 
 
 # Public names on purpose: Groq rejects tool names starting with "_" (see planner.py).

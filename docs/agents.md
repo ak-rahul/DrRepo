@@ -55,7 +55,7 @@ Each analyst lives in `agents/analysts/<category>.py` and has three parts:
 | security | bandit, semgrep `p/security-audit`, secret scanner, zizmor (workflows), hadolint and root-user check (Dockerfiles) | files, symbols, scanners, git_history |
 | code_quality | ruff bug-class rules, normalized per 1k lines | files, symbols, scanners |
 | dependencies | OSV.dev advisories (exact versions) with direct-import evidence, deps.dev licenses against the license policy, pinning | files, dependencies |
-| documentation | README structure metrics; broken links and anchors, documented commands that don't exist, docstring coverage | files |
+| documentation | README structure metrics; broken links and anchors, documented commands that don't exist, docstring coverage, claims the repository contradicts (license, Python version, badges, "zero dependencies", "actively maintained"); on the deep path, the README's feature claims checked against the code | files |
 | maintainability | tests, CI, license, policies, activity, archived status | files, git_history |
 
 ### Tools

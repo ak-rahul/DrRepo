@@ -79,6 +79,8 @@ When to use it:
 
 **An agent's behaviour.** Edit its markdown in `src/drrepo/agents/instructions/` (format and guidelines in [agents.md](agents.md#the-instruction-files)); no Python change is needed. Rules for every category go in `shared.md`.
 
+**A reference table.** License families, README sections, rubric criteria wording, ruff severity prefixes, injection titles and fixes, and the license names and texts the claims check recognizes live in `src/drrepo/rules.toml`, read through `rules.load()`. Edit the TOML; a new table also needs its shape in `rules._SCHEMA` and a field on `Rules`. These are not settings: per-run or per-user values belong in `defaults.toml` and `Config`.
+
 **A check in a category.** Add it to that analyst's `assess()`. Give each issue a stable `source` and `rule_id`: SARIF rule ids are `source/rule_id`, so a new source must not collide with an existing one.
 
 **An investigator tool.** Add a `make_<x>_tools(...)` factory to `agents/tools.py`, register its family in `TOOL_FAMILIES`/`build_tools`, and list the family in the relevant analysts' `tool_families`. Treat every argument as hostile, and cap the output.
