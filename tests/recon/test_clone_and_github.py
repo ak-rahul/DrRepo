@@ -119,6 +119,27 @@ class TestClone:
         assert "private or does not exist" in result.detail
         assert not any(__import__("os").path.exists(p) for p in created)
 
+    def test_a_cancelled_clone_removes_its_folder(self, config, monkeypatch):
+        # RunCancelled is a BaseException: the partial checkout must still go.
+        from drrepo.errors import RunCancelled
+
+        created = []
+        real_mkdtemp = clone.tempfile.mkdtemp
+
+        def mkdtemp(**kwargs):
+            created.append(real_mkdtemp(**kwargs))
+            return created[-1]
+
+        def cancelled(*_a, **_k):
+            raise RunCancelled
+
+        monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
+        monkeypatch.setattr(clone.tempfile, "mkdtemp", mkdtemp)
+        monkeypatch.setattr(clone, "run_capped", cancelled)
+        with pytest.raises(RunCancelled):
+            clone_repo("https://github.com/a/b", config)
+        assert created and not __import__("os").path.exists(created[0])
+
     def test_timeout(self, config, monkeypatch):
         monkeypatch.setattr(clone.shutil, "which", lambda _n: "git")
 
@@ -222,6 +243,27 @@ class TestGithub:
         data = collect_github_metadata("https://github.com/octo/demo", config).data
         assert data["readme_content"] == "" and not any(data["file_structure"].values())
         assert data["latest_release_at"] is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            GithubException(502, {}, None),
+            GithubException(500, {}, None),
+            ConnectionResetError("reset"),
+        ],
+    )
+    def test_a_failed_release_lookup_keeps_the_rest_of_the_metadata(
+        self, config, monkeypatch, error
+    ):
+        # The latest release is an optional signal: losing it must not cost the
+        # collector its stars, archive flag, README and file structure.
+        repo = _fake_repo()
+        repo.get_latest_release.side_effect = error
+        client = MagicMock(get_repo=MagicMock(return_value=repo))
+        monkeypatch.setattr(github, "make_github_client", lambda _t: client)
+        result = collect_github_metadata("https://github.com/octo/demo", config)
+        assert result.status.value == "ok"
+        assert result.data["latest_release_at"] is None and result.data["stars"] == 10
 
     @pytest.mark.parametrize(
         ("status", "fragment"),

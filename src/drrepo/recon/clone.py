@@ -234,6 +234,18 @@ def clone_repo(
         return _failed("git executable not found on PATH", CollectorStatus.SKIPPED)
 
     dest = Path(tempfile.mkdtemp(prefix="drrepo_clone_"))
+    try:
+        return _clone_into(repo, dest, config, ref)
+    except BaseException:
+        # A cancel (RunCancelled from run_capped) or anything unexpected: the
+        # partial checkout must not outlive the run. Re-raised, never swallowed.
+        remove_tree(dest)
+        raise
+
+
+def _clone_into(
+    repo: RepoRef, dest: Path, config: Config, ref: str | None
+) -> tuple[ClonedRepo | None, CollectorResult]:
     target = f"{repo.full_name}@{ref}" if ref else repo.full_name
     depth = clone_depth(config)
     cache = CloneCache.from_config(config)

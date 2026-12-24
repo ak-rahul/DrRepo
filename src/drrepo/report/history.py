@@ -98,7 +98,31 @@ def run_record(report: dict[str, Any]) -> dict[str, Any]:
             if cs.get("assessed", True)
         },
         "deep_tokens": deep_tokens(report),
+        "mode": run_mode(report),
     }
+
+
+def run_mode(report: dict[str, Any]) -> str:
+    """How the run could move scores: "deep" (agent findings), "llm" (the bounded
+    documentation judgment), or "deterministic" (no LLM call succeeded).
+
+    Score deltas compare runs of one mode only: the same commit scores
+    differently with and without the judgment or an investigation.
+    """
+    if any(
+        cs.get("investigation_depth", "shallow") != "shallow"
+        for cs in (report.get("category_scores") or {}).values()
+    ):
+        return "deep"
+    used = (report.get("llm_usage") or {}).get("used_tokens")
+    return "llm" if isinstance(used, int) and used > 0 else "deterministic"
+
+
+def comparable_runs(report: dict[str, Any], runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The `runs` whose scores `report`'s can be compared with: the same mode.
+    Records from before modes were recorded have none and still count."""
+    mode = run_mode(report)
+    return [r for r in runs if r.get("mode", mode) == mode]
 
 
 def deep_tokens(report: dict[str, Any]) -> list[int]:

@@ -41,6 +41,7 @@ from drrepo.recon.files import (
 from drrepo.recon.github import make_github_client
 from drrepo.recon.manifests import normalize_pypi_name
 from drrepo.recon.scanners import SCANNERS, semgrep_rulesets
+from drrepo.recon.secrets import redact_secrets
 
 # ---------------------------------------------------------------- files ---
 
@@ -53,6 +54,24 @@ MAX_GLOB_LENGTH = 200
 MAX_SEARCH_LINE_CHARS = 2000
 SEARCH_LINE_TIMEOUT_SECONDS = 0.05
 SEARCH_TIME_BUDGET_SECONDS = 15.0
+
+
+def clip(text: str, limit: int) -> str:
+    """`text` with secrets redacted, then cut to `limit` characters.
+
+    Every cut of repository text in a tool goes through here: redaction also
+    runs later (`untrusted.fence`), but a key cut short no longer matches its
+    pattern, so the redaction has to come first.
+    """
+    return redact_secrets(text)[:limit]
+
+
+def _read_redacted(path: Path) -> str | None:
+    """`read_text_file` with secrets redacted over the whole file, so a line range
+    or search hit from inside a private key still sees its header. Redaction
+    keeps the line breaks, so line numbers match the file."""
+    text = read_text_file(path)
+    return None if text is None else redact_secrets(text)
 
 
 def tool(func: Callable[..., str]) -> Any:
@@ -163,7 +182,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
             return f"ERROR: could not stat '{path}': {e}"
         if size > MAX_READ_FILE_BYTES:
             return f"ERROR: '{path}' is {size:,} bytes, too large; use search_code instead"
-        text = read_text_file(target)
+        text = _read_redacted(target)
         if text is None:
             return f"ERROR: '{path}' looks like a binary file"
 
@@ -269,6 +288,8 @@ def make_file_tools(clone_root: str) -> list[Any]:
             text = read_text_file(path)
             if text is None:
                 continue
+            if "-----BEGIN " in text:  # a key's body lines must not match either
+                text = redact_secrets(text)
             for line_no, line in enumerate(text.splitlines(), start=1):
                 # Each line may take up to the per-line timeout, so a slow (not
                 # catastrophic) pattern over one big file would outlast the
@@ -282,7 +303,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
                 except TimeoutError:
                     return "ERROR: pattern is too slow (catastrophic backtracking); simplify it"
                 if hit:
-                    matches.append(f"{rel}:{line_no}: {line.strip()[:200]}")
+                    matches.append(f"{rel}:{line_no}: {clip(line.strip(), 200)}")
                     if len(matches) >= MAX_SEARCH_MATCHES:
                         return "\n".join(matches) + "\n... [truncated: narrow the pattern or glob]"
             if time.monotonic() > deadline:
@@ -337,7 +358,7 @@ def make_scan_tools(clone_root: str, config: Config) -> list[Any]:
         if not result.findings:
             return f"{scanner} found no issues in '{path}'"
         lines = [
-            f"{f['file']}:{f.get('line')}: [{f.get('severity') or '-'}] {f.get('rule')}: {f.get('message', '')[:200]}"
+            f"{f['file']}:{f.get('line')}: [{f.get('severity') or '-'}] {f.get('rule')}: {clip(str(f.get('message', '')), 200)}"
             for f in result.findings[:MAX_FINDINGS_SHOWN]
         ]
         if len(result.findings) > MAX_FINDINGS_SHOWN:
@@ -459,7 +480,7 @@ def make_git_history_tools(
                 when = author.date.date().isoformat() if author and author.date else "?"
                 who = author.name if author else "unknown"
                 message = (
-                    (commit.commit.message or "").splitlines()[0][:100]
+                    clip((commit.commit.message or "").splitlines()[0], 100)
                     if commit.commit.message
                     else ""
                 )
@@ -543,11 +564,13 @@ def make_symbol_tools(clone_root: str, index: SymbolIndex | None = None) -> list
             text = read_text_file(root / rel) or ""
             if short not in text:
                 continue
+            if "-----BEGIN " in text:
+                text = redact_secrets(text)
             for number, line in enumerate(text.splitlines(), start=1):
                 if (rel, number) in definitions or short not in line:
                     continue
                 if word.search(line[:MAX_SEARCH_LINE_CHARS]):
-                    hits.append(f"{rel}:{number}: {line.strip()[:200]}")
+                    hits.append(f"{rel}:{number}: {clip(line.strip(), 200)}")
                     if len(hits) >= MAX_REFERENCES_SHOWN:
                         return (
                             "\n".join(hits) + f"\n... stopped at {MAX_REFERENCES_SHOWN} references"

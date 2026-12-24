@@ -62,3 +62,15 @@ def test_contract_violations_are_caught(report_dict, mutate):
     mutate(broken)
     with pytest.raises(jsonschema.ValidationError):
         validate(broken)
+
+
+def test_every_stage_timing_the_pipeline_records_is_in_the_schema(report_dict):
+    # RunTimings writes `<stage>_seconds` for each stage it measured (clone,
+    # planner, and fixes with ENABLE_SUGGESTED_FIXES); the schema allows no others.
+    from drrepo.pipeline import RunTimings
+
+    timings = RunTimings()
+    for stage in ("clone", "planner", "fixes"):
+        with timings.measure(timings.stages, stage):
+            pass
+    validate({**copy.deepcopy(report_dict), "timings": timings.to_dict()})

@@ -160,6 +160,7 @@
         "total_seconds": {"type": "number", "minimum": 0},
         "clone_seconds": {"type": "number", "minimum": 0},
         "planner_seconds": {"type": "number", "minimum": 0},
+        "fixes_seconds": {"type": "number", "minimum": 0, "description": "Since 1.4, with ENABLE_SUGGESTED_FIXES: the suggested-fixes call."},
         "collectors": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
         "categories": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}}
       }

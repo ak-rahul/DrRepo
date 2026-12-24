@@ -38,6 +38,7 @@ from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
 from drrepo.models import Issue, Severity
 from drrepo.recon.files import read_text_file
+from drrepo.recon.secrets import redact_secrets
 from drrepo.untrusted import fence, sanitize
 
 DISPUTED_MARK = "[disputed]"
@@ -115,7 +116,9 @@ def snippet(clone_root: str, issue: Issue) -> str:
         path = resolve_safe_path(Path(clone_root), issue.file)
     except PathEscapesSandboxError:
         return "(cited path is outside the repository)"
-    lines = (read_text_file(path) or "").splitlines()
+    # Redacted before the cut below (fence redacts again, but a key cut short no
+    # longer matches); redaction keeps line breaks, so the numbers still match.
+    lines = redact_secrets(read_text_file(path) or "").splitlines()
     if not lines:
         return "(cited file is empty or unreadable)"
     if issue.line and 1 <= issue.line <= len(lines):

@@ -35,6 +35,19 @@ def test_add_remove_and_list_keep_one_entry_per_repository(tmp_path):
     assert watch.load(path) == ["gitlab.com/g/r"]
 
 
+def test_a_watched_folder_that_is_gone_can_still_be_removed(tmp_path):
+    # `remove` can't parse a deleted folder; it must still match the stored path,
+    # which keeps its case (local paths aren't lower-cased).
+    folder = tmp_path / "Proj"
+    (folder / ".git").mkdir(parents=True)
+    path = tmp_path / "watchlist.json"
+    [name] = watch.add(path, [str(folder)])
+    (folder / ".git").rmdir()
+    folder.rmdir()
+    assert watch.remove(path, [str(folder)]) == [name]
+    assert watch.load(path) == []
+
+
 def test_an_unreadable_list_is_empty(tmp_path):
     path = tmp_path / "watchlist.json"
     path.write_text("{not json", encoding="utf-8")

@@ -51,6 +51,7 @@ from drrepo.errors import (
 )
 from drrepo.log import logger
 from drrepo.models import Category, Issue, Location, Severity, ToolCallTrace
+from drrepo.recon.secrets import redact_secrets
 from drrepo.resilience import is_model_output_error, is_retryable_llm_error, retry_after_seconds
 from drrepo.untrusted import fence, one_line, sanitize, unfence
 
@@ -428,8 +429,11 @@ def _tool_budget_middleware(
 def _spotlight_middleware() -> Any:
     """Mark every tool result as data: sanitized, and inside a `TOOL_OUTPUT` fence
     whose nonce the repository can't guess, so file contents can't pose as the
-    conversation. Errors stay bare (they are DrRepo's own text) but are sanitized,
-    since they can quote a path."""
+    conversation. That includes a tool's own "ERROR: ..." text, which can quote a
+    path, and any output that merely starts with "ERROR" (a file name can). Only
+    results marked `status="error"` stay bare: those are DrRepo's own (a tool
+    that raised, see `_tool_error_middleware`, or a call the agent loop
+    rejected), and are sanitized."""
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
 
@@ -440,7 +444,7 @@ def _spotlight_middleware() -> Any:
             if isinstance(result, ToolMessage) and isinstance(content, str):
                 result.content = (
                     sanitize(content)
-                    if content.startswith("ERROR")
+                    if getattr(result, "status", None) == "error"
                     else fence("TOOL_OUTPUT", content)
                 )
             return result
@@ -514,8 +518,11 @@ def _context_middleware(message_tokens: int) -> list[Any]:
                 and isinstance(content, str)
                 and len(content) > max_chars
             ):
+                # Redacted before the cut: Spotlight's fence redacts again, but a key
+                # cut short there would no longer match.
                 result.content = (
-                    content[:max_chars] + f"\n[truncated at {max_chars} of {len(content)} "
+                    redact_secrets(content)[:max_chars]
+                    + f"\n[truncated at {max_chars} of {len(content)} "
                     "characters to fit the token budget; request a narrower range]"
                 )
             return result

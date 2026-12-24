@@ -236,6 +236,10 @@ def run_semgrep(
             "--quiet",
             "--metrics=off",
             "--disable-version-check",
+            # The repository's .gitignore files don't choose the targets either:
+            # semgrep then neither calls git nor reads them (its docs: tracked
+            # files are scanned anyway, but nothing here should depend on that).
+            "--no-git-ignore",
             # Inline `# nosemgrep` comments are the repository's own suppressions.
             *([] if config is not None and config.trust_repo_suppressions else ["--disable-nosem"]),
             f"--timeout={max(5, timeout // 4)}",

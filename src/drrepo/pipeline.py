@@ -625,6 +625,21 @@ class Workflow:
             # The fallback provider's runtime when the primary can't serve this run.
             llm = ctx.llm.for_role("investigation", label=f"investigation:{category.value}")
             llm = llm.active()
+            while True:
+                try:
+                    return investigate_with(llm)
+                except InvestigationError as e:
+                    # The primary refused the account (daily quota, no credits) or its
+                    # breaker opened mid-investigation: start again on the fallback.
+                    fallback = llm.fallback_for(e.__cause__)
+                    if fallback is None:
+                        raise
+                    ctx.emit(
+                        f"{category.label}: retrying the investigation on the fallback provider"
+                    )
+                    llm = fallback
+
+        def investigate_with(llm: LLMRuntime) -> Any:
             return investigate(
                 category=category,
                 system_prompt=analyst.investigation_prompt,
@@ -808,18 +823,21 @@ class Workflow:
         ctx.timings = RunTimings()
         reused = ctx.reuse_recon
         cloned = reused.take() if reused is not None else None
-        if cloned is not None and reused is not None and reused.clone_result is not None:
-            ctx.emit(f"Reusing the clone and recon of {repo.full_name} from the first pass")
-            clone_result = reused.clone_result
-        else:
-            reused = None
-            if cloned is not None:  # a kept clone without its recon: not usable
-                cloned.cleanup()
-            ctx.emit(f"Cloning {repo.full_name}" + (f" at {ref}" if ref else ""))
-            with ctx.timings.measure(ctx.timings.stages, "clone"):
-                cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
         kept = False
+        # From here this run owns `cloned`: anything raised (a cancel during the
+        # first emit included) must still remove it.
         try:
+            if cloned is not None and reused is not None and reused.clone_result is not None:
+                ctx.emit(f"Reusing the clone and recon of {repo.full_name} from the first pass")
+                clone_result = reused.clone_result
+            else:
+                reused = None
+                if cloned is not None:  # a kept clone without its recon: not usable
+                    stale, cloned = cloned, None
+                    stale.cleanup()
+                ctx.emit(f"Cloning {repo.full_name}" + (f" at {ref}" if ref else ""))
+                with ctx.timings.measure(ctx.timings.stages, "clone"):
+                    cloned, clone_result = clone_repo(repo.html_url, ctx.config, ref)
             removed: list[str] = list(reused.removed_ignore_files) if reused else []
             if cloned:
                 ctx.symbol_index = SymbolIndex(Path(cloned.path))

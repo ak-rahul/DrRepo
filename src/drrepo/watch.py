@@ -9,7 +9,9 @@ repository whose overall score, or any category's, fell by at least `max_drop`
 is flagged; the CLI exits 3 when one is, so a scheduled task can alert on it.
 
 Runs are deterministic unless asked otherwise: the same commit then scores the
-same, so a drop means the code changed, not a model's mood.
+same, so a drop means the code changed, not a model's mood. Score history
+compares a run only with earlier runs of the same mode (`report.history.run_mode`),
+so a deterministic watch run is never measured against an LLM-judged audit.
 """
 
 from __future__ import annotations
@@ -99,7 +101,11 @@ def remove(path: Path, repos: list[str]) -> list[str]:
         try:
             wanted.add(_key(RepoRef.parse(repo).full_name))
         except ValueError:
-            wanted.add(repo.strip().lower())
+            # Not parseable any more (a watched folder since moved or deleted): match
+            # the text as `add` stored it, as given and as an absolute path.
+            text = repo.strip()
+            wanted.add(_key(text))
+            wanted.add(_key(str(Path(text).expanduser().absolute())))  # lexical: no resolve
     with _lock:
         current = load(path)
         kept = [name for name in current if _key(name) not in wanted]

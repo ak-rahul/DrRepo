@@ -156,3 +156,16 @@ def test_a_spent_daily_limit_hands_the_run_to_the_fallback_and_counts_only_the_p
     service._record_daily_usage(config, context, reserved)
     entries = json.loads(service.ledger.path.read_text(encoding="utf-8"))
     assert [e["tokens"] for e in entries if e["provider"] == "groq"] == [1000, 50]
+
+
+def test_fallback_for_names_where_a_self_driven_call_retries():
+    # The investigator drives the client itself, so it asks after a failure.
+    llm, _ = runtimes(Client(), Client())
+    role = llm.for_role("investigation", label="investigation:security")
+    quota = http_error(429, "Rate limit reached on tokens per day (TPD)")
+    backup = role.fallback_for(quota)
+    assert backup is not None and backup.label == "fallback:investigation:security"
+    assert llm.breaker is not None and llm.breaker.is_rejecting()  # later calls skip it
+    assert role.fallback_for(http_error(400, "context length")) is None
+    assert role.fallback_for(None) is None
+    assert LLMRuntime(client=Client()).fallback_for(quota) is None  # no fallback configured

@@ -301,6 +301,8 @@ def test_real_bandit_ignores_a_planted_bandit_file(tmp_path):
 def test_semgrep_ignores_nosemgrep_unless_trusted(tmp_path, fake_run):
     run_semgrep(tmp_path)
     assert "--disable-nosem" in fake_run.calls[0]["argv"]
+    # Nor do the repository's .gitignore files pick what semgrep scans.
+    assert "--no-git-ignore" in fake_run.calls[0]["argv"]
     run_semgrep(tmp_path, config=Config(trust_repo_suppressions=True))
     assert "--disable-nosem" not in fake_run.calls[1]["argv"]
 
@@ -321,3 +323,54 @@ def test_redact_secrets_hides_values_and_keeps_placeholders():
     assert "your_api_key_here_123456" in out
     assert "b3BlbnNzaC1rZXk" not in out and "unterminated" not in out
     assert redact_secrets("plain text") == "plain text" and redact_secrets("") == ""
+
+
+def _fake_key(label="RSA"):
+    """A key-shaped block built at run time (the pre-commit key hook scans this file)."""
+    import base64
+
+    body = base64.b64encode(bytes(range(256)) * 3).decode()
+    lines = [body[i : i + 64] for i in range(0, len(body), 64)]
+    dash = "-" * 5
+    header = f"{dash}BEGIN {label} PRIVATE KEY{dash}"
+    footer = f"{dash}END {label} PRIVATE KEY{dash}"
+    return header, lines, footer
+
+
+def test_a_header_literal_in_source_redacts_only_the_header():
+    from drrepo.recon.secrets import redact_secrets
+
+    header, _lines, footer = _fake_key()
+    code = f'HEADER = "{header}"\ndef parse(data):\n    return data\nFOOTER = "{footer}"\n'
+    out = redact_secrets(code)
+    assert header not in out
+    assert "def parse(data):\n    return data\n" in out and footer in out
+
+
+def test_a_key_is_redacted_whole_and_keeps_its_line_breaks():
+    from drrepo.recon.secrets import redact_secrets
+
+    header, lines, footer = _fake_key()
+    text = "before\n" + "\n".join([header, *lines, footer]) + "\nafter\n"
+    out = redact_secrets(text)
+    assert not any(line in out for line in lines) and footer not in out
+    assert out.count("\n") == text.count("\n")  # line numbers after it still match
+    assert out.splitlines()[-1] == "after"
+    # Cut short (no footer), and inside a string literal with escaped newlines.
+    assert not any(line in redact_secrets("\n".join([header, *lines[:3]])) for line in lines)
+    escaped = 'k = "' + "\\n".join([header, *lines[:3], footer]) + '"\nnext()'
+    assert redact_secrets(escaped).endswith('"\nnext()') and lines[1] not in redact_secrets(escaped)
+
+
+def test_body_lines_without_their_header_are_redacted():
+    # A line range or search hit from inside a key: no header in the text.
+    from drrepo.recon.secrets import redact_secrets
+
+    _header, lines, _footer = _fake_key()
+    numbered = "\n".join(f"{n:>5}| {line}" for n, line in enumerate(lines[1:5], start=2))
+    out = redact_secrets(numbered)
+    assert not any(line in out for line in lines[1:5]) and "    2| " in out
+    # One such line alone (a token, a digest) and hex digests stay.
+    assert redact_secrets(lines[1]) == lines[1]
+    digests = "\n".join(["sha256:" + "ab" * 32] * 3)
+    assert redact_secrets(digests) == digests

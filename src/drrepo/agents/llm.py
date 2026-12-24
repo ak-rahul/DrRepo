@@ -320,6 +320,17 @@ class LLMRuntime:
             return True
         return isinstance(error, CircuitOpenError)
 
+    def fallback_for(self, error: BaseException | None) -> LLMRuntime | None:
+        """The runtime to retry on after `error` ended a call this runtime drove
+        itself (the investigator's agent loop), or None to give up.
+
+        As for `complete`: an account refusal (which also trips this breaker) or
+        an open breaker moves to the fallback provider; anything else does not.
+        """
+        if self.fallback is None or not isinstance(error, Exception):
+            return None
+        return self.fallback.active() if self._falls_back(error) else None
+
     def for_role(self, role: str, label: str | None = None) -> LLMRuntime:
         """The runtime for one role, recording usage under `label` (default: the role).
 

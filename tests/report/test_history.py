@@ -121,3 +121,36 @@ def test_recorded_runs_carry_their_measured_cost(tmp_path, report_dict):
     report["llm_usage"] = {"by_label": {"investigation:security": 7_000}}
     history.record_run(report, path)
     assert history.load_history(path)[-1]["deep_tokens"] == [7_000]
+
+
+def _with_mode(report, mode):
+    report = dict(report)
+    if mode == "llm":
+        report["llm_usage"] = {"used_tokens": 1200, "max_tokens": 10_000, "remaining_tokens": 8800}
+    return report
+
+
+def test_runs_are_compared_only_with_runs_of_the_same_mode(tmp_path, report_dict):
+    # An LLM-judged audit, then a deterministic run of the same commit: the
+    # documentation judgment moved the first score, so they aren't compared.
+    store = JsonFileStore(tmp_path / "history.json")
+    judged = _with_mode(dict(report_dict, overall_score=report_dict["overall_score"] + 10), "llm")
+    attach_history(judged, store)
+    assert history.run_mode(judged) == "llm"
+    plain = attach_history(dict(report_dict), store)
+    assert history.run_mode(plain) == "deterministic"
+    assert "score_history" not in plain  # no deterministic run before it
+    again = attach_history(dict(report_dict, overall_score=report_dict["overall_score"] - 3), store)
+    assert again["score_history"]["overall_score_delta"] == -3  # vs. the deterministic run
+    assert [r["mode"] for r in store.runs()] == ["llm", "deterministic", "deterministic"]
+
+
+def test_a_record_from_before_modes_still_compares(tmp_path, report_dict):
+    import json
+
+    path = tmp_path / "history.json"
+    record = history.run_record(report_dict)
+    del record["mode"]
+    path.write_text(json.dumps([record]), encoding="utf-8")
+    second = attach_history(dict(report_dict), JsonFileStore(path))
+    assert second["score_history"]["overall_score_delta"] == 0

@@ -32,6 +32,7 @@ from drrepo.log import logger
 from drrepo.models import RepoRef
 from drrepo.report.history import (
     DEFAULT_HISTORY_PATH,
+    comparable_runs,
     compute_deltas,
     load_history,
     normalize_repo_key,
@@ -284,6 +285,9 @@ def attach_history(report: dict[str, Any], store: ReportStore) -> dict[str, Any]
     except (OSError, sqlite3.Error) as e:
         logger.warning(f"Score history not read ({type(e).__name__}: {e})")
         previous = []
+    # Only a run of the same mode: an LLM-judged score against a deterministic one
+    # moves for reasons the code didn't (`run_mode`).
+    previous = comparable_runs(report, previous)
     deltas = compute_deltas(report, previous[-1]) if previous else None
     if deltas is not None:
         report["score_history"] = deltas

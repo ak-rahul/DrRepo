@@ -691,3 +691,59 @@ def test_a_failed_run_keeps_nothing(collectors):
         Workflow().run(REPO, ctx)
     assert handoff.clone is None
     collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_an_investigation_the_primary_refuses_is_retried_on_the_fallback(collectors):
+    # A daily-quota 429 mid-run: the investigation starts again on FALLBACK_PROVIDER
+    # instead of dropping to the shallow pass, and the primary's breaker trips.
+    quota = Exception("Rate limit reached on tokens per day (TPD)")
+    quota.status_code = 429  # type: ignore[attr-defined]
+    refused = InvestigationError("failed: daily quota")
+    refused.__cause__ = quota
+    result = InvestigationResult(summary="from the fallback", issues=[], trace=[])
+    budget = TokenBudget(100_000)
+    ctx = _ctx(budget=budget, breaker=CircuitBreaker(name="primary"))
+    ctx.llm.fallback = LLMRuntime(
+        client=_client(), breaker=CircuitBreaker(name="backup"), budget=budget, provider="b"
+    )
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", side_effect=[refused, result]) as inv,
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        report = Workflow().run(REPO, ctx)
+    first, second = (call.kwargs["llm"] for call in inv.call_args_list)
+    assert first.label == "investigation:security"
+    assert second.label == "fallback:investigation:security" and second.provider == "b"
+    assert ctx.llm.breaker is not None and ctx.llm.breaker.is_rejecting()
+    assert report["category_scores"]["security"]["investigation_depth"] == "deep"
+
+
+def test_an_investigation_failure_without_a_fallback_keeps_the_shallow_pass(collectors):
+    refused = InvestigationError("failed: boom")
+    refused.__cause__ = RuntimeError("boom")
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", side_effect=refused) as inv,
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        report = Workflow().run(REPO, _ctx(budget=TokenBudget(100_000)))
+    assert inv.call_count == 1
+    assert report["category_scores"]["security"]["investigation_depth"] == "shallow"
+
+
+def test_a_cancel_as_a_reused_clone_is_taken_still_removes_it(collectors):
+    handoff = ReconHandoff()
+    first = _ctx(SHALLOW)
+    first.keep_recon = handoff
+    Workflow().run(REPO, first)
+
+    def cancel_on_reuse(message):
+        if message.startswith("Reusing the clone"):
+            raise RunCancelled
+
+    second = _ctx(SHALLOW, progress=cancel_on_reuse)
+    second.reuse_recon = handoff
+    with pytest.raises(RunCancelled):
+        Workflow().run(REPO, second)
+    collectors["cloned"].cleanup.assert_called_once()  # taken, so this run removed it

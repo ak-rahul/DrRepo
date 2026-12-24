@@ -164,7 +164,7 @@ drrepo watch run --max-drop 2 --json     # tighter threshold, machine-readable r
 drrepo watch remove pallets/flask
 ```
 
-`watch run` audits every watched repository (two at a time, `--workers`) and compares each with its previous run in score history. A repository is flagged `DROP` when its overall score, or any category's, fell by `--max-drop` or more. The exit code is 3 when one was, and 1 when an audit failed, so a scheduled task (cron, Task Scheduler) can alert on it. Runs are deterministic unless you pass `--llm` (summaries) or `--deep` (investigations): the same commit then scores the same, so a drop means the code changed. The first run of a repository has nothing to compare with. Score history must be on (`ENABLE_SCORE_HISTORY`, the default).
+`watch run` audits every watched repository (two at a time, `--workers`) and compares each with its previous run in score history. A repository is flagged `DROP` when its overall score, or any category's, fell by `--max-drop` or more. The exit code is 3 when one was, and 1 when an audit failed, so a scheduled task (cron, Task Scheduler) can alert on it. Runs are deterministic unless you pass `--llm` (summaries) or `--deep` (investigations): the same commit then scores the same, so a drop means the code changed. Each run is compared only with an earlier run of the same mode (deterministic, `--llm`, or `--deep`), so an earlier LLM-judged `drrepo audit` never shows up as a drop. The first run of a repository (in that mode) has nothing to compare with. Score history must be on (`ENABLE_SCORE_HISTORY`, the default).
 
 ## Auditing an organization
 

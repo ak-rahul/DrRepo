@@ -290,3 +290,31 @@ def test_long_globs_are_refused():
 
     with pytest.raises(PathEscapesSandboxError):
         _safe_glob("*" * (MAX_GLOB_LENGTH + 1))
+
+
+def test_secrets_are_redacted_before_a_tool_cuts_its_output(tmp_path, monkeypatch):
+    # A key across read_file's cut point must not leave its first characters behind.
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    monkeypatch.setattr(tools_module, "MAX_READ_CHARS", 30)
+    (tmp_path / "a.py").write_text(f'TOKEN = "{key}"\n', encoding="utf-8")
+    tools = {t.name: t for t in make_file_tools(str(tmp_path))}
+    out = tools["read_file"].invoke({"path": "a.py"})
+    assert "ghp_" not in out and key[:12] not in out
+    # search_code cuts each hit at 200 characters.
+    (tmp_path / "b.py").write_text("x = 1;" * 30 + f' t = "{key}"\n', encoding="utf-8")
+    hit = tools["search_code"].invoke({"pattern": "x = 1"})
+    assert "ghp_" not in hit
+
+
+def test_read_file_and_search_see_a_key_header_from_inside_the_key(tmp_path):
+    import base64
+
+    body = base64.b64encode(bytes(range(256)) * 3).decode()
+    lines = [body[i : i + 64] for i in range(0, len(body), 64)]
+    dash, label = "-" * 5, "RSA " + "PRIVATE KEY"  # split: the pre-commit key hook
+    text = "\n".join([f"{dash}BEGIN {label}{dash}", *lines, f"{dash}END {label}{dash}"])
+    (tmp_path / "server.key").write_text(text + "\n", encoding="utf-8")
+    tools = {t.name: t for t in make_file_tools(str(tmp_path))}
+    part = tools["read_file"].invoke({"path": "server.key", "start_line": 3, "end_line": 3})
+    assert lines[1] not in part and part.startswith("    3| ")
+    assert tools["search_code"].invoke({"pattern": lines[1][:8]}) == "No matches found"

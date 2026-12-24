@@ -119,11 +119,70 @@ def is_fixture_path(rel_path: str) -> bool:
     return any(part.lower() in _FIXTURE_DIRS for part in rel_path.split("/")[:-1])
 
 
-# A whole private key, header to footer (or to the end of the text if cut short).
-_PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----"
-    r"[\s\S]*?(?:-----END (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----|\Z)"
+_PEM_LABEL = r"(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?"
+# Between the pieces of a key: line breaks (real, or escaped in a string literal),
+# indentation, and the quotes, `+` and commas of a key split across literals.
+_PEM_GAP = r"""(?:\s|\\[rn]|["'+,])+"""
+# What a key's body is made of: base64 runs, a padded tail, a PGP checksum, and
+# the RFC 1421 / armor header lines of an encrypted or PGP key. Each piece must
+# end at a gap or the footer, so code after a header literal is never taken.
+_PEM_PIECE = (
+    r"(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\n\\\"']*"
+    r"|[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{1,15}={1,2}|=[A-Za-z0-9+/]{4}"
+    # A short last line: before the footer, or where the text was cut.
+    rf"|[A-Za-z0-9+/]{{1,15}}(?=(?:{_PEM_GAP})?-----END |\Z))"
+    r"""(?=\s|\\[rn]|["'+,]|-----END |\Z)"""
 )
+# A private key: its header, the body pieces that follow it, and its footer when
+# present. Source that only names the header (a PEM parser) loses just the
+# header, never the code after it.
+_PRIVATE_KEY_BLOCK = re.compile(
+    rf"-----BEGIN {_PEM_LABEL}-----"
+    rf"(?:{_PEM_GAP}{_PEM_PIECE})*"
+    rf"(?:(?:{_PEM_GAP})?-----END {_PEM_LABEL}-----)?"
+)
+_KEY_MARK = "[REDACTED Private Key Block]"
+# One full line of a key's body: 64 base64 characters (PEM) or 70 (OpenSSH).
+_BODY_RUN = re.compile(
+    r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{70}|[A-Za-z0-9+/]{64})(?![A-Za-z0-9+/])"
+)
+_BODY_PREFILTER = re.compile(r"[A-Za-z0-9+/]{64}")
+
+
+def _redact_key_block(match: re.Match[str]) -> str:
+    # The line breaks stay, so line numbers after the key still match the file.
+    return _KEY_MARK + "\n" * match.group(0).count("\n")
+
+
+def _is_body_run(token: str) -> bool:
+    # Mixed case and digits: a key's base64, not a hex digest or a word run.
+    return (
+        any(c.isupper() for c in token)
+        and any(c.islower() for c in token)
+        and any(c.isdigit() for c in token)
+    )
+
+
+def _redact_headerless_body(text: str) -> str:
+    """Body lines of a key whose header isn't in `text` (a line range or search
+    hit from inside it): two or more adjacent lines that each hold one full-width
+    base64 run lose that run. One such line alone is left (a hash, a token)."""
+    if not _BODY_PREFILTER.search(text):
+        return text
+    lines = text.split("\n")
+    hits = []
+    for line in lines:
+        found = [m for m in _BODY_RUN.finditer(line) if _is_body_run(m.group(0))]
+        hits.append(found[-1] if found else None)
+    for index, hit in enumerate(hits):
+        neighbours = (
+            hits[index - 1] if index else None,
+            hits[index + 1] if index + 1 < len(hits) else None,
+        )
+        if hit is not None and any(n is not None for n in neighbours):
+            line = lines[index]
+            lines[index] = line[: hit.start()] + _KEY_MARK + line[hit.end() :]
+    return "\n".join(lines)
 
 
 def redact_secrets(text: str) -> str:
@@ -137,7 +196,8 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
     if "-----BEGIN " in text:
-        text = _PRIVATE_KEY_BLOCK.sub("[REDACTED Private Key Block]", text)
+        text = _PRIVATE_KEY_BLOCK.sub(_redact_key_block, text)
+    text = _redact_headerless_body(text)
     for name, _pattern, min_entropy in _SECRET_PATTERNS:
         if name == "Private Key Block":
             continue

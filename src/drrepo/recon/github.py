@@ -122,16 +122,19 @@ def _fetch(full_name: str, token: str) -> dict[str, Any]:
 
 
 def _latest_release_at(repo: Any) -> str | None:
-    """When the latest GitHub release was published; None without one (or unknown)."""
+    """When the latest GitHub release was published; None without one, or when it
+    can't be read: an optional signal, whose lookup failing (rate limit, 5xx,
+    network) must not cost the collector the metadata it already has."""
     from github import GithubException
 
     try:
         release = repo.get_latest_release()
-    except GithubException as e:
-        if e.status in (403, 404):  # rate limited, or no release
-            return None
-        raise
-    when = release.published_at or release.created_at
+        when = release.published_at or release.created_at
+    except (GithubException, OSError) as e:
+        status = getattr(e, "status", None)
+        if status != 404:  # 404: no release
+            logger.info(f"Latest release not read ({type(e).__name__}, status {status})")
+        return None
     return when.isoformat() if when else None
 
 

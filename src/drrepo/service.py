@@ -329,7 +329,9 @@ class AnalysisService:
 
         # The deep pass analyzes the head pass's commit: it takes that pass's clone
         # and recon instead of cloning and scanning the same commit again.
-        handoff = ReconHandoff() if deep and self.llm_client is not None else None
+        # Either provider can serve it: analyze() investigates on the fallback alone.
+        has_llm = self.llm_client is not None or self.fallback_client is not None
+        handoff = ReconHandoff() if deep and has_llm else None
 
         def run(label: str, ref: str | None, keep: ReconHandoff | None = None) -> dict[str, Any]:
             try:
