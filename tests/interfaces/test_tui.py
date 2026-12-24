@@ -77,9 +77,11 @@ class FakeService:
         progress = kwargs["progress"]
         progress("Cloning o/r")
         if self.gate is not None:
-            for _ in range(200):
-                if self.gate.wait(0.01):
-                    break
+            # Held until the test opens the gate (a cancel raises from `progress`).
+            # A cap of 2 s let a slow CI runner see the run finish before it looked;
+            # this one only keeps a broken test from hanging the suite.
+            deadline = time.monotonic() + 60
+            while not self.gate.wait(0.01) and time.monotonic() < deadline:
                 progress("still working")
         progress("Synthesizing report")
         if self.fail:
@@ -719,3 +721,71 @@ def test_key_commands_need_an_env_file():
             assert _current(app) == "text"
 
     _run(scenario())
+
+
+def test_session_only_provider_key_and_fallback_are_never_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr("drrepo.interfaces.health.check_key", lambda config, target: (True, "up"))
+    env = tmp_path / ".env"
+    local = env.with_name(".env.local")
+
+    async def scenario():
+        app = _app(FakeService(), env_file=str(env))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/key openrouter --session")
+            assert app._pending_key == "openrouter" and app._pending_session
+            await _submit(pilot, app, OPENROUTER_KEY)
+            assert app.config.openrouter_api_key == OPENROUTER_KEY
+            await _submit(pilot, app, "/provider openrouter a/b --session")
+            assert app.config.model_provider == "openrouter" and app.config.model_for() == "a/b"
+            assert "(session)" in str(app.query_one("#topbar", Static).render())
+            await _submit(pilot, app, "/fallback groq --session")
+            assert app.config.fallback_provider == "groq"
+            assert not local.exists()  # nothing written
+
+            await _submit(pilot, app, "/session")
+            log = app.query_one("#text", RichLog)
+            await _until(
+                pilot, lambda: any("MODEL_PROVIDER=openrouter" in line.text for line in log.lines)
+            )
+            assert not any(OPENROUTER_KEY in line.text for line in log.lines)  # masked
+
+            await _submit(pilot, app, "/session reset")
+            assert app.config == app._saved_config and app.config.openrouter_api_key == ""
+            assert app.config.model_provider == "groq" and app.config.fallback_provider == ""
+            assert "(session)" not in str(app.query_one("#topbar", Static).render())
+
+    _run(scenario())
+    assert not local.exists()
+
+
+def test_a_saved_provider_survives_session_reset_and_brings_its_defaults(tmp_path):
+    from drrepo.config import provider_default
+
+    env = tmp_path / ".env"
+
+    async def scenario():
+        # Started on Anthropic (defaults as from_env would give them).
+        start = Config().with_provider("anthropic")
+        app = DrRepoApp(
+            start,
+            service_factory=lambda _c: FakeService(),  # type: ignore[arg-type,return-value]
+            store_factory=lambda _c: FakeStore(),  # type: ignore[arg-type,return-value]
+            env_file=str(env),
+            sources={"model_provider": "environment"},
+        )
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/provider groq")
+            limit = provider_default("groq", "llm_daily_token_limit")
+            assert app.config.model_provider == "groq"
+            assert app._saved_config.model_provider == "groq"
+            await _submit(pilot, app, "/provider openai --session")
+            await _submit(pilot, app, "/session reset")
+            assert app.config.model_provider == "groq"  # the saved choice stays
+            assert app.config.llm_daily_token_limit == limit
+            await _submit(pilot, app, "/fallback off")
+            assert app.config.fallback_provider == ""
+
+    _run(scenario())
+    text = env.with_name(".env.local").read_text(encoding="utf-8")
+    assert "MODEL_PROVIDER='groq'" in text and "FALLBACK_PROVIDER=''" in text
+    assert "openai" not in text

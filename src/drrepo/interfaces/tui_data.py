@@ -9,6 +9,7 @@ the app renders it as `rich.text.Text`, never as markup.
 from __future__ import annotations
 
 import shlex
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -276,18 +277,27 @@ COMMANDS = {
     ),
     "keys": CommandSpec("/keys", "which API keys are set (masked) and the active provider"),
     "key": CommandSpec(
-        "/key <" + "|".join(KEY_TARGETS) + ">",
-        "paste a key at a hidden prompt; saved to .env.local and checked",
+        "/key <" + "|".join(KEY_TARGETS) + "> [--session]",
+        "paste a key at a hidden prompt; saved to .env.local (--session: this session only)",
     ),
     "provider": CommandSpec(
-        "/provider <" + "|".join(SUPPORTED_PROVIDERS) + "> [model]",
-        "switch the LLM provider (and model); saved to .env.local",
+        "/provider <" + "|".join(SUPPORTED_PROVIDERS) + "> [model] [--session]",
+        "switch the LLM provider (and model); saved to .env.local (--session: not saved)",
+    ),
+    "fallback": CommandSpec(
+        "/fallback <" + "|".join(SUPPORTED_PROVIDERS) + "|off> [model] [--session]",
+        "the provider used when the main one refuses or fails (--session: not saved)",
+    ),
+    "session": CommandSpec(
+        "/session [reset]", "what this session changed without saving; reset undoes it"
     ),
     "theme": CommandSpec("/theme [name]", "switch colour theme (" + ", ".join(THEMES) + ")"),
     "help": CommandSpec("/help", "this list"),
     "clear": CommandSpec("/clear", "back to the start screen"),
     "quit": CommandSpec("/quit", "leave (ctrl+q)"),
 }
+# `/key`, `/provider`, `/fallback`: use it in this session only, never write it.
+SESSION_FLAG = "--session"
 ALIASES = {"q": "quit", "exit": "quit", "h": "help", "?": "help", "analyze": "audit"}
 EXPORT_FORMATS = ("html", "md", "json", "sarif", "cdx", "summary")
 
@@ -403,16 +413,33 @@ def parse_command(text: str) -> Command:
                     error=f"Unknown format {', '.join(unknown)}; choose from {', '.join(EXPORT_FORMATS)}",
                 )
             return Command(name, {"formats": formats})
-        if name == "key":
-            if len(rest) != 1 or rest[0].lower() not in KEY_TARGETS:
+        if name in ("key", "provider", "fallback"):
+            session = SESSION_FLAG in rest
+            rest = [part for part in rest if part != SESSION_FLAG]
+            if any(part.startswith("-") for part in rest):
                 return Command("error", error=f"Usage: {usage}")
-            return Command(name, {"target": rest[0].lower()})
-        if name == "provider":
-            if len(rest) not in (1, 2) or rest[0].lower() not in SUPPORTED_PROVIDERS:
+            if name == "key":
+                if len(rest) != 1 or rest[0].lower() not in KEY_TARGETS:
+                    return Command("error", error=f"Usage: {usage}")
+                return Command(name, {"target": rest[0].lower(), "session": session})
+            choices = (*SUPPORTED_PROVIDERS, "off") if name == "fallback" else SUPPORTED_PROVIDERS
+            if len(rest) not in (1, 2) or rest[0].lower() not in choices:
+                return Command("error", error=f"Usage: {usage}")
+            provider = rest[0].lower()
+            if provider == "off" and len(rest) == 2:
                 return Command("error", error=f"Usage: {usage}")
             return Command(
-                name, {"provider": rest[0].lower(), "model": rest[1] if len(rest) == 2 else ""}
+                name,
+                {
+                    "provider": "" if provider == "off" else provider,
+                    "model": rest[1] if len(rest) == 2 else "",
+                    "session": session,
+                },
             )
+        if name == "session":
+            if rest not in ([], ["reset"]):
+                return Command("error", error=f"Usage: {usage}")
+            return Command(name, {"reset": rest == ["reset"]})
         if name == "theme":
             if rest and rest[0] not in THEMES:
                 return Command(
@@ -434,8 +461,10 @@ class KeyRow:
     role: str  # "provider", "fallback", "GitHub API" or ""
 
 
-def key_rows(config: Config) -> list[KeyRow]:
-    """The `/keys` view: each key masked, and what it's used for in this config."""
+def key_rows(config: Config, session: Iterable[str] = ()) -> list[KeyRow]:
+    """The `/keys` view: each key masked, and what it's used for in this config.
+    Keys in `session` (targets) were given for this session only, and say so."""
+    session = set(session)
     rows = []
     for target, field_name in KEY_TARGETS.items():
         value = getattr(config, field_name)
@@ -447,10 +476,17 @@ def key_rows(config: Config) -> list[KeyRow]:
             role = "fallback"
         else:
             role = ""
-        rows.append(
-            KeyRow(target, "/".join(variables(target)), mask(value) if value else "not set", role)
-        )
+        shown = mask(value) if value else "not set"
+        if target in session:
+            shown += " (this session)"
+        rows.append(KeyRow(target, "/".join(variables(target)), shown, role))
     return rows
+
+
+def session_lines(changes: dict[str, str]) -> list[str]:
+    """The `/session` view: each setting this session changed without saving it,
+    as `NAME=value` (keys arrive masked). Empty when nothing was."""
+    return [f"{name}={value or '(none)'}" for name, value in sorted(changes.items())]
 
 
 def suggest(text: str, recent: list[str]) -> str | None:
@@ -471,8 +507,12 @@ def suggest(text: str, recent: list[str]) -> str | None:
     if head in ("audit", "quick", "diff", "history", "compare") and " " not in tail:
         match = next((r for r in recent if r.lower().startswith(tail.lower()) and r != tail), None)
         return f"/{head} {match}" if match else None
-    if head in ("key", "provider") and " " not in tail:
-        options = KEY_TARGETS if head == "key" else SUPPORTED_PROVIDERS
+    if head in ("key", "provider", "fallback") and " " not in tail:
+        options: Iterable[str] = {
+            "key": KEY_TARGETS,
+            "provider": SUPPORTED_PROVIDERS,
+            "fallback": (*SUPPORTED_PROVIDERS, "off"),
+        }[head]
         match = next((n for n in options if n.startswith(tail.lower()) and n != tail), None)
         return f"/{head} {match}" if match else None
     if head == "theme" and " " not in tail:

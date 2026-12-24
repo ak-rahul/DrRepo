@@ -659,12 +659,21 @@ class DrRepoApp(App[None]):
         store_factory: StoreFactory | None = None,
         theme: str | None = None,
         env_file: str = ".env",
+        sources: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         # Keys and provider changes go to the .env.local beside it ("" = nowhere).
         self.env_file = env_file
+        # Which layer set each setting at start (`Config.from_env_with_sources`): a
+        # real environment variable wins over a value saved to .env.local.
+        self._sources = dict(sources or {})
+        # The configuration as saved, without this session's --session changes,
+        # and those changes (variable -> value, keys masked) for /session.
+        self._saved_config = config
+        self._session_changes: dict[str, str] = {}
         self._pending_key: str | None = None  # /key: the next submission is that key
+        self._pending_session = False  # ... and is for this session only
         self._service_factory = service_factory or _default_service
         self._store_factory = store_factory or _default_store
         self._service: AnalysisService | None = None
@@ -779,6 +788,8 @@ class DrRepoApp(App[None]):
                 one_line(f"{self.config.model_provider} · {self.config.model_for()}", 80),
                 p["foreground"],
             )
+        if self._session_changes:
+            text.append("  (session)", p["warning"])
         text.append(f"   theme {self.theme}", p["foreground-muted"])
         if self.running:
             text.append("   ● running", f"bold {p['accent']}")
@@ -960,9 +971,13 @@ class DrRepoApp(App[None]):
         elif name == "keys":
             self._show_keys()
         elif name == "key":
-            self._ask_key(args["target"])
+            self._ask_key(args["target"], session=args["session"])
         elif name == "provider":
-            self._set_provider(args["provider"], args["model"])
+            self._set_provider(args["provider"], args["model"], session=args["session"])
+        elif name == "fallback":
+            self._set_fallback(args["provider"], args["model"], session=args["session"])
+        elif name == "session":
+            self._reset_session() if args["reset"] else self._show_session()
         elif name == "theme":
             self.theme = args["theme"] or td.next_theme(self.theme)
         elif name == "help":
@@ -1261,56 +1276,88 @@ class DrRepoApp(App[None]):
         active = f"{config.model_provider} · {config.model_for()}"
         if config.fallback_provider:
             active += f"   fallback {config.fallback_provider}"
+        session_keys = [t for t in keys.KEY_TARGETS if keys.variable(t) in self._session_changes]
         lines: list[RenderableType] = [
             Text(one_line(f"provider: {active}", 120)),
             self._table(
                 ("key", "variable", "value", "used as"),
-                [[r.target, r.variable, r.shown, r.role] for r in td.key_rows(config)],
+                [
+                    [r.target, r.variable, r.shown, r.role]
+                    for r in td.key_rows(config, session_keys)
+                ],
             ),
             Text("/key <provider> pastes a key at a hidden prompt", muted),
             Text("/provider <name> [model] switches the provider", muted),
+            Text("/fallback <name|off> [model] sets the fallback provider", muted),
+            Text("add --session to use a key or provider in this session only", muted),
         ]
+        if self._session_changes:
+            lines.append(Text("session-only changes: /session (reset with /session reset)", muted))
         if (local := self._local_env()) is not None:
             lines.append(Text(f"keys file: {local}", muted))
         self._show_text("API keys", lines)
 
-    def _ask_key(self, target: str) -> None:
-        if self._local_env() is None:
-            self.toast("No env file to save keys to (started with --env-file '').", "error")
+    def _ask_key(self, target: str, *, session: bool = False) -> None:
+        if not session and self._local_env() is None:
+            self.toast(
+                "No env file to save keys to (started with --env-file ''): use --session.", "error"
+            )
             return
-        self._pending_key = target
+        self._pending_key, self._pending_session = target, session
         prompt = self.query_one("#prompt", Input)
         prompt.password = True
         prompt.suggester = None  # nothing to complete, and nothing recent to show
-        prompt.placeholder = f"Paste {keys.variable(target)} (hidden), then enter. esc cancels."
+        where = "for this session only" if session else "to save it"
+        prompt.placeholder = (
+            f"Paste {keys.variable(target)} (hidden) {where}, then enter. esc cancels."
+        )
         prompt.focus()
 
     def _end_key_prompt(self) -> None:
-        self._pending_key = None
+        self._pending_key, self._pending_session = None, False
         prompt = self.query_one("#prompt", Input)
         prompt.value = ""
         prompt.password = False
         prompt.placeholder = PROMPT_PLACEHOLDER
         prompt.suggester = PromptSuggester(lambda: self.recent)
 
-    def _apply_config(self, config: Config) -> None:
+    def _apply_config(self, config: Config, saved: Config | None = None) -> None:
         """Use `config` from now on: the next run builds a new service with it (one in
-        progress keeps its own)."""
+        progress keeps its own). `saved` is the new saved configuration, when the
+        change was saved too."""
         self.config = config
+        if saved is not None:
+            self._saved_config = saved
         with self._service_lock:
             self._service = None
         self._topbar()
+        if self.running:
+            self.toast("The run in progress keeps its settings; this applies from the next run.")
+
+    def _warn_if_shadowed(self, field_name: str, variable: str) -> None:
+        """A saved value loses to a real environment variable at the next start."""
+        if self._sources.get(field_name) == "environment":
+            self.toast(
+                f"Saved, but {variable} is also set in the environment, which wins when "
+                "DrRepo next starts. This session uses the new value.",
+                "warning",
+            )
 
     def _save_key(self, raw: str) -> None:
-        target, local = self._pending_key, self._local_env()
+        target, session, local = self._pending_key, self._pending_session, self._local_env()
         self._end_key_prompt()
-        if target is None or local is None:
+        if target is None or (local is None and not session):
             return
+        field_name, name = keys.KEY_TARGETS[target], keys.variable(target)
         try:
             key, warning = keys.validate_key(target, raw)
-            saved: dict[str, Any] = {keys.KEY_TARGETS[target]: key}
-            config = dataclasses.replace(self.config, **saved)
-            if config.use_keyring:
+            changed: dict[str, Any] = {field_name: key}
+            config = dataclasses.replace(self.config, **changed)
+            if session:
+                where = "this session only (not saved)"
+            elif local is None:
+                return
+            elif config.use_keyring:
                 keys.write_keyring(target, key)
                 keys.remove_key(local, target)  # a copy in the file would win
                 where = "the OS keyring"
@@ -1323,8 +1370,15 @@ class DrRepoApp(App[None]):
         except Exception as e:  # a keyring backend's own error
             self.toast(f"Key not saved: the OS keyring refused it ({type(e).__name__})", "error")
             return
-        self._apply_config(config)
-        self.toast(f"{keys.variable(target)} saved to {where} ({keys.mask(key)}). Checking...")
+        if session:
+            self._session_changes[name] = keys.mask(key)
+            self._apply_config(config)
+            self.toast(f"{name} for {where} ({keys.mask(key)}). Checking...")
+        else:
+            self._session_changes.pop(name, None)
+            self._apply_config(config, dataclasses.replace(self._saved_config, **changed))
+            self.toast(f"{name} saved to {where} ({keys.mask(key)}). Checking...")
+            self._warn_if_shadowed(field_name, name)
         if warning:
             self.toast(warning.capitalize(), "warning")
         self._show_keys()
@@ -1340,22 +1394,108 @@ class DrRepoApp(App[None]):
 
         self._background(check, checked)
 
-    def _set_provider(self, provider: str, model: str) -> None:
+    def _set_provider(self, provider: str, model: str, *, session: bool = False) -> None:
+        """`/provider`: the LLM provider (and model) from the next run on; saved to
+        .env.local unless `session`. `Config.with_provider` gives the new provider
+        its own defaults (Groq's free-tier limits, say), as a restart would."""
         local = self._local_env()
-        if local is None:
-            self.toast("No env file to save settings to (started with --env-file '').", "error")
+        if not session and local is None:
+            self.toast(
+                "No env file to save settings to (started with --env-file ''): use --session.",
+                "error",
+            )
             return
         try:
-            config = dataclasses.replace(self.config, model_provider=provider, model_name=model)
-            keys.set_value(local, "MODEL_PROVIDER", provider)
-            keys.set_value(local, "MODEL_NAME", model)
+            config = self.config.with_provider(provider, model)
+            saved = None
+            if not session and local is not None:
+                saved = self._saved_config.with_provider(provider, model)
+                keys.set_value(local, "MODEL_PROVIDER", provider)
+                keys.set_value(local, "MODEL_NAME", model)
         except (ConfigurationError, OSError) as e:
             self.toast(f"Provider not changed: {e}", "error")
             return
-        self._apply_config(config)
-        self.toast(one_line(f"Provider: {provider} · {config.model_for()}", 120))
+        changes = {"MODEL_PROVIDER": provider, "MODEL_NAME": model}
+        for name, value in changes.items():
+            if session:
+                self._session_changes[name] = value
+            else:
+                self._session_changes.pop(name, None)
+        self._apply_config(config, saved)
+        suffix = " (this session only)" if session else ""
+        self.toast(one_line(f"Provider: {provider} · {config.model_for()}{suffix}", 120))
+        if not session:
+            self._warn_if_shadowed("model_provider", "MODEL_PROVIDER")
         if config.validate_for_llm():
             self.toast(f"No {provider} key yet: type /key {provider}", "warning")
+
+    def _set_fallback(self, provider: str, model: str, *, session: bool = False) -> None:
+        """`/fallback`: FALLBACK_PROVIDER ("" = off) and its model, like `/provider`."""
+        local = self._local_env()
+        if not session and local is None:
+            self.toast(
+                "No env file to save settings to (started with --env-file ''): use --session.",
+                "error",
+            )
+            return
+        try:
+            config = self.config.with_fallback(provider, model)
+            saved = None
+            if not session and local is not None:
+                saved = self._saved_config.with_fallback(provider, model)
+                keys.set_value(local, "FALLBACK_PROVIDER", provider)
+                keys.set_value(local, "FALLBACK_MODEL_NAME", config.fallback_model_name)
+        except (ConfigurationError, OSError) as e:
+            self.toast(f"Fallback not changed: {e}", "error")
+            return
+        changes = {"FALLBACK_PROVIDER": provider, "FALLBACK_MODEL_NAME": config.fallback_model_name}
+        for name, value in changes.items():
+            if session:
+                self._session_changes[name] = value
+            else:
+                self._session_changes.pop(name, None)
+        self._apply_config(config, saved)
+        suffix = " (this session only)" if session else ""
+        if not provider:
+            self.toast(f"Fallback provider off{suffix}")
+            return
+        fallback = config.fallback_config()
+        if fallback is None:
+            # Same reasons fallback_config gives no fallback: no key, or the primary.
+            missing = config.with_provider(provider, model).validate_for_llm()
+            reason = (
+                f"no {provider} key yet: type /key {provider}"
+                if missing
+                else "it is the same provider and model as the main one"
+            )
+            self.toast(f"Fallback {provider} set{suffix}, but unused: {reason}", "warning")
+            return
+        self.toast(one_line(f"Fallback: {provider} · {fallback.model_for()}{suffix}", 120))
+        if not session:
+            self._warn_if_shadowed("fallback_provider", "FALLBACK_PROVIDER")
+
+    def _show_session(self) -> None:
+        muted = self.palette["foreground-muted"]
+        lines = td.session_lines(self._session_changes)
+        body: list[RenderableType] = [Text(line) for line in lines] or [
+            Text("Nothing session-only: every setting is as saved.")
+        ]
+        body.append(Text("\n/session reset goes back to the saved settings", muted))
+        self._show_text("session", body)
+
+    def _reset_session(self) -> None:
+        if not self._session_changes:
+            self.toast("Nothing to reset: every setting is as saved.")
+            return
+        self._session_changes.clear()
+        self._apply_config(self._saved_config)
+        self.toast(
+            one_line(
+                f"Back to the saved settings: {self.config.model_provider} · "
+                f"{self.config.model_for()}",
+                120,
+            )
+        )
 
     def _heading(self, text: str) -> Text:
         return Text(f"\n{text}", f"bold {self.palette['secondary']}")
@@ -1816,8 +1956,13 @@ class DrRepoApp(App[None]):
         self.exit()
 
 
-def run(config: Config, theme: str | None = None, env_file: str = ".env") -> int:
-    app = DrRepoApp(config, theme=theme, env_file=env_file)
+def run(
+    config: Config,
+    theme: str | None = None,
+    env_file: str = ".env",
+    sources: dict[str, str] | None = None,
+) -> int:
+    app = DrRepoApp(config, theme=theme, env_file=env_file, sources=sources)
     app.run()
     if app.running and not app.wait_for_run(0):
         print("Stopping the run and removing its clone...", file=sys.stderr)

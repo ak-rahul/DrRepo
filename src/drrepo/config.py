@@ -137,6 +137,24 @@ def _load_defaults() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 _DEFAULTS, _PROVIDER_DEFAULTS = _load_defaults()
 
 
+# Settings some `[providers.<name>]` table sets: they follow the provider when it changes.
+PROVIDER_SETTINGS = frozenset(name for table in _PROVIDER_DEFAULTS.values() for name in table)
+# Settings that name one provider's models or API: cleared when the provider changes.
+_PROVIDER_MODEL_SETTINGS = (
+    "model_name_planner",
+    "model_name_narrative",
+    "model_name_investigation",
+    "model_name_critic",
+    "structured_output_method",
+)
+
+
+def provider_default(provider: str, name: str) -> Any:
+    """What setting `name` is for `provider` when nothing sets it: the provider's
+    `[providers.<name>]` table, else `defaults.toml`."""
+    return _PROVIDER_DEFAULTS.get(provider, {}).get(name, _DEFAULTS[name])
+
+
 def local_env_file(env_file: str | Path) -> Path:
     """The `.env.local` beside `env_file`: loaded first, so its values win."""
     path = Path(env_file)
@@ -469,6 +487,39 @@ class Config:
             "openrouter": self.openrouter_api_key,
         }.get(self.model_provider, "")
 
+    def with_provider(self, provider: str, model: str = "") -> Config:
+        """This configuration with `provider` (and `model`, "" = its default) as the
+        LLM provider, as if MODEL_PROVIDER had named it from the start.
+
+        A setting still at the old provider's default takes the new provider's
+        (`[providers.<name>]`: Groq's free-tier limits must neither follow a switch
+        away from Groq nor be missing after a switch to it); one set to anything
+        else was chosen and is kept. Per-role models and the structured-output
+        method name the old provider's models, so a change of provider clears them.
+
+        Raises:
+            ConfigurationError: an unsupported provider (`__post_init__`).
+        """
+        provider = provider.strip().lower()
+        changes: dict[str, Any] = {"model_provider": provider, "model_name": model.strip()}
+        if provider != self.model_provider:
+            changes.update(dict.fromkeys(_PROVIDER_MODEL_SETTINGS, ""))
+            for name in PROVIDER_SETTINGS:
+                if getattr(self, name) == provider_default(self.model_provider, name):
+                    changes[name] = provider_default(provider, name)
+        return dataclasses.replace(self, **changes)
+
+    def with_fallback(self, provider: str, model: str = "") -> Config:
+        """This configuration with FALLBACK_PROVIDER `provider` ("" = none) and its model.
+
+        Raises:
+            ConfigurationError: an unsupported provider (`__post_init__`).
+        """
+        provider = provider.strip().lower()
+        return dataclasses.replace(
+            self, fallback_provider=provider, fallback_model_name=model.strip() if provider else ""
+        )
+
     def fallback_config(self) -> Config | None:
         """This configuration with FALLBACK_PROVIDER as the provider (one model for
         every role), or None without a usable fallback: none set, the same provider
@@ -476,10 +527,9 @@ class Config:
         if not self.fallback_provider:
             return None
         try:
+            # Its own provider's defaults (Groq's free-tier limits, say), like a primary.
             fallback = dataclasses.replace(
-                self,
-                model_provider=self.fallback_provider,
-                model_name=self.fallback_model_name,
+                self.with_provider(self.fallback_provider, self.fallback_model_name),
                 model_name_planner="",
                 model_name_narrative="",
                 model_name_investigation="",

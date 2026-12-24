@@ -220,10 +220,12 @@ def test_key_and_provider_commands_parse_and_complete():
     from drrepo.config import Config
     from drrepo.interfaces import tui_data as td
 
-    assert td.parse_command("/key OpenRouter") == td.Command("key", {"target": "openrouter"})
+    assert td.parse_command("/key OpenRouter") == td.Command(
+        "key", {"target": "openrouter", "session": False}
+    )
     assert td.parse_command("/key nope").name == "error"
     assert td.parse_command("/provider groq") == td.Command(
-        "provider", {"provider": "groq", "model": ""}
+        "provider", {"provider": "groq", "model": "", "session": False}
     )
     assert td.parse_command("/provider openrouter x/y").args["model"] == "x/y"
     assert td.parse_command("/provider nope").name == "error"
@@ -239,3 +241,44 @@ def test_key_and_provider_commands_parse_and_complete():
     assert rows["groq"].role == "provider" and rows["groq"].shown == "gsk_...aaaa"
     assert rows["openrouter"].role == "fallback" and rows["openrouter"].shown == "not set"
     assert rows["github"].variable == "GH_TOKEN/GITHUB_TOKEN"
+
+
+def test_session_flags_fallback_and_session_commands_parse():
+    from drrepo.interfaces import tui_data as td
+
+    assert td.parse_command("/key groq --session").args == {"target": "groq", "session": True}
+    assert td.parse_command("/provider anthropic --session claude-x").args == {
+        "provider": "anthropic",
+        "model": "claude-x",
+        "session": True,
+    }
+    assert td.parse_command("/provider groq --save").name == "error"  # unknown flag
+    assert td.parse_command("/fallback openrouter a/b").args == {
+        "provider": "openrouter",
+        "model": "a/b",
+        "session": False,
+    }
+    assert td.parse_command("/fallback OFF --session").args == {
+        "provider": "",
+        "model": "",
+        "session": True,
+    }
+    assert td.parse_command("/fallback off model").name == "error"
+    assert td.parse_command("/fallback").name == "error"
+    assert td.parse_command("/session").args == {"reset": False}
+    assert td.parse_command("/session reset").args == {"reset": True}
+    assert td.parse_command("/session nope").name == "error"
+    assert td.suggest("/fallback of", []) == "/fallback off"
+    assert td.session_lines({"MODEL_PROVIDER": "anthropic", "MODEL_NAME": ""}) == [
+        "MODEL_NAME=(none)",
+        "MODEL_PROVIDER=anthropic",
+    ]
+
+
+def test_key_rows_mark_session_only_keys():
+    from drrepo.config import Config
+    from drrepo.interfaces import tui_data as td
+
+    rows = {r.target: r for r in td.key_rows(Config(groq_api_key="gsk_" + "a" * 40), ["groq"])}
+    assert rows["groq"].shown == "gsk_...aaaa (this session)"
+    assert rows["openai"].shown == "not set"

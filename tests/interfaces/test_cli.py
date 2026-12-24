@@ -523,7 +523,9 @@ def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
 
     opened = []
     monkeypatch.setattr(
-        tui, "run", lambda config, theme=None, env_file=".env": opened.append(theme) or 0
+        tui,
+        "run",
+        lambda config, theme=None, env_file=".env", sources=None: opened.append(theme) or 0,
     )
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
@@ -547,8 +549,25 @@ def test_tui_logs_to_the_file_only(monkeypatch):
     from drrepo.interfaces import tui
 
     seen = {}
-    monkeypatch.setattr(tui, "run", lambda config, theme=None, env_file=".env": 0)
+    monkeypatch.setattr(tui, "run", lambda config, theme=None, env_file=".env", sources=None: 0)
     monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: seen.update(k))
     assert cli.main(["tui", "--log-file", ""]) == 0
     assert seen["console"] is False and seen["log_file"] is None
+
+
+def test_provider_and_model_flags_apply_to_this_command_only(monkeypatch, tmp_path):
+    import argparse
+
+    monkeypatch.setattr(Config, "from_env", classmethod(lambda cls, env_file=None: Config()))
+    base = {"env_file": str(tmp_path / ".env")}
+    assert cli._load_config(argparse.Namespace(**base)) == Config()
+    switched = cli._load_config(argparse.Namespace(**base, provider="anthropic", model="m"))
+    assert switched.model_provider == "anthropic" and switched.model_for() == "m"
+    model_only = cli._load_config(argparse.Namespace(**base, provider=None, model="other"))
+    assert model_only.model_provider == "groq" and model_only.model_for() == "other"
+    assert not list(tmp_path.iterdir())  # nothing saved
+    parsed = cli.build_parser().parse_args(["audit", "o/r", "--provider", "openrouter"])
+    assert parsed.provider == "openrouter" and parsed.model is None
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["audit", "o/r", "--provider", "mistral"])

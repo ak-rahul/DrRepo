@@ -37,7 +37,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from drrepo.config import Config
+from drrepo.config import SUPPORTED_PROVIDERS, Config
 from drrepo.errors import CloneFailedError, ConfigurationError
 from drrepo.log import configure_logging, logger
 from drrepo.report.exporters import FORMATS
@@ -75,8 +75,17 @@ SUBCOMMANDS = {
 }
 
 
-def _load_config(env_file: str | None) -> Config:
-    return Config.from_env(env_file=env_file or None)
+def _load_config(args: argparse.Namespace) -> Config:
+    """The configuration for this command: env files and variables, then
+    `--provider`/`--model`, which pick the LLM for this command only (nothing is saved)."""
+    config = Config.from_env(env_file=args.env_file or None)
+    provider = getattr(args, "provider", None)
+    model = getattr(args, "model", None)
+    if provider:
+        config = config.with_provider(provider, model or "")
+    elif model:
+        config = config.with_provider(config.model_provider, model)
+    return config
 
 
 # ---------------------------------------------------------------- output ---
@@ -176,7 +185,7 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
 def _run_config(args: argparse.Namespace) -> Config:
     """Config for `audit`, `quick` and `diff`: the environment plus per-run flags; also
     configures logging and warns when there is no LLM."""
-    config = _load_config(args.env_file)
+    config = _load_config(args)
     if getattr(args, "shallow", False):
         config = dataclasses.replace(config, enable_deep_investigation=False)
     if getattr(args, "scan_history", None) is not None:
@@ -384,20 +393,23 @@ def cmd_tui(args: argparse.Namespace) -> int:
         sys.stdout.flush()
     from drrepo.interfaces.tui import run
 
-    config = _load_config(args.env_file)
+    config = _load_config(args)
+    # Which layer set each setting, so the UI can warn when a value it saves will
+    # lose to a real environment variable at the next start.
+    _, sources = Config.from_env_with_sources(args.env_file or None)
     configure_logging(
         config.log_level, log_file=args.log_file, console=False, fmt=config.log_format
     )
     if hint:
         sys.stdout.write("\r" + " " * len(TUI_STARTING) + "\r")
         sys.stdout.flush()
-    return run(config, theme=args.theme, env_file=args.env_file)
+    return run(config, theme=args.theme, env_file=args.env_file, sources=sources)
 
 
 def cmd_health(args: argparse.Namespace) -> int:
     from drrepo.interfaces.health import check_all
 
-    status = check_all(_load_config(args.env_file))
+    status = check_all(_load_config(args))
     if args.json:
         print(json.dumps(status, indent=2))
     else:
@@ -448,7 +460,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             line(False, f"import {module}", str(e))
 
     try:
-        config = _load_config(args.env_file)
+        config = _load_config(args)
         missing = config.validate_for_llm()
         line(
             None if missing else True,
@@ -512,7 +524,7 @@ def cmd_history(args: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
-    runs = open_store(_load_config(args.env_file)).runs(repo.html_url)[-args.limit :]
+    runs = open_store(_load_config(args)).runs(repo.html_url)[-args.limit :]
     if args.json:
         print(json.dumps(runs, indent=2))
         return EXIT_OK
@@ -791,7 +803,7 @@ def cmd_org(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
-    config = _load_config(args.env_file)
+    config = _load_config(args)
     if args.no_history:
         config = dataclasses.replace(config, enable_score_history=False)
     report_formats = _parse_formats(args.report_formats, FORMATS)
@@ -856,7 +868,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     """`drrepo watch add|remove|list|run`: re-audit saved repositories, flag score drops."""
     from drrepo import watch
 
-    config = _load_config(args.env_file)
+    config = _load_config(args)
     path = watch.watch_path(config)
     if args.watch_command == "add":
         try:
@@ -927,7 +939,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     from drrepo.service import AnalysisService
 
     config = dataclasses.replace(
-        _load_config(args.env_file), enable_deep_investigation=False, enable_score_history=False
+        _load_config(args), enable_deep_investigation=False, enable_score_history=False
     )
     configure_logging(
         config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
@@ -977,7 +989,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from drrepo.service import AnalysisService
 
     config = dataclasses.replace(
-        _load_config(args.env_file),
+        _load_config(args),
         enable_deep_investigation=args.deep,
         enable_score_history=False,
     )
@@ -1105,6 +1117,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="dotenv file to load (default: .env); a sibling .env.local is loaded first and wins",
     )
     common.add_argument("--log-file", default="logs/app.log", help="log file path ('' to disable)")
+    common.add_argument(
+        "--provider",
+        choices=SUPPORTED_PROVIDERS,
+        help="LLM provider for this command only (overrides MODEL_PROVIDER; nothing is saved)",
+    )
+    common.add_argument(
+        "--model", help="model for this command only (overrides MODEL_NAME; nothing is saved)"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def audit_arguments(p: argparse.ArgumentParser) -> None:

@@ -178,3 +178,47 @@ def test_env_local_wins_over_env_and_real_variables_win_over_both(tmp_path, monk
 
     monkeypatch.setenv("MODEL_NAME", "from-shell")
     assert Config.from_env(env_file=str(tmp_path / ".env")).model_name == "from-shell"
+
+
+def test_switching_provider_matches_starting_with_it(clean_env, monkeypatch):
+    # /provider and --provider must give what MODEL_PROVIDER would have from the
+    # start: Groq's free-tier limits neither follow a switch away from Groq nor
+    # go missing after a switch to it.
+    groq = Config.from_env(env_file=clean_env)
+    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
+    anthropic = Config.from_env(env_file=clean_env)
+    assert groq.with_provider("anthropic") == anthropic
+    assert anthropic.with_provider("groq") == groq
+    assert anthropic.with_provider("GROQ", " m ").model_name == "m"
+
+
+def test_switching_provider_keeps_what_was_chosen_and_clears_model_names(clean_env, monkeypatch):
+    monkeypatch.setenv("INVESTIGATION_CONTEXT_TOKENS", "20000")  # chosen, not a default
+    config = dataclasses.replace(
+        Config.from_env(env_file=clean_env),
+        model_name_investigation="llama-3.3-70b-versatile",
+        structured_output_method="json_mode",
+    )
+    switched = config.with_provider("openrouter", "a/b")
+    assert switched.investigation_context_tokens == 20000
+    assert switched.llm_max_parallel_investigations == Config().llm_max_parallel_investigations
+    assert switched.model_name_investigation == "" and switched.structured_output_method == ""
+    assert switched.model_for("investigation") == "a/b"
+    # Same provider, new model: nothing else moves.
+    same = config.with_provider("groq", "other")
+    assert same.model_name_investigation == "llama-3.3-70b-versatile"
+    with pytest.raises(ConfigurationError):
+        config.with_provider("mistral")
+
+
+def test_a_fallback_gets_its_own_providers_defaults(clean_env, monkeypatch):
+    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
+    config = dataclasses.replace(
+        Config.from_env(env_file=clean_env), anthropic_api_key="k"
+    ).with_fallback("groq")
+    config = dataclasses.replace(config, groq_api_key="g")
+    fallback = config.fallback_config()
+    assert fallback is not None and fallback.model_provider == "groq"
+    assert fallback.llm_max_parallel_investigations == 1  # Groq's free tier, not Anthropic's
+    assert config.with_fallback("").fallback_config() is None
+    assert config.with_fallback("", "ignored").fallback_model_name == ""
