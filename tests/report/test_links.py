@@ -67,3 +67,19 @@ def test_a_trailing_newline_never_passes_a_check():
     assert GITHUB_REPO_URL.match("https://github.com/o/r\n") is None
     repo = {"url": "https://github.com/o/r", "commit_sha": "a" * 40 + "\n"}
     assert permalink(repo, "a.py") is None
+
+
+def test_gitlab_and_bitbucket_permalinks():
+    from drrepo.report.links import permalink, repo_url
+
+    sha = "b" * 40
+    gitlab = {"url": "https://gitlab.com/a/b/c", "commit_sha": sha}
+    assert (
+        permalink(gitlab, "src/x y.py", 3)
+        == f"https://gitlab.com/a/b/c/-/blob/{sha}/src/x%20y.py#L3"
+    )
+    bitbucket = {"url": "https://bitbucket.org/ws/r", "commit_sha": sha}
+    assert permalink(bitbucket, "a.py", 9) == f"https://bitbucket.org/ws/r/src/{sha}/a.py#lines-9"
+    assert permalink({"url": "https://gitlab.com/a/../b", "commit_sha": sha}, "a.py") is None
+    assert permalink({"url": "file:///D:/src/r", "commit_sha": sha}, "a.py") is None
+    assert repo_url("https://gitlab.com/a/b") and repo_url("https://evil.example/a/b") is None

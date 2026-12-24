@@ -82,7 +82,7 @@ These decisions shape the trade-offs everywhere else. Each says when it is worth
 |---|---|---|
 | A vector database with RAG over repositories | Audits need exact, citable evidence, and the symbol index answers navigation questions better. Indexes of single-use clones cost time and go stale. | A "chat with this repository" feature across sessions is wanted, or evals show the symbol and grep tools failing on very large monorepos. Even then: per commit, in memory. |
 | Running the analyzed project's tests or build | Breaks "never execute analyzed code", and setup varies wildly between projects. | Only as an opt-in mode inside container isolation, with no network and no secrets. |
-| Auto-fix pull requests from agents | Turns an auditor into an author, and validating a patch needs execution. | After grounding and the critic have a measured track record. Start with suggested patches in the report, never pushed. |
+| Auto-fix pull requests from agents | Turns an auditor into an author, and validating a patch needs execution. | After grounding and the critic have a measured track record. Suggested patches in the report (`agents/fixer.py`, opt-in) are the first step: checked against the code, never applied or pushed. |
 | LLM-assigned scores | Violates deterministic-first, and makes evals noisy. | Never for scores. LLM judgment is welcome as notes, ranking or critique. |
 | tree-sitter for the symbol index | Native grammar wheels to audit and pin; Python uses `ast` (exact) and other languages conservative line patterns. | Evals show the line patterns missing definitions that matter. |
 
@@ -124,6 +124,8 @@ Scanners run with `cwd` set to the clone, and every path is rewritten repo-relat
 Every agent's job, inputs, tools and bounds are documented in [agents.md](agents.md); their prompts are the markdown files in `agents/instructions/`.
 
 Agent findings pass a deterministic grounding check (`agents/grounding.py`) before they are merged: fabricated citations are dropped, and unverifiable ones are capped at low severity. Grounded high and critical findings then go to the critic (`agents/critic.py`), which can lower a severity or mark a finding disputed, never raise or remove one. See [agents.md](agents.md#grounding-check).
+
+With `ENABLE_SUGGESTED_FIXES`, `Workflow._suggest_fixes` runs after synthesis while the clone still exists: one structured call (`agents/fixer.py`) proposes a unified diff for the top findings that cite a line, and `check_patch` keeps one only if it is a diff of the cited file alone whose removed and context lines all occur in that file. Kept patches go to `report["suggested_fixes"]`. They never change a score and are never applied.
 
 ## Stage 2: planner (`agents/planner.py`)
 
@@ -172,6 +174,8 @@ LLMRuntime.complete / structured / guarded
 ```
 
 The breaker wraps the retry loop. Investigators follow the same layering per model call (`_model_retry_middleware`), so a tool error or a spent step budget never counts as a provider failure. Neither does a reply that didn't parse (`ValueError`, which covers pydantic and LangChain parser errors: the provider answered) nor a stopped call (a timed-out or cancelled investigation raises a BaseException), so a few slow investigations can't open the circuit for the rest of the run. In half-open state it lets exactly one probe through. Calls already in flight when it opens can each fail once; every later call, including the whole next run, short-circuits.
+
+**Fallback provider** (`FALLBACK_PROVIDER`). `LLMRuntime.fallback` is a second runtime with its own client and breaker and the run's budget. A call goes to it when the primary has no client (no key, or `LLM_DAILY_TOKEN_LIMIT` spent), its breaker rejects, or the provider refused the account (`is_account_error`: 401/402/403 or a daily quota). An account error also trips the primary breaker at once (`CircuitBreaker.trip`), so the next calls skip it. Investigators drive the client themselves, so they take `LLMRuntime.active()` at the start. Fallback usage is recorded under `fallback:<label>` and is left out of the primary's daily ledger.
 
 ## Security model
 

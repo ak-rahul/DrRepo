@@ -12,6 +12,8 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any
 
+from drrepo.config import SUPPORTED_PROVIDERS, Config
+from drrepo.interfaces.keys import KEY_TARGETS, mask, variables
 from drrepo.interfaces.ui_data import matches
 from drrepo.models import RepoRef
 from drrepo.report.synthesis import count_suffix, grade
@@ -272,6 +274,15 @@ COMMANDS = {
     "export": CommandSpec(
         "/export [html,md,json,sarif,cdx]", "write the open report (default html)"
     ),
+    "keys": CommandSpec("/keys", "which API keys are set (masked) and the active provider"),
+    "key": CommandSpec(
+        "/key <" + "|".join(KEY_TARGETS) + ">",
+        "paste a key at a hidden prompt; saved to .env.local and checked",
+    ),
+    "provider": CommandSpec(
+        "/provider <" + "|".join(SUPPORTED_PROVIDERS) + "> [model]",
+        "switch the LLM provider (and model); saved to .env.local",
+    ),
     "theme": CommandSpec("/theme [name]", "switch colour theme (" + ", ".join(THEMES) + ")"),
     "help": CommandSpec("/help", "this list"),
     "clear": CommandSpec("/clear", "back to the start screen"),
@@ -289,7 +300,8 @@ class Command:
 
 
 def _repo(value: str) -> str:
-    """A repository argument as `owner/name`; raises ValueError like `RepoRef.parse`."""
+    """A repository argument as its `full_name` (which `RepoRef.parse` reads back);
+    raises ValueError like `RepoRef.parse`."""
     return RepoRef.parse(value).full_name
 
 
@@ -303,9 +315,17 @@ def parse_command(text: str) -> Command:
         return Command("noop")
     if not text.startswith("/"):
         try:
-            return Command("audit", {"repo": _repo(text.split()[0])})
+            # The whole text first: a pasted local path may hold spaces.
+            try:
+                return Command("audit", {"repo": _repo(text.strip("\"'"))})
+            except ValueError:
+                return Command("audit", {"repo": _repo(text.split()[0])})
         except ValueError:
-            return Command("error", error="Not a GitHub repository. Paste a URL, or type /help.")
+            return Command(
+                "error",
+                error="Not a repository: paste a GitHub, GitLab or Bitbucket URL, "
+                "a local git folder, or type /help.",
+            )
     try:
         words = shlex.split(text[1:])
     except ValueError as e:
@@ -383,6 +403,16 @@ def parse_command(text: str) -> Command:
                     error=f"Unknown format {', '.join(unknown)}; choose from {', '.join(EXPORT_FORMATS)}",
                 )
             return Command(name, {"formats": formats})
+        if name == "key":
+            if len(rest) != 1 or rest[0].lower() not in KEY_TARGETS:
+                return Command("error", error=f"Usage: {usage}")
+            return Command(name, {"target": rest[0].lower()})
+        if name == "provider":
+            if len(rest) not in (1, 2) or rest[0].lower() not in SUPPORTED_PROVIDERS:
+                return Command("error", error=f"Usage: {usage}")
+            return Command(
+                name, {"provider": rest[0].lower(), "model": rest[1] if len(rest) == 2 else ""}
+            )
         if name == "theme":
             if rest and rest[0] not in THEMES:
                 return Command(
@@ -394,6 +424,33 @@ def parse_command(text: str) -> Command:
     if rest:
         return Command("error", error=f"Usage: {usage}")
     return Command(name)
+
+
+@dataclass(frozen=True)
+class KeyRow:
+    target: str
+    variable: str
+    shown: str  # masked key or "not set"
+    role: str  # "provider", "fallback", "GitHub API" or ""
+
+
+def key_rows(config: Config) -> list[KeyRow]:
+    """The `/keys` view: each key masked, and what it's used for in this config."""
+    rows = []
+    for target, field_name in KEY_TARGETS.items():
+        value = getattr(config, field_name)
+        if target == "github":
+            role = "GitHub API"
+        elif target == config.model_provider:
+            role = "provider"
+        elif target == config.fallback_provider:
+            role = "fallback"
+        else:
+            role = ""
+        rows.append(
+            KeyRow(target, "/".join(variables(target)), mask(value) if value else "not set", role)
+        )
+    return rows
 
 
 def suggest(text: str, recent: list[str]) -> str | None:
@@ -413,6 +470,10 @@ def suggest(text: str, recent: list[str]) -> str | None:
         return f"/compare {first} {match}" if match else None
     if head in ("audit", "quick", "diff", "history", "compare") and " " not in tail:
         match = next((r for r in recent if r.lower().startswith(tail.lower()) and r != tail), None)
+        return f"/{head} {match}" if match else None
+    if head in ("key", "provider") and " " not in tail:
+        options = KEY_TARGETS if head == "key" else SUPPORTED_PROVIDERS
+        match = next((n for n in options if n.startswith(tail.lower()) and n != tail), None)
         return f"/{head} {match}" if match else None
     if head == "theme" and " " not in tail:
         match = next((n for n in THEMES if n.startswith(tail) and n != tail), None)

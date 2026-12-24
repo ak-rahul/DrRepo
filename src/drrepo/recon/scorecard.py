@@ -29,7 +29,9 @@ from drrepo.config import Config
 from drrepo.models import CollectorResult, CollectorStatus, RepoRef
 
 NAME = "scorecard"
-API_URL = "https://api.securityscorecards.dev/projects/github.com/{full_name}"
+# Scorecard publishes results for GitHub and GitLab projects.
+API_URL = "https://api.securityscorecards.dev/projects/{host}/{path}"
+SCORED_HOSTS = ("github.com", "gitlab.com")
 
 # Check -> (severity at score 0-2, severity at score 3-5). Scores >= 6 are fine.
 USED_CHECKS: dict[str, tuple[str, str]] = {
@@ -74,11 +76,13 @@ def collect_scorecard(
         repo = RepoRef.parse(repo_url)
     except ValueError as e:
         return CollectorResult(NAME, CollectorStatus.ERROR, detail=str(e))
+    if repo.host not in SCORED_HOSTS:
+        return CollectorResult.skipped(NAME, f"OpenSSF Scorecard doesn't cover {repo.host}")
     client = http_client or httpx.Client(
         timeout=config.collector_timeout_seconds, headers={"User-Agent": "drrepo"}
     )
     try:
-        resp = client.get(API_URL.format(full_name=repo.full_name))
+        resp = client.get(API_URL.format(host=repo.host, path=repo.path))
     except httpx.HTTPError as e:
         return CollectorResult(
             NAME, CollectorStatus.ERROR, detail=f"Scorecard API unreachable: {e}"

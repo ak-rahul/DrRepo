@@ -18,6 +18,9 @@ The tables below list each variable with its default. Invalid values (`ENABLE_SE
 | `OPENAI_API_KEY` | — | required when the provider is `openai` |
 | `ANTHROPIC_API_KEY` | — | required when the provider is `anthropic` |
 | `OPENROUTER_API_KEY` | — | required when the provider is `openrouter` |
+| `USE_KEYRING` | `false` | also read keys from the OS keyring (Windows Credential Manager, macOS Keychain, Secret Service; service `drrepo`, one entry per variable) when the environment and `.env` files don't set them. `drrepo keys set --keyring` stores a key there and turns this on. Needs the `keyring` extra (`uv sync --extra keyring`); an unreadable keyring only leaves the key unset |
+| `FALLBACK_PROVIDER` | empty | a second provider (any of the above, with its key) for when the first can't serve: its circuit breaker opened, it refused the account (daily quota, no credits, rejected key), or `LLM_DAILY_TOKEN_LIMIT` is spent. Its calls show as `fallback:<label>` in `llm_usage.by_label` and don't count toward the primary's daily limit |
+| `FALLBACK_MODEL_NAME` | provider default | the fallback's model, for every role |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server for the `ollama` provider (no key) |
 | `OPENAI_BASE_URL` | empty | any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek, NVIDIA, vLLM…) with `MODEL_PROVIDER=openai`; needs `OPENAI_API_KEY` and `MODEL_NAME` |
 | `STRUCTURED_OUTPUT_METHOD` | empty | how structured outputs are requested: `function_calling`, `json_schema` or `json_mode`. Empty is the provider's default, or `function_calling` with `openrouter` or when `OPENAI_BASE_URL` is set (compatible servers support it more widely) |
@@ -75,6 +78,8 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 |---|---|---|
 | `ENABLE_DEEP_INVESTIGATION` | `true` | `false` = every category shallow (the CLI equivalent is `--shallow`) |
 | `ENABLE_LLM_JUDGMENT` | `true` | bounded LLM judgment that can adjust a score: the documentation rubric, at most ±25 points. `false` = README metrics only |
+| `ENABLE_SUGGESTED_FIXES` | `false` | after the report is built, one LLM call proposes a unified diff for the most severe findings that cite a line (`drrepo audit --fixes` for one run). A patch is kept only if it touches the cited file alone and every removed or context line is in that file; kept ones go to `suggested_fixes`, the Markdown and HTML reports and the terminal UI's `/details`. They are suggestions: never applied, and scores don't change. Budget line `fixes` |
+| `MAX_SUGGESTED_FIXES` | `5` | findings sent to the fixer |
 | `ENABLE_AGENT_CRITIC` | `true` | re-check grounded high/critical agent findings; the critic can lower a severity or mark a finding disputed, never raise or remove one |
 | `MAX_TOOL_CALLS_PER_INVESTIGATOR` | `8` | step budget per investigation |
 | `MAX_AGENT_ISSUES_PER_CATEGORY` | `10` | agent findings kept per investigation, most severe first |
@@ -94,6 +99,7 @@ Setting either license variable replaces the built-in heuristic (copyleft depend
 | `ENFORCE_LLM_TOKEN_BUDGET` | `true` | no LLM call starts that the rest of the budget can't cover: summaries fall back to automated text, an investigation that can't afford its first request is skipped, and one that runs out stops calling tools and submits what it found. `false`: the budget only sizes the plan |
 | `LLM_DAILY_TOKEN_LIMIT` | `0` (`200000` on Groq) | tokens all runs on this machine may use in any 24 hours, per provider (`0` = no limit). Usage is kept in `llm_usage.json` next to the store. A run's budget shrinks to what is left, and runs in progress in the same process hold theirs, so parallel runs (`drrepo org`, API workers) share the limit; with less than one summary's worth left the run is deterministic. Needs `ENABLE_LLM_BUDGET_TRACKING`. `drrepo doctor` shows the last 24 hours' usage |
 | `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION` | `12000` (`30000` on Groq) | expected cost of one deep investigation (a lite one costs half) until score history has measurements; measured estimates stay within ¼× and 4× of this |
+| `LLM_COST_PER_MILLION_TOKENS` | `0` | blended USD price per million tokens, for the estimated cost in `llm_usage.estimated_cost_usd`, the CLI summary and the terminal UI's live meter (`0` = no estimate). One number for input and output, so it is an estimate |
 | `ESTIMATED_TOKENS_PER_SUMMARY` | `1500` | expected cost of one summary, rubric, planner or critic call; the planner sets these aside before sizing investigations, so a tight budget still leaves room for every category's summary |
 | `ENABLE_DEPENDENCY_LOOKUP_CACHE` | `true` | OSV and deps.dev answers, shared by every run in one process |
 | `PERSIST_DEPENDENCY_CACHE` | `true` | also keep unexpired answers in `dependency_cache.json` beside the score history, so separate `drrepo` runs within `DEPENDENCY_CACHE_TTL_SECONDS` skip lookups already made. Delete the file to clear it |

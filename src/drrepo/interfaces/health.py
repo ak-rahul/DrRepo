@@ -8,6 +8,7 @@ explicit `Config` and an injectable `httpx.Client`, so tests use fakes.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -79,9 +80,9 @@ def _timed(name: str, probe: Callable[[], ComponentHealth]) -> ComponentHealth:
     return result
 
 
-def check_llm(config: Config, client: httpx.Client) -> ComponentHealth:
+def check_llm(config: Config, client: httpx.Client, name: str = "") -> ComponentHealth:
     """Reachability of the provider, and that it offers every model configured per role."""
-    name = f"llm_{config.model_provider}"
+    name = name or f"llm_{config.model_provider}"
 
     def probe() -> ComponentHealth:
         missing_key = config.validate_for_llm()
@@ -140,6 +141,17 @@ def check_osv(client: httpx.Client) -> ComponentHealth:
     return _timed("osv_api", probe)
 
 
+def check_key(config: Config, target: str) -> tuple[bool, str]:
+    """(usable, one-line status) for one `drrepo keys` target's key in `config`:
+    "github" or a provider name. Spends no tokens."""
+    with new_client() as http:
+        if target == "github":
+            result = check_github(config, http)
+        else:
+            result = check_llm(dataclasses.replace(config, model_provider=target), http)
+    return result.healthy, result.status + (f" ({result.detail})" if result.detail else "")
+
+
 def new_client() -> httpx.Client:
     """The HTTP client the checks use when none is given."""
     return httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": "drrepo-health"})
@@ -149,8 +161,13 @@ def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, A
     """Run every check; `status` is "healthy" only if all components are up."""
     own_client = client is None
     http = client or new_client()
+    fallback_config = config.fallback_config()
+    fallback = None
     try:
         components = [check_llm(config, http), check_github(config, http), check_osv(http)]
+        if fallback_config is not None:
+            name = f"llm_fallback_{fallback_config.model_provider}"
+            fallback = check_llm(fallback_config, http, name=name)
     finally:
         if own_client:
             http.close()
@@ -161,6 +178,11 @@ def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, A
         overall = "degraded"
     else:
         overall = "unhealthy"
+    if fallback is not None:
+        # A failing fallback weakens the setup but never fails it on its own.
+        if overall == "healthy" and fallback.status != "up":
+            overall = "degraded"
+        components.append(fallback)
     return {
         "status": overall,
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),

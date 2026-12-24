@@ -22,6 +22,7 @@ SECRETS = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "MODEL_PROVIDER",
+    "USE_KEYRING",
 )
 
 
@@ -154,3 +155,79 @@ def test_git_would_commit_only_an_unignored_file_in_a_repository(tmp_path):
     assert cli._git_would_commit(local) is True
     (tmp_path / ".gitignore").write_text(".env.*\n", encoding="utf-8")
     assert cli._git_would_commit(local) is False
+
+
+class FakeKeyring:
+    """The `keyring` API DrRepo uses, over a dict."""
+
+    def __init__(self, fail=False):
+        self.store, self.fail = {}, fail
+
+    def get_password(self, service, name):
+        if self.fail:
+            raise RuntimeError("no backend")
+        return self.store.get((service, name))
+
+    def set_password(self, service, name, value):
+        if self.fail:
+            raise RuntimeError("no backend")
+        self.store[(service, name)] = value
+
+    def delete_password(self, service, name):
+        del self.store[(service, name)]
+
+
+@pytest.fixture
+def fake_keyring(monkeypatch):
+    ring = FakeKeyring()
+    monkeypatch.setitem(sys.modules, "keyring", ring)
+    return ring
+
+
+def test_set_keyring_stores_the_key_there_and_config_reads_it(
+    monkeypatch, env_file, capsys, fake_keyring
+):
+    from drrepo.config import Config
+
+    local = env_file.with_name(".env.local")
+    local.write_text("GROQ_API_KEY=old_copy_in_the_file\n", encoding="utf-8")
+    code = run_keys(monkeypatch, env_file, "set", "groq", "--keyring", "--no-check", stdin=GROQ_KEY)
+    assert code == 0
+    assert fake_keyring.store == {("drrepo", "GROQ_API_KEY"): GROQ_KEY}
+    text = local.read_text(encoding="utf-8")
+    assert "GROQ_API_KEY" not in text and "USE_KEYRING='true'" in text
+    assert GROQ_KEY not in capsys.readouterr().out
+
+    for name in ("GROQ_API_KEY", "USE_KEYRING"):  # a new process: nothing loaded yet
+        os.environ.pop(name, None)
+    config, sources = Config.from_env_with_sources(str(env_file))
+    assert config.use_keyring and config.groq_api_key == GROQ_KEY
+    assert sources["groq_api_key"] == "keyring"
+    os.environ["GROQ_API_KEY"] = "gsk_from_the_shell"  # the environment still wins
+    assert Config.from_env(str(env_file)).groq_api_key == "gsk_from_the_shell"
+    del os.environ["GROQ_API_KEY"]
+
+    assert run_keys(monkeypatch, env_file, "unset", "groq") == 0
+    assert fake_keyring.store == {}
+    assert "removed GROQ_API_KEY from the OS keyring" in capsys.readouterr().out
+
+
+def test_use_keyring_without_the_extra_is_a_configuration_error(monkeypatch, env_file):
+    from drrepo.config import Config
+    from drrepo.errors import ConfigurationError
+
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    os.environ["USE_KEYRING"] = "true"
+    with pytest.raises(ConfigurationError, match="uv sync --extra keyring"):
+        Config.from_env(str(env_file))
+
+
+def test_a_broken_keyring_backend_loses_the_key_not_the_run(monkeypatch, env_file, capsys):
+    from drrepo.config import Config
+
+    monkeypatch.setitem(sys.modules, "keyring", FakeKeyring(fail=True))
+    os.environ["USE_KEYRING"] = "true"
+    assert Config.from_env(str(env_file)).groq_api_key == ""
+    code = run_keys(monkeypatch, env_file, "set", "groq", "--keyring", "--no-check", stdin=GROQ_KEY)
+    assert code == cli.EXIT_ERROR and "keyring refused" in capsys.readouterr().err
+    assert not env_file.with_name(".env.local").exists()

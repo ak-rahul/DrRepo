@@ -66,7 +66,7 @@ def test_an_owner_that_isnt_a_github_login_is_refused_before_any_request(owner):
 
 def test_batch_survives_a_failure_and_ranks_by_score(report_dict):  # noqa: F811
     class Service:
-        def analyze(self, url, deep=False):
+        def analyze(self, url, deep=False, llm=True):
             if url.endswith("broken"):
                 raise ValueError("clone failed")
             score = 80.0 if url.endswith("good") else 40.0

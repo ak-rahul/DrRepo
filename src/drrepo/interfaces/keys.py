@@ -15,7 +15,7 @@ import os
 import re
 from pathlib import Path
 
-from drrepo.config import SECRET_VARIABLES
+from drrepo.config import KEYRING_SERVICE, SECRET_VARIABLES, keyring_module
 
 # `drrepo keys` target -> the Config field it sets.
 KEY_TARGETS = {
@@ -120,6 +120,29 @@ def remove_key(path: Path, target: str) -> list[str]:
     for name in present:
         unset_key(path, name)
     return present
+
+
+def write_keyring(target: str, key: str) -> str:
+    """Save `key` for `target` in the OS keyring; returns the variable it is under.
+
+    Raises:
+        ConfigurationError: the `keyring` extra isn't installed.
+        keyring.errors.KeyringError: no usable keyring backend.
+    """
+    name = variable(target)
+    keyring_module().set_password(KEYRING_SERVICE, name, key)
+    return name
+
+
+def remove_keyring(target: str) -> list[str]:
+    """Remove `target`'s variables from the OS keyring; returns the ones that were there."""
+    keyring = keyring_module()
+    removed = []
+    for name in variables(target):
+        if keyring.get_password(KEYRING_SERVICE, name) is not None:
+            keyring.delete_password(KEYRING_SERVICE, name)
+            removed.append(name)
+    return removed
 
 
 def file_keys(path: Path) -> set[str]:

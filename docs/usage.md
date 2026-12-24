@@ -38,15 +38,20 @@ semgrep is installed as a separate uv tool rather than a project dependency beca
 drrepo quick https://github.com/owner/repo            # fast, deterministic: no LLM call at all
 drrepo https://github.com/owner/repo                  # shorthand for `audit`
 drrepo quick owner/repo                               # `owner/repo` works wherever a URL does
+drrepo https://gitlab.com/group/sub/repo              # GitLab (subgroups too) and Bitbucket work as well
+drrepo ./my-project                                   # a git repository on this machine: its committed code
 drrepo audit https://github.com/owner/repo \
     --description "We're adopting this; focus on auth" \
     --format json,md,sarif -o reports/ --top 15
 ```
 
+**Hosts.** GitHub, GitLab (`gitlab.com`, with subgroups) and Bitbucket (`bitbucket.org`) repositories are cloned anonymously over HTTPS. A path to a local git repository (`./x`, `../x`, `/src/x`, `C:\src\x`, `~/x` or a `file://` URL) is cloned from that folder, so DrRepo audits the last commit (or `--ref`). It never reads uncommitted changes and never writes to the folder. Network paths (`\\host\share`) are refused before anything touches them. Repository metadata (stars, activity, contributors) and the investigators' git-history tools use the GitHub API, so they are skipped elsewhere and the categories that need them report what they can. OpenSSF Scorecard covers GitHub and GitLab. Permalinks point at GitLab and Bitbucket files too. `drrepo org` stays GitHub-only.
+
 | Flag | Effect |
 |---|---|
 | `-d, --description` | context passed to the planner and investigators |
 | `--ref REF` | analyze a branch, tag, or full 40-character commit SHA instead of the default branch |
+| `--fixes` | also propose a patch for the top findings (one more LLM call): checked against the code, shown in the Markdown and HTML reports, never applied |
 | `--shallow` | no deep investigations for this run; LLM summaries and the documentation rubric still run. `drrepo quick` makes no LLM call at all, so the same commit always gets the same scores (`analyze` is an alias of `audit`) |
 | `--format` | any of `json,md,sarif,cdx,summary,html`: `cdx` is a CycloneDX 1.6 SBOM (`.cdx.json`), `summary` a short Markdown summary for PR comments (`.summary.md`), `html` a self-contained page to open in any browser; `''` writes nothing |
 | `-o, --output-dir` | default `reports/`. Files are named `<owner>__<repo>_<UTC timestamp>.<ext>`, e.g. `psf__requests_20261127-091500Z.json` |
@@ -85,7 +90,7 @@ uv run drrepo keys list                             # which keys are set (masked
 uv run drrepo keys unset <provider>                 # remove a key from .env.local
 ```
 
-**API keys.** `drrepo keys set openrouter` asks for the key with hidden input, so it never reaches your shell history. It saves the key to the `.env.local` beside `--env-file` (default `./.env.local`, which git ignores here) and checks it with the provider's model listing, which spends no tokens. A failed check exits 1, but the key stays saved. `--default` also sets `MODEL_PROVIDER`, `--no-check` skips the check, and a key piped on stdin is read instead of the prompt (`pass show openrouter | drrepo keys set openrouter`). Input with spaces, quotes or line breaks is refused, so a paste can't slip a second setting into the file. A key that doesn't start the way that provider's keys do gets a warning, but is saved anyway. You also get a warning if a real environment variable of the same name would win over the file, or if git would commit the file. The key is stored in plain text: anything running as your user can read it. Output shows only its first and last four characters.
+**API keys.** `drrepo keys set openrouter` asks for the key with hidden input, so it never reaches your shell history. It saves the key to the `.env.local` beside `--env-file` (default `./.env.local`, which git ignores here) and checks it with the provider's model listing, which spends no tokens. A failed check exits 1, but the key stays saved. `--default` also sets `MODEL_PROVIDER`, `--no-check` skips the check, and a key piped on stdin is read instead of the prompt (`pass show openrouter | drrepo keys set openrouter`). Input with spaces, quotes or line breaks is refused, so a paste can't slip a second setting into the file. A key that doesn't start the way that provider's keys do gets a warning, but is saved anyway. You also get a warning if a real environment variable of the same name would win over the file, or if git would commit the file. The key is stored in plain text: anything running as your user can read it. With `--keyring` (after `uv sync --extra keyring`) it goes to the OS keyring instead (Windows Credential Manager, macOS Keychain or Secret Service), any copy in `.env.local` is removed, and `USE_KEYRING=true` is written there so DrRepo reads it back. `drrepo keys unset` removes it from both, and the TUI's `/key` follows `USE_KEYRING`. Output shows only the key's first and last four characters.
 
 `doctor` creates nothing: it reports whether `reports/` and `logs/` exist or can be created. With `SCANNER_ISOLATION=container` it checks the container runtime and image and runs `ruff --version` in an offline container. `health-api`, the old name of `serve`, still works and prints a deprecation warning.
 
@@ -107,9 +112,12 @@ uv run drrepo keys unset <provider>                 # remove a key from .env.loc
 | `/details` | the Lead Investigator's plan, LLM token use per step, the model per role, scanner versions, collector status and suppressed findings |
 | `/suppress <reason>` | mark the selected issue a false positive for 90 days (see Suppressions) |
 | `/export [html,md,json,sarif,cdx,summary]` | write the open report to `reports/` (default `html`) |
+| `/keys` | which API keys are set (masked), what each is used for, and the active provider |
+| `/key <groq\|openai\|anthropic\|openrouter\|github>` | paste a key at a hidden prompt (esc cancels); saved to `.env.local`, used at once, and checked without spending tokens |
+| `/provider <name> [model]` | switch the LLM provider (and model) now; saved to `.env.local` as `MODEL_PROVIDER`/`MODEL_NAME` |
 | `/theme [name]` | `phosphor`, `amber`, `synthwave`, `ice`, `paper`, or the next one |
 
-Tab completes commands, theme names and recently audited repositories. While a run goes, a pixel heart beats with an EKG sweep, a readout shows the elapsed time and step count, a beam of light grows with each step, and each finished step is ticked off with its time; esc cancels the run within about a second (running scanners are killed, investigations stop, and the clone is still removed), and a failed run flatlines. The report view counts the score up in pixel digits and stamps in the grade (confetti at 80 and above, a glint from 60, fire under 60), and shows issue counts, a bar per category, and the issues in a table: tab moves to it, `0`-`4` filter by severity, `o` opens the issue on GitHub at the analyzed commit, `e` writes the HTML report, `f` and `s` start a `/find` or `/suppress`. The detail pane under the table shows an issue's location, rule, description, fix and evidence, and for an agent's finding, the tool calls that read the cited file before the agent reported it. ctrl+t cycles themes, f1 lists every key, ctrl+q quits (twice while a run goes; it then waits up to 20 s for the run to stop, so the clone is still removed). The default theme is `TUI_THEME`; `TEXTUAL_ANIMATIONS=none` turns the animations off (every view shows its final frame). The analysis engine takes a few seconds to load, so it loads in the background while the start screen plays, or as soon as you start typing.
+Tab completes commands, theme names and recently audited repositories. While a run goes, a pixel heart beats with an EKG sweep, a readout shows the elapsed time and step count, a live meter shows the tokens used (and the estimated cost with `LLM_COST_PER_MILLION_TOKENS`), a beam of light grows with each step, and each finished step is ticked off with its time; esc cancels the run within about a second (running scanners are killed, investigations stop, and the clone is still removed), and a failed run flatlines. The report view counts the score up in pixel digits and stamps in the grade (confetti at 80 and above, a glint from 60, fire under 60), and shows issue counts, a bar per category, and the issues in a table: tab moves to it, `0`-`4` filter by severity, `o` opens the issue on GitHub at the analyzed commit, `e` writes the HTML report, `f` and `s` start a `/find` or `/suppress`. The detail pane under the table shows an issue's location, rule, description, fix and evidence, and for an agent's finding, the tool calls that read the cited file before the agent reported it. ctrl+t cycles themes, f1 lists every key, ctrl+q quits (twice while a run goes; it then waits up to 20 s for the run to stop, so the clone is still removed). The default theme is `TUI_THEME`; `TEXTUAL_ANIMATIONS=none` turns the animations off (every view shows its final frame). The analysis engine takes a few seconds to load, so it loads in the background while the start screen plays, or as soon as you start typing.
 
 `/compare` shows two repositories side by side: overall and per-category scores with the difference, issue counts by severity, the dependencies both use (with each one's version and advisories) and the rules that fire in both. It reuses each repository's latest report (this session's, else the store's) and audits only one that has none; `--fresh` audits both again.
 
@@ -145,6 +153,18 @@ The image runs as a non-root user, contains `git` and semgrep, and reads credent
 The UI's port is published on `127.0.0.1` only, because the UI has no authentication.
 
 `LOG_FORMAT=json` writes one JSON object per log line, for any of the commands.
+
+## Watching repositories
+
+```bash
+drrepo watch add pallets/flask gitlab.com/group/repo ./my-project   # save them in reports/watchlist.json
+drrepo watch list
+drrepo watch run                         # audit each one; exit 3 if a score fell by 5 or more
+drrepo watch run --max-drop 2 --json     # tighter threshold, machine-readable rows
+drrepo watch remove pallets/flask
+```
+
+`watch run` audits every watched repository (two at a time, `--workers`) and compares each with its previous run in score history. A repository is flagged `DROP` when its overall score, or any category's, fell by `--max-drop` or more. The exit code is 3 when one was, and 1 when an audit failed, so a scheduled task (cron, Task Scheduler) can alert on it. Runs are deterministic unless you pass `--llm` (summaries) or `--deep` (investigations): the same commit then scores the same, so a drop means the code changed. The first run of a repository has nothing to compare with. Score history must be on (`ENABLE_SCORE_HISTORY`, the default).
 
 ## Auditing an organization
 

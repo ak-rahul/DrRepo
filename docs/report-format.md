@@ -6,7 +6,7 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
 
 ```jsonc
 {
-  "schema_version": "1.3",
+  "schema_version": "1.4",
   "repository": {"name", "full_name", "url", "description", "language", "stars", "forks", "license",
                  "commit_sha",   // full SHA of the exact commit analyzed (null if the clone failed)
                  "ref"},         // requested branch/tag/SHA, else the default branch
@@ -30,6 +30,8 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "issues": [Issue, …],                  // all categories, most severe first (suppressed ones excluded)
   "suppressed": [{"issue": Issue, "suppression": {"rule", "path", "reason", "expires", "origin"}}],
   "quick_wins": ["…"],                   // up to 5 distinct low/medium recommendations
+  "suggested_fixes": [{"title", "severity", "category", "source", "rule_id", "file", "line",
+                       "explanation", "patch"}],  // since 1.4: with ENABLE_SUGGESTED_FIXES; never applied
   "dependencies": [{"ecosystem": "PyPI", "name": "jinja2", "version": "3.1.2",
                     "scope": "runtime",    // "runtime" | "dev"
                     "license": "BSD-3-Clause",          // deps.dev; null if unknown or not looked up
@@ -38,12 +40,14 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "collector_status": {"security": {"status": "ok", "detail": null}},
   "provenance": {                        // what produced this report
     "instructions": {"planner": "dbadf608dfea", "security": "…", …},  // hash of each prompt as sent
-    "llm": {"provider": "groq", "model": "…"},                        // null when no LLM was used
+    "llm": {"provider": "groq", "model": "…",                         // null when no LLM was used
+            "fallback": {"provider": "openrouter", "model": "…"}},    // since 1.4: FALLBACK_PROVIDER
     "tools": {"git": "2.47.0", "ruff": "0.17.6", "semgrep": null, …}  // null = not installed
   },
   "llm_usage": {"used_tokens", "max_tokens", "remaining_tokens",       // when budget tracking is on
                 "by_label": {"planner": 900, "critic": 1200, "investigation:security": 9800, …},
                 "deep_estimate": {"tokens": 11000, "source": "history"},   // or "config"
+                "estimated_cost_usd": 0.0123,  // since 1.4: with LLM_COST_PER_MILLION_TOKENS
                 "daily": {"limit", "used_before_run", "note"}},  // since 1.2: with LLM_DAILY_TOKEN_LIMIT
   "score_history": {"previous_timestamp", "previous_commit_sha", "overall_score_delta",
                     "category_score_deltas"},  // when a previous run exists
@@ -104,7 +108,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 ```jsonc
 {
-  "diff_schema_version": "1.0", "report_schema_version": "1.3",
+  "diff_schema_version": "1.0", "report_schema_version": "1.4",
   "repository": {"name", "full_name", "url"},
   "base": {"ref": "main", "commit_sha": "…", "overall_score": 81.0},
   "head": {"ref": "…", "commit_sha": "…", "overall_score": 76.5},

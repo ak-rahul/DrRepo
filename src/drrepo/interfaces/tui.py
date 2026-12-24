@@ -50,14 +50,16 @@ from textual.widget import Widget
 from textual.widgets import ContentSwitcher, DataTable, Footer, Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
-from drrepo.config import Config
-from drrepo.errors import RunCancelled
+from drrepo.config import Config, local_env_file
+from drrepo.errors import ConfigurationError, RunCancelled
+from drrepo.interfaces import keys
 from drrepo.interfaces import tui_data as td
 from drrepo.interfaces import tui_fx as fx
 from drrepo.interfaces import tui_px as px
 from drrepo.interfaces import ui_data as ui
 from drrepo.log import logger
-from drrepo.untrusted import one_line
+from drrepo.untrusted import one_line, sanitize
+from drrepo.usage import token_meter
 from drrepo.version import __version__
 
 if TYPE_CHECKING:
@@ -73,6 +75,7 @@ SESSION_REPORTS = 8  # reports kept in memory to reopen without a read
 CLEANUP_SECONDS = 20.0  # how long quitting mid-run waits for the run to clean up
 SUPPRESS_DAYS = 90  # how long a suppression added from the issue table lasts
 MAX_TABLE_ROWS = 400  # rows a text view lists before it says how many it left out
+PROMPT_PLACEHOLDER = "Paste a GitHub URL or owner/repo, or type / for commands"
 _PALETTE_KEYS = (
     "primary",
     "secondary",
@@ -410,6 +413,8 @@ class RunStatus(FxWidget):
 
     FPS = 24
     message: reactive[str] = reactive("")
+    # The live token meter (`usage.token_meter`), right-aligned on the first row.
+    meter: reactive[str] = reactive("")
     _typed_from = 0
     _ended_at = 0
 
@@ -431,11 +436,15 @@ class RunStatus(FxWidget):
         else:
             icon, icon_style = "✓", f"bold {p['success']}"
         x = canvas.write(0, 0, icon + " ", icon_style)
+        meter = self.meter if len(self.meter) + 12 < width - x else ""
         message = self.message
         if self.animated:
             shown = message[: max(0, self.frame - self._typed_from) * 3]
             message = shown + ("▌" if len(shown) < len(message) else "")
-        canvas.write(x, 0, td.clip(message, width - x), p["foreground"])
+        room = width - x - (len(meter) + 2 if meter else 0)
+        canvas.write(x, 0, td.clip(message, room), p["foreground"])
+        if meter:
+            canvas.write(width - len(meter), 0, meter, p["foreground-muted"])
 
         if height > 1:
             state = "running" if app.running else "failed" if app.run_failed else "done"
@@ -649,9 +658,13 @@ class DrRepoApp(App[None]):
         service_factory: ServiceFactory | None = None,
         store_factory: StoreFactory | None = None,
         theme: str | None = None,
+        env_file: str = ".env",
     ) -> None:
         super().__init__()
         self.config = config
+        # Keys and provider changes go to the .env.local beside it ("" = nowhere).
+        self.env_file = env_file
+        self._pending_key: str | None = None  # /key: the next submission is that key
         self._service_factory = service_factory or _default_service
         self._store_factory = store_factory or _default_store
         self._service: AnalysisService | None = None
@@ -721,7 +734,7 @@ class DrRepoApp(App[None]):
         with Horizontal(id="prompt-row"):
             yield Caret(id="caret")
             yield Input(
-                placeholder="Paste a GitHub URL or owner/repo, or type / for commands",
+                placeholder=PROMPT_PLACEHOLDER,
                 id="prompt",
                 suggester=PromptSuggester(lambda: self.recent),
             )
@@ -899,11 +912,22 @@ class DrRepoApp(App[None]):
             raise RunCancelled
         self._post(self._on_progress, one_line(message, 200))
 
+    def _tokens(self, used: int, limit: int) -> None:
+        """Budget listener (a run thread): the live token meter."""
+        meter = token_meter(used, limit, self.config.llm_cost_per_million_tokens)
+        self._post(self._set_meter, meter)
+
+    def _set_meter(self, meter: str) -> None:
+        self.query_one("#run-status", RunStatus).meter = meter
+
     # --------------------------------------------------------- commands ---
 
     @on(Input.Submitted, "#prompt")
     def _submitted(self, event: Input.Submitted) -> None:
         event.input.value = ""
+        if self._pending_key is not None:
+            self._save_key(event.value)  # never parsed as a command, never echoed
+            return
         self.run_command(event.value)
 
     def run_command(self, value: str) -> None:
@@ -933,6 +957,12 @@ class DrRepoApp(App[None]):
             self.query_one("#recent", OptionList).focus()
         elif name == "export":
             self._export(args["formats"])
+        elif name == "keys":
+            self._show_keys()
+        elif name == "key":
+            self._ask_key(args["target"])
+        elif name == "provider":
+            self._set_provider(args["provider"], args["model"])
         elif name == "theme":
             self.theme = args["theme"] or td.next_theme(self.theme)
         elif name == "help":
@@ -960,7 +990,8 @@ class DrRepoApp(App[None]):
         self.query_one("#run-title", Static).update(Text(f"{title} {repo}"))
         self.query_one("#heartbeat", Heartbeat).flat = False
         self.query_one("#run-log", RichLog).clear()
-        self.query_one("#run-status", RunStatus).message = "Starting"
+        status = self.query_one("#run-status", RunStatus)
+        status.message, status.meter = "Starting", ""
         self._show("run")
         self._topbar()
 
@@ -979,6 +1010,7 @@ class DrRepoApp(App[None]):
             return service.analyze(
                 repo,
                 progress=self._progress,
+                on_tokens=self._tokens,
                 cancel=self._cancel,
                 ref=args.get("ref"),
                 llm=command.name == "audit",
@@ -1218,6 +1250,113 @@ class DrRepoApp(App[None]):
             table.caption = f"{len(rows) - MAX_TABLE_ROWS} more not shown"
         return table
 
+    # ------------------------------------------------------------ keys ---
+
+    def _local_env(self) -> Path | None:
+        return local_env_file(self.env_file) if self.env_file else None
+
+    def _show_keys(self) -> None:
+        muted = self.palette["foreground-muted"]
+        config = self.config
+        active = f"{config.model_provider} · {config.model_for()}"
+        if config.fallback_provider:
+            active += f"   fallback {config.fallback_provider}"
+        lines: list[RenderableType] = [
+            Text(one_line(f"provider: {active}", 120)),
+            self._table(
+                ("key", "variable", "value", "used as"),
+                [[r.target, r.variable, r.shown, r.role] for r in td.key_rows(config)],
+            ),
+            Text("/key <provider> pastes a key at a hidden prompt", muted),
+            Text("/provider <name> [model] switches the provider", muted),
+        ]
+        if (local := self._local_env()) is not None:
+            lines.append(Text(f"keys file: {local}", muted))
+        self._show_text("API keys", lines)
+
+    def _ask_key(self, target: str) -> None:
+        if self._local_env() is None:
+            self.toast("No env file to save keys to (started with --env-file '').", "error")
+            return
+        self._pending_key = target
+        prompt = self.query_one("#prompt", Input)
+        prompt.password = True
+        prompt.suggester = None  # nothing to complete, and nothing recent to show
+        prompt.placeholder = f"Paste {keys.variable(target)} (hidden), then enter. esc cancels."
+        prompt.focus()
+
+    def _end_key_prompt(self) -> None:
+        self._pending_key = None
+        prompt = self.query_one("#prompt", Input)
+        prompt.value = ""
+        prompt.password = False
+        prompt.placeholder = PROMPT_PLACEHOLDER
+        prompt.suggester = PromptSuggester(lambda: self.recent)
+
+    def _apply_config(self, config: Config) -> None:
+        """Use `config` from now on: the next run builds a new service with it (one in
+        progress keeps its own)."""
+        self.config = config
+        with self._service_lock:
+            self._service = None
+        self._topbar()
+
+    def _save_key(self, raw: str) -> None:
+        target, local = self._pending_key, self._local_env()
+        self._end_key_prompt()
+        if target is None or local is None:
+            return
+        try:
+            key, warning = keys.validate_key(target, raw)
+            saved: dict[str, Any] = {keys.KEY_TARGETS[target]: key}
+            config = dataclasses.replace(self.config, **saved)
+            if config.use_keyring:
+                keys.write_keyring(target, key)
+                keys.remove_key(local, target)  # a copy in the file would win
+                where = "the OS keyring"
+            else:
+                keys.write_key(local, target, key)
+                where = local.name
+        except (keys.InvalidKeyError, ConfigurationError, OSError) as e:
+            self.toast(f"Key not saved: {e}", "error")
+            return
+        except Exception as e:  # a keyring backend's own error
+            self.toast(f"Key not saved: the OS keyring refused it ({type(e).__name__})", "error")
+            return
+        self._apply_config(config)
+        self.toast(f"{keys.variable(target)} saved to {where} ({keys.mask(key)}). Checking...")
+        if warning:
+            self.toast(warning.capitalize(), "warning")
+        self._show_keys()
+
+        def check() -> tuple[bool, str]:
+            from drrepo.interfaces.health import check_key
+
+            return check_key(config, target)
+
+        def checked(result: tuple[bool, str]) -> None:
+            usable, status = result
+            self.toast(f"{target} key: {status}", "information" if usable else "error")
+
+        self._background(check, checked)
+
+    def _set_provider(self, provider: str, model: str) -> None:
+        local = self._local_env()
+        if local is None:
+            self.toast("No env file to save settings to (started with --env-file '').", "error")
+            return
+        try:
+            config = dataclasses.replace(self.config, model_provider=provider, model_name=model)
+            keys.set_value(local, "MODEL_PROVIDER", provider)
+            keys.set_value(local, "MODEL_NAME", model)
+        except (ConfigurationError, OSError) as e:
+            self.toast(f"Provider not changed: {e}", "error")
+            return
+        self._apply_config(config)
+        self.toast(one_line(f"Provider: {provider} · {config.model_for()}", 120))
+        if config.validate_for_llm():
+            self.toast(f"No {provider} key yet: type /key {provider}", "warning")
+
     def _heading(self, text: str) -> Text:
         return Text(f"\n{text}", f"bold {self.palette['secondary']}")
 
@@ -1318,6 +1457,21 @@ class DrRepoApp(App[None]):
             return
         p = self.palette
         lines: list[RenderableType] = []
+        if fixes := report.get("suggested_fixes"):
+            lines.append(self._heading(f"Suggested fixes ({len(fixes)}): review before applying"))
+            for fix in fixes:
+                where = one_line(f"{fix.get('file')}:{fix.get('line')}", 120)
+                lines.append(Text(f"\n{one_line(fix.get('title'), 120)}  {where}", "bold"))
+                lines.append(Text(sanitize(fix.get("explanation", ""))))
+                for row in sanitize(fix.get("patch", "")).splitlines():
+                    style = (
+                        p["success"]
+                        if row.startswith("+")
+                        else p["error"]
+                        if row.startswith("-")
+                        else p["foreground-muted"]
+                    )
+                    lines.append(Text(row, style))
         plan = report.get("investigation_plan") or {}
         if plan:
             lines.append(self._heading("Lead Investigator's plan"))
@@ -1334,7 +1488,14 @@ class DrRepoApp(App[None]):
         if usage:
             lines.append(self._heading("LLM usage"))
             lines.append(
-                Text(f"{usage.get('used_tokens', 0):,} of {usage.get('max_tokens', 0):,} tokens")
+                Text(
+                    f"{usage.get('used_tokens', 0):,} of {usage.get('max_tokens', 0):,} tokens"
+                    + (
+                        f" (~${usage['estimated_cost_usd']:.4f})"
+                        if isinstance(usage.get("estimated_cost_usd"), (int, float))
+                        else ""
+                    )
+                )
             )
             rows = ui.usage_rows(report)
             if rows:
@@ -1636,6 +1797,10 @@ class DrRepoApp(App[None]):
         self._show_text("help", lines)
 
     def action_escape(self) -> None:
+        if self._pending_key is not None:
+            self._end_key_prompt()
+            self.toast("Key not saved.")
+            return
         if self.running:
             self._cancel.set()
             self.query_one("#run-status", RunStatus).message = "Cancelling"
@@ -1651,8 +1816,8 @@ class DrRepoApp(App[None]):
         self.exit()
 
 
-def run(config: Config, theme: str | None = None) -> int:
-    app = DrRepoApp(config, theme=theme)
+def run(config: Config, theme: str | None = None, env_file: str = ".env") -> int:
+    app = DrRepoApp(config, theme=theme, env_file=env_file)
     app.run()
     if app.running and not app.wait_for_run(0):
         print("Stopping the run and removing its clone...", file=sys.stderr)

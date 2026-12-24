@@ -155,6 +155,9 @@ def collect_github_metadata(repo_url: str, config: Config) -> CollectorResult:
         ref = RepoRef.parse(repo_url)
     except ValueError as e:
         return CollectorResult(name=NAME, status=CollectorStatus.ERROR, detail=str(e))
+    if not ref.is_github:
+        where = "a local repository" if ref.host == "local" else ref.host
+        return CollectorResult.skipped(NAME, f"not a GitHub repository ({where})")
     from github import GithubException
 
     detail: str | None = None

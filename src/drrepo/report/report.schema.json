@@ -61,6 +61,26 @@
     "issues": {"type": "array", "items": {"$ref": "#/$defs/issue"}},
     "suppressed": {"type": "array", "items": {"$ref": "#/$defs/suppressedIssue"}},
     "quick_wins": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+    "suggested_fixes": {
+      "type": "array",
+      "description": "Since 1.4, with ENABLE_SUGGESTED_FIXES: an LLM-proposed patch per top finding, checked to touch only the cited file and to match its code. Suggestions to review; never applied.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "severity", "file", "line", "explanation", "patch"],
+        "properties": {
+          "title": {"type": "string"},
+          "severity": {"enum": ["critical", "high", "medium", "low"]},
+          "category": {"type": "string"},
+          "source": {"type": "string"},
+          "rule_id": {"type": ["string", "null"]},
+          "file": {"type": "string"},
+          "line": {"type": "integer", "minimum": 1},
+          "explanation": {"type": "string"},
+          "patch": {"type": "string"}
+        }
+      }
+    },
     "dependencies": {
       "type": "array",
       "description": "Package inventory from the analyzed manifests and lockfiles (the source of the CycloneDX SBOM).",
@@ -117,6 +137,7 @@
           "description": "Tokens per budget line: planner, judgment, narrative, critic, investigation:<category>.",
           "additionalProperties": {"type": "integer", "minimum": 0}
         },
+        "estimated_cost_usd": {"type": "number", "minimum": 0, "description": "used_tokens at LLM_COST_PER_MILLION_TOKENS; absent when no price is set."},
         "daily": {"type": "object", "description": "Since 1.2: LLM_DAILY_TOKEN_LIMIT and the tokens used in the 24 hours before this run.", "additionalProperties": false, "required": ["limit", "used_before_run", "note"], "properties": {"limit": {"type": "integer", "minimum": 1}, "used_before_run": {"type": "integer", "minimum": 0}, "note": {"type": "string"}}},
         "deep_estimate": {
           "type": "object",
@@ -281,6 +302,13 @@
               "type": "object",
               "description": "Model used per role (planner/rubric, narrative, investigation, critic).",
               "additionalProperties": {"type": "string"}
+            },
+            "fallback": {
+              "type": "object",
+              "description": "FALLBACK_PROVIDER, when configured: calls it served are under llm_usage.by_label as fallback:<label>.",
+              "additionalProperties": false,
+              "required": ["provider", "model"],
+              "properties": {"provider": {"type": "string"}, "model": {"type": "string"}}
             }
           }
         },

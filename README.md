@@ -7,7 +7,7 @@
 ![mypy: strict](https://img.shields.io/badge/mypy-strict-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE.md)
 
-**Agentic health check for public GitHub repositories.**
+**Agentic health check for public GitHub repositories** (GitLab, Bitbucket and local git folders work too).
 
 DrRepo clones a repository, runs real scanners over it (ruff, bandit, semgrep, a secret scanner, OSV.dev and deps.dev lookups), and gives the results to a *Lead Investigator* LLM agent. That agent decides which categories need a deep, tool-calling investigation. Everything ends up in one scored report: JSON, Markdown, SARIF for GitHub code scanning, or a CycloneDX SBOM.
 

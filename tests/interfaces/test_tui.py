@@ -659,3 +659,63 @@ def test_a_failed_side_task_during_a_run_does_not_fail_the_run():
             await _until(pilot, lambda: app.report is not None)
 
     _run(scenario())
+
+
+OPENROUTER_KEY = "sk-or-v1-" + "3f9a1c7e" * 8
+
+
+def test_key_prompt_hides_the_key_saves_it_and_switches_provider(tmp_path, monkeypatch):
+    checked = []
+
+    def fake_check(config, target):
+        checked.append((target, config.openrouter_api_key))
+        return True, "up"
+
+    monkeypatch.setattr("drrepo.interfaces.health.check_key", fake_check)
+    env = tmp_path / ".env"
+
+    async def scenario():
+        service = FakeService()
+        app = _app(service, env_file=str(env))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/key openrouter")
+            prompt = app.query_one("#prompt", Input)
+            assert prompt.password and app._pending_key == "openrouter"
+            await _submit(pilot, app, OPENROUTER_KEY)
+            await _until(pilot, lambda: bool(checked))
+            assert not prompt.password and prompt.placeholder == tui.PROMPT_PLACEHOLDER
+            assert app.config.openrouter_api_key == OPENROUTER_KEY
+            log = app.query_one("#text", RichLog)
+            await _until(pilot, lambda: any("sk-o...1c7e" in line.text for line in log.lines))
+            assert not any(OPENROUTER_KEY in line.text for line in log.lines)
+
+            await _submit(pilot, app, "/provider openrouter anthropic/claude-sonnet-4.5")
+            assert app.config.model_provider == "openrouter"
+            assert app.config.model_for() == "anthropic/claude-sonnet-4.5"
+            assert "openrouter" in str(app.query_one("#topbar", Static).render())
+
+            await _submit(pilot, app, "/key groq")
+            await pilot.press("escape")
+            assert app._pending_key is None and not prompt.password
+
+            await _submit(pilot, app, "/key groq")
+            await _submit(pilot, app, "not a key with spaces")
+            assert app.config.groq_api_key == ""
+
+    _run(scenario())
+    text = env.with_name(".env.local").read_text(encoding="utf-8")
+    assert f"OPENROUTER_API_KEY='{OPENROUTER_KEY}'" in text
+    assert "MODEL_PROVIDER='openrouter'" in text and "GROQ_API_KEY" not in text
+    assert checked == [("openrouter", OPENROUTER_KEY)]
+
+
+def test_key_commands_need_an_env_file():
+    async def scenario():
+        app = _app(FakeService(), env_file="")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/key groq")
+            assert app._pending_key is None
+            await _submit(pilot, app, "/keys")
+            assert _current(app) == "text"
+
+    _run(scenario())

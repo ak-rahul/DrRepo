@@ -105,3 +105,42 @@ def test_parallel_runs_share_the_daily_limit_instead_of_each_seeing_all_of_it(tm
     service._record_daily_usage(config, first, held)
     # The hold is released and what the run really used is in the ledger.
     assert service.daily_tokens_left() == 3800
+
+
+def test_token_meter_and_cost_estimate():
+    from drrepo.usage import estimated_cost, token_meter
+
+    assert estimated_cost(1000, 0.0) is None
+    assert estimated_cost(250_000, 2.0) == 0.5
+    assert token_meter(1234, 60000) == "1,234 / 60,000 tokens"
+    assert token_meter(250_000, 0, 2.0) == "250,000 tokens · ~$0.5000"
+
+
+def test_on_tokens_hears_every_recorded_call_and_a_failing_listener_is_ignored(tmp_path):
+    service, _ = _service(tmp_path, limit=0)
+    heard = []
+    service.analyze(
+        "https://github.com/octo/demo", record_history=False, on_tokens=lambda *a: heard.append(a)
+    )
+    assert heard == [(100, 60000)]
+
+    def broken(_used, _limit):
+        raise RuntimeError("display gone")
+
+    service.analyze("https://github.com/octo/demo", record_history=False, on_tokens=broken)
+
+
+def test_the_summary_shows_tokens_cost_and_fallback_share(capsys):
+    from drrepo.interfaces.cli import print_summary
+
+    usage = {
+        "used_tokens": 1500,
+        "max_tokens": 60000,
+        "remaining_tokens": 58500,
+        "estimated_cost_usd": 0.0015,
+        "by_label": {"planner": 1000, "fallback:narrative": 500},
+    }
+    print_summary({**REPORT, "llm_usage": usage})
+    assert "LLM:      1,500 of 60,000 tokens (~$0.0015), 500 by the fallback provider" in (
+        capsys.readouterr().out
+    )

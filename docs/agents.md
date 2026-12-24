@@ -113,6 +113,17 @@ A high or critical agent finding moves scores, so it gets a second, independent 
 
 The critic can never raise a severity, remove a finding, or touch a scanner finding, and a failed or unaffordable call lowers every severe agent finding it should have judged to medium (as for findings it leaves unjudged), so the worst a prompt injection in the analyzed code can achieve is a visible "disputed" agent finding. The category's notes record the verdict counts. `drrepo eval` measures the critic against human labels: how many disputed findings were labeled false positives, and how many labeled false positives it caught. Turn it off with `ENABLE_AGENT_CRITIC=false`.
 
+### Fixer (suggested fixes)
+
+Opt-in (`ENABLE_SUGGESTED_FIXES`, `drrepo audit --fixes`). After the report is built, and while the clone still exists, the top `MAX_SUGGESTED_FIXES` findings that cite a file and line (critical, high or medium; disputed and unverified ones left out) go to the fixer (`agents/fixer.py`, instructions in `fixer.md`) in one structured call with no tools. Each comes with its claim and the code around the line, fenced as data. The fixer may answer a unified diff per finding. `check_patch` keeps a patch only when all of these hold:
+
+- it is a diff of the cited file and no other;
+- every removed and context line occurs in that file exactly;
+- it has a hunk header and changes something;
+- it fits the size caps.
+
+A secret in the file reaches the model redacted, so a patch that tries to remove it fails the match and is dropped. Kept patches go to `suggested_fixes`. They are never applied, never pushed, and never change a score. A failed call adds a progress note and nothing else.
+
 ### Score bound
 
 Agent findings lower a category score by at most 25 points (`MAX_AGENT_PENALTY`, the mirror of the documentation rubric's ±25). Deterministic findings are not bounded. When the bound applies, the category notes say so. Agent recommendations never enter the report's quick wins.
@@ -142,6 +153,7 @@ The category's notes show the verdict counts and the score change, for example "
 src/drrepo/agents/instructions/
   planner.md          ## System
   critic.md           ## System
+  fixer.md            ## System
   shared.md           ## Narrative rules, ## Investigation rules
   security.md         ## Narrative, ## Investigation
   code_quality.md     ...

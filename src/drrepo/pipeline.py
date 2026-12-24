@@ -44,6 +44,8 @@ from drrepo.agents.analysts.base import (
     merge_issues,
 )
 from drrepo.agents.critic import review as critic_review
+from drrepo.agents.fixer import FixResult
+from drrepo.agents.fixer import suggest as suggest_fixes
 from drrepo.agents.grounding import ground_issues
 from drrepo.agents.investigator import investigate
 from drrepo.agents.llm import LLMRuntime
@@ -85,6 +87,7 @@ from drrepo.report.suppressions import (
 from drrepo.report.suppressions import apply as apply_suppressions
 from drrepo.report.suppressions import load_file as load_suppression_file
 from drrepo.report.synthesis import dependency_inventory, synthesize_report
+from drrepo.usage import estimated_cost
 from drrepo.version import __version__
 
 ProgressCallback = Callable[[str], None]
@@ -597,7 +600,8 @@ class Workflow:
             "clone_root": clone_root,
             "config": ctx.config,
             "cache": ctx.cache,
-            "repo_full_name": state["repo"].full_name,
+            # Git history tools read the GitHub API.
+            "repo_full_name": state["repo"].full_name if state["repo"].is_github else None,
             "symbol_index": ctx.symbol_index,
             "commit_sha": (collector_data(recon, "repo_clone") or {}).get("commit_sha"),
         }
@@ -605,11 +609,14 @@ class Workflow:
 
         def run_investigation() -> Any:
             ctx.emit(f"{category.label}: {depth.value} investigation started ({len(tools)} tools)")
+            # The fallback provider's runtime when the primary can't serve this run.
+            llm = ctx.llm.for_role("investigation", label=f"investigation:{category.value}")
+            llm = llm.active()
             return investigate(
                 category=category,
                 system_prompt=analyst.investigation_prompt,
                 tools=tools,
-                llm=ctx.llm.for_role("investigation", label=f"investigation:{category.value}"),
+                llm=llm,
                 recon_data={
                     name: r.data
                     for name, r in recon.items()
@@ -622,7 +629,7 @@ class Workflow:
                 context_tokens=ctx.config.investigation_context_tokens,
                 reserve_tokens=ctx.config.max_tokens,
                 max_issues=ctx.config.max_agent_issues_per_category,
-                provider=ctx.config.model_provider,
+                provider=llm.provider or ctx.config.model_provider,
                 token_cap=token_cap,
             )
 
@@ -716,6 +723,23 @@ class Workflow:
                 suppressions += from_repo
                 data["repository"] = len(from_repo)
         return suppressions, CollectorResult("suppressions", CollectorStatus.OK, data, detail)
+
+    @staticmethod
+    def _suggest_fixes(report: Report, ctx: RunContext, clone_root: str | None) -> FixResult | None:
+        """ENABLE_SUGGESTED_FIXES: patches for the top findings (None when off)."""
+        if not ctx.config.enable_suggested_fixes or clone_root is None or not ctx.llm.available:
+            return None
+        ctx.emit("Suggesting fixes")
+        with ctx.timings.measure(ctx.timings.stages, "fixes"):
+            result = suggest_fixes(
+                ctx.llm.for_role("investigation", label="fixes"),
+                report.issues,
+                clone_root,
+                ctx.config.max_suggested_fixes,
+            )
+        if note := result.note():
+            ctx.emit(note)
+        return result
 
     @staticmethod
     def _synthesize(state: State, ctx: RunContext) -> Report:
@@ -818,6 +842,8 @@ class Workflow:
             state["investigation_plan"] = self._plan(state, ctx)
             self._categories(state, ctx)
             synthesized = self._synthesize(state, ctx)
+            # Patches are checked against the clone, so this runs before its cleanup.
+            fixes = self._suggest_fixes(synthesized, ctx, str(cloned.path) if cloned else None)
             if cloned and ctx.keep_recon is not None:
                 ctx.keep_recon.keep(cloned, clone_result, removed, state["collector_results"])
                 kept = True
@@ -825,6 +851,8 @@ class Workflow:
             if cloned and not kept:
                 cloned.cleanup()
         report: dict[str, Any] = synthesized.to_dict()
+        if fixes is not None:
+            report["suggested_fixes"] = fixes.fixes
         report["provenance"] = build_provenance(ctx.config, llm_used=ctx.llm.available)
         if ctx.llm.budget is not None:
             estimate, source = ctx.deep_estimate()
@@ -832,6 +860,11 @@ class Workflow:
                 **ctx.llm.budget.usage(),
                 "deep_estimate": {"tokens": estimate, "source": source},
             }
+            cost = estimated_cost(
+                report["llm_usage"]["used_tokens"], ctx.config.llm_cost_per_million_tokens
+            )
+            if cost is not None:
+                report["llm_usage"]["estimated_cost_usd"] = cost
         report["timings"] = ctx.timings.to_dict()
         ctx.emit("Analysis complete")
         return report

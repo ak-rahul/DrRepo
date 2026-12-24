@@ -125,7 +125,7 @@ def test_accepts_common_forms(url):
     "url",
     [
         "",
-        "https://gitlab.com/octo/demo",
+        "https://example.com/octo/demo",
         "https://github.com/octo",
         "ftp://github.com/octo/demo",
         "https://user:pass@github.com/octo/demo",
@@ -159,3 +159,59 @@ def test_severity_lowered_moves_one_level_and_stops_at_low():
         Severity.LOW,
         Severity.LOW,
     ]
+
+
+@pytest.mark.parametrize(
+    ("url", "host", "owner", "name", "full_name"),
+    [
+        ("https://gitlab.com/group/demo", "gitlab.com", "group", "demo", "gitlab.com/group/demo"),
+        ("gitlab.com/a/b/c/-/tree/main", "gitlab.com", "a/b", "c", "gitlab.com/a/b/c"),
+        ("https://www.gitlab.com/a/b.git", "gitlab.com", "a", "b", "gitlab.com/a/b"),
+        (
+            "https://bitbucket.org/ws/repo/src/main/",
+            "bitbucket.org",
+            "ws",
+            "repo",
+            "bitbucket.org/ws/repo",
+        ),
+    ],
+)
+def test_other_hosts_round_trip_through_full_name(url, host, owner, name, full_name):
+    ref = RepoRef.parse(url)
+    assert (ref.host, ref.owner, ref.name, ref.full_name) == (host, owner, name, full_name)
+    assert RepoRef.parse(ref.full_name) == ref
+    assert ref.html_url == f"https://{full_name}" and ref.clone_url.endswith(".git")
+    assert not ref.is_github
+
+
+def test_a_local_git_folder_is_a_repository(tmp_path, monkeypatch):
+    repo = tmp_path / "my project"
+    (repo / ".git").mkdir(parents=True)
+    ref = RepoRef.parse(str(repo))
+    assert ref.host == "local" and ref.name == "my project"
+    assert ref.full_name == str(repo.resolve()) and RepoRef.parse(ref.full_name) == ref
+    assert ref.clone_url.startswith("file://") and ref.html_url == ref.clone_url
+    monkeypatch.chdir(tmp_path)
+    assert RepoRef.parse("./my project") == ref
+    assert RepoRef.parse(repo.resolve().as_uri()) == ref
+
+
+@pytest.mark.parametrize(
+    "path", ["\\\\host\\share\\repo", "//host/share/repo", "file://host/share"]
+)
+def test_network_paths_are_refused_before_any_lookup(path, monkeypatch):
+    from pathlib import Path
+
+    def touched(*_a, **_k):
+        raise AssertionError("a network path reached the filesystem")
+
+    monkeypatch.setattr(Path, "resolve", touched)
+    with pytest.raises(ValueError, match="Network paths"):
+        RepoRef.parse(path)
+
+
+def test_a_folder_that_isnt_a_git_repository_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="not a git repository"):
+        RepoRef.parse(str(tmp_path))
+    with pytest.raises(ValueError, match="No such folder"):
+        RepoRef.parse(str(tmp_path / "missing"))

@@ -62,6 +62,9 @@ anthropic = [
 ollama = [
     "langchain-ollama>=1.0,<2",
 ]
+keyring = [
+    "keyring>=25",
+]
 
 [dependency-groups]
 dev = [

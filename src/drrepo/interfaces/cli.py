@@ -14,6 +14,8 @@
     drrepo config                             every setting, its value and where it came from
     drrepo keys set <provider> [--default]    save an API key to .env.local (hidden input)
     drrepo keys list | unset <provider>       which keys are set and where; remove one
+    drrepo watch add|remove|list <repo>       repositories to re-audit
+    drrepo watch run [--max-drop 5]           re-audit them; exit 3 when a score dropped
 
 `drrepo <url>` is shorthand for `drrepo audit <url>`; `analyze` is an alias of `audit`.
 A repository is a URL or `owner/repo`.
@@ -69,6 +71,7 @@ SUBCOMMANDS = {
     "history",
     "config",
     "keys",
+    "watch",
 }
 
 
@@ -114,6 +117,17 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
     print(" Issues:   " + ", ".join(f"{n} {sev}" for sev, n in counts.items()))
     if timings := report.get("timings"):
         print(f" Took:     {_timing_line(timings)}")
+    if fixes := report.get("suggested_fixes"):
+        print(f" Fixes:    {len(fixes)} suggested patch(es): see the Markdown or HTML report")
+    if (usage := report.get("llm_usage")) and usage.get("used_tokens"):
+        line = f"{usage['used_tokens']:,} of {usage.get('max_tokens', 0):,} tokens"
+        if (cost := usage.get("estimated_cost_usd")) is not None:
+            line += f" (~${cost:.4f})"
+        if fallback := sum(
+            n for label, n in (usage.get("by_label") or {}).items() if label.startswith("fallback:")
+        ):
+            line += f", {fallback:,} by the fallback provider"
+        print(f" LLM:      {line}")
 
     print("\n Categories")
     for name, cs in report.get("category_scores", {}).items():
@@ -173,6 +187,8 @@ def _run_config(args: argparse.Namespace) -> Config:
         config = dataclasses.replace(config, suppressions_file=args.suppressions)
     if args.trust_repo_suppressions:
         config = dataclasses.replace(config, trust_repo_suppressions=True)
+    if getattr(args, "fixes", False):
+        config = dataclasses.replace(config, enable_suggested_fixes=True)
     configure_logging(
         config.log_level,
         log_file=args.log_file,
@@ -375,7 +391,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
     if hint:
         sys.stdout.write("\r" + " " * len(TUI_STARTING) + "\r")
         sys.stdout.flush()
-    return run(config, theme=args.theme)
+    return run(config, theme=args.theme, env_file=args.env_file)
 
 
 def cmd_health(args: argparse.Namespace) -> int:
@@ -575,18 +591,6 @@ def _git_would_commit(path: Path) -> bool:
     return result.returncode == 1  # 0 ignored, 128 not a repository
 
 
-def _check_saved_key(config: Config, target: str) -> tuple[bool, str]:
-    """(usable, one-line status) for `target`'s key in `config`, spending no tokens."""
-    from drrepo.interfaces.health import check_github, check_llm, new_client
-
-    with new_client() as http:
-        if target == "github":
-            result = check_github(config, http)
-        else:
-            result = check_llm(dataclasses.replace(config, model_provider=target), http)
-    return result.healthy, result.status + (f" ({result.detail})" if result.detail else "")
-
-
 def cmd_keys(args: argparse.Namespace) -> int:
     """`drrepo keys set|list|unset`: API keys in the `.env.local` beside --env-file."""
     from drrepo.config import local_env_file
@@ -611,6 +615,17 @@ def cmd_keys(args: argparse.Namespace) -> int:
     if args.keys_command == "unset":
         removed = keys.remove_key(local, target)
         print(f"removed {', '.join(removed)} from {local}" if removed else f"not in {local}")
+        if config.use_keyring or args.keyring:
+            try:
+                gone = keys.remove_keyring(target)
+            except Exception as e:  # no backend: say so, the file part is done
+                print(f"warning: OS keyring not changed ({type(e).__name__})", file=sys.stderr)
+            else:
+                print(
+                    f"removed {', '.join(gone)} from the OS keyring"
+                    if gone
+                    else "not in the OS keyring"
+                )
         if elsewhere := set(keys.variables(target)) & keys.file_keys(Path(args.env_file)):
             print(
                 f"warning: still set in {args.env_file}: {', '.join(sorted(elsewhere))}",
@@ -627,8 +642,27 @@ def cmd_keys(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     if warning:
         print(f"warning: {warning}", file=sys.stderr)
-    name = keys.write_key(local, target, key)
-    print(f"{name} saved to {local} ({keys.mask(key)})")
+    if args.keyring:
+        try:
+            name = keys.write_keyring(target, key)
+        except ConfigurationError:
+            raise
+        except Exception as e:
+            print(
+                f"error: the OS keyring refused the key ({type(e).__name__}: {e})", file=sys.stderr
+            )
+            return EXIT_ERROR
+        keys.remove_key(local, target)  # a copy in the file would win over the keyring
+        keys.set_value(local, "USE_KEYRING", "true")
+        print(f"{name} saved to the OS keyring ({keys.mask(key)}); USE_KEYRING=true in {local}")
+        if set(keys.variables(target)) & keys.file_keys(Path(args.env_file)):
+            print(
+                f"warning: {args.env_file} also sets it, which wins over the keyring",
+                file=sys.stderr,
+            )
+    else:
+        name = keys.write_key(local, target, key)
+        print(f"{name} saved to {local} ({keys.mask(key)})")
     if args.default and target != "github":
         keys.set_value(local, "MODEL_PROVIDER", target)
         print(f"MODEL_PROVIDER={target} saved to {local}")
@@ -642,12 +676,14 @@ def cmd_keys(args: argparse.Namespace) -> int:
             f"warning: {name} is also set as an environment variable, which wins over the file",
             file=sys.stderr,
         )
-    if _git_would_commit(local):
+    if not args.keyring and _git_would_commit(local):
         print(f"warning: git does not ignore {local}: add it to .gitignore", file=sys.stderr)
     if args.no_check:
         return EXIT_OK
     saved: dict[str, Any] = {field_name: key}
-    usable, status = _check_saved_key(dataclasses.replace(config, **saved), target)
+    from drrepo.interfaces.health import check_key
+
+    usable, status = check_key(dataclasses.replace(config, **saved), target)
     print(f"check: {status}")
     return EXIT_OK if usable else EXIT_ERROR
 
@@ -814,6 +850,73 @@ def cmd_org(args: argparse.Namespace) -> int:
     for result in failed:
         print(f"failed: {result.url}: {one_line(result.error)}", file=sys.stderr)
     return EXIT_ERROR if failed else EXIT_OK
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """`drrepo watch add|remove|list|run`: re-audit saved repositories, flag score drops."""
+    from drrepo import watch
+
+    config = _load_config(args.env_file)
+    path = watch.watch_path(config)
+    if args.watch_command == "add":
+        try:
+            added = watch.add(path, args.repos)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        for name in added:
+            print(f"watching {one_line(name)}")
+        if not added:
+            print("already watched")
+        return EXIT_OK
+    if args.watch_command == "remove":
+        removed = watch.remove(path, args.repos)
+        print("\n".join(f"removed {one_line(n)}" for n in removed) or "not watched")
+        return EXIT_OK
+    names = watch.load(path)
+    if args.watch_command == "list":
+        print("\n".join(one_line(n) for n in names) or f"nothing watched ({path})")
+        return EXIT_OK
+
+    if not names:
+        print("nothing watched: add one with `drrepo watch add <repo>`", file=sys.stderr)
+        return EXIT_OK
+    if not config.enable_score_history:
+        print(
+            "warning: ENABLE_SCORE_HISTORY is off, so no run has a previous score to compare",
+            file=sys.stderr,
+        )
+    configure_logging(
+        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+    )
+    from drrepo.batch import run_batch
+    from drrepo.service import AnalysisService
+
+    print(f"Auditing {len(names)} watched repositories", file=sys.stderr)
+    results = run_batch(
+        AnalysisService(config),
+        names,
+        workers=args.workers,
+        deep=args.deep,
+        llm=args.llm or args.deep,
+        progress=_progress(args),
+    )
+    rows = watch.check(names, results, args.max_drop)
+    if args.json:
+        print(json.dumps([row.to_dict() for row in rows], indent=2))
+    else:
+        for row in rows:
+            if row.error:
+                print(f"  FAILED  {one_line(row.repo, 60)}: {one_line(row.error, 120)}")
+                continue
+            change = f"{row.delta:+.1f}" if row.delta is not None else "first run"
+            worst = f", {row.worst_category} {row.worst_delta:+.1f}" if row.worst_category else ""
+            flag = "  DROP  " if row.dropped else "        "
+            print(f"{flag}{one_line(row.repo, 60):<60} {row.score:5.1f} ({change}{worst})")
+    if any(row.dropped for row in rows):
+        print(f"score dropped by {args.max_drop:g} or more", file=sys.stderr)
+        return EXIT_FAIL_UNDER
+    return EXIT_ERROR if any(row.error for row in rows) else EXIT_OK
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
@@ -1005,7 +1108,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def audit_arguments(p: argparse.ArgumentParser) -> None:
-        p.add_argument("repo_url", help="https://github.com/<owner>/<repo> or owner/repo")
+        p.add_argument(
+            "repo_url",
+            help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder",
+        )
         p.add_argument(
             "-d", "--description", default="", help="context/focus for the investigators"
         )
@@ -1061,6 +1167,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip deep investigations (LLM summaries and the rubric still run)",
     )
+    p.add_argument(
+        "--fixes",
+        action="store_true",
+        help="also propose a patch for the top findings (checked, never applied; costs tokens)",
+    )
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser(
@@ -1072,7 +1183,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "diff", parents=[common], help="what changed between two commits (new, worse, fixed)"
     )
-    p.add_argument("repo_url", help="https://github.com/<owner>/<repo>")
+    p.add_argument(
+        "repo_url",
+        help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder",
+    )
     p.add_argument("base", help="branch, tag, or full SHA to compare against, e.g. main")
     p.add_argument(
         "head", nargs="?", help="branch, tag, or full SHA with the change (default: default branch)"
@@ -1145,10 +1259,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quiet", action="store_true", help="no progress or leaderboard output")
     p.set_defaults(func=cmd_org)
 
+    p = sub.add_parser("watch", help="re-audit saved repositories and flag score drops")
+    watch_sub = p.add_subparsers(dest="watch_command", required=True)
+    w = watch_sub.add_parser("add", parents=[common], help="watch repositories")
+    w.add_argument("repos", nargs="+", help="URLs, owner/repo or local git folders")
+    w = watch_sub.add_parser("remove", parents=[common], help="stop watching repositories")
+    w.add_argument("repos", nargs="+")
+    watch_sub.add_parser("list", parents=[common], help="the watched repositories")
+    w = watch_sub.add_parser(
+        "run", parents=[common], help="audit every watched repository; exit 3 on a drop"
+    )
+    w.add_argument(
+        "--max-drop",
+        type=float,
+        default=5.0,
+        help="flag a repository whose overall or category score fell this much (default 5)",
+    )
+    w.add_argument("--llm", action="store_true", help="LLM summaries too (default: deterministic)")
+    w.add_argument("--deep", action="store_true", help="allow LLM investigations (implies --llm)")
+    w.add_argument("--workers", type=int, default=2, help="analyses at once")
+    w.add_argument("--json", action="store_true", help="print the rows as JSON")
+    w.add_argument("-q", "--quiet", action="store_true", help="no progress output")
+    p.set_defaults(func=cmd_watch)
+
     p = sub.add_parser(
         "baseline", parents=[common], help="write current findings as a suppression file"
     )
-    p.add_argument("repo_url", help="https://github.com/<owner>/<repo>")
+    p.add_argument(
+        "repo_url",
+        help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder",
+    )
     p.add_argument("--ref", help="branch, tag, or full commit SHA (default: the default branch)")
     p.add_argument("-o", "--output", default=".drrepo.toml", help="file to write")
     p.add_argument(
@@ -1192,7 +1332,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_label)
 
     p = sub.add_parser("history", parents=[common], help="recorded scores of a repository")
-    p.add_argument("repo", help="https://github.com/<owner>/<repo> or owner/repo")
+    p.add_argument(
+        "repo", help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder"
+    )
     p.add_argument("--limit", type=int, default=20, help="newest runs to show")
     p.add_argument("--json", action="store_true", help="print the run records as JSON")
     p.set_defaults(func=cmd_history)
@@ -1215,8 +1357,14 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("target", choices=list(KEY_TARGETS))
     k.add_argument("--default", action="store_true", help="also make it MODEL_PROVIDER")
     k.add_argument("--no-check", action="store_true", help="don't test the key with the provider")
+    k.add_argument(
+        "--keyring",
+        action="store_true",
+        help="store it in the OS keyring instead of .env.local (needs the keyring extra)",
+    )
     k = keys_sub.add_parser("unset", parents=[common], help="remove a key from .env.local")
     k.add_argument("target", choices=list(KEY_TARGETS))
+    k.add_argument("--keyring", action="store_true", help="also remove it from the OS keyring")
     keys_sub.add_parser("list", parents=[common], help="which keys are set, and where")
     p.set_defaults(func=cmd_keys)
     return parser

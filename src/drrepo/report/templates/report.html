@@ -130,6 +130,19 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
 <ul class="plain">{% for win in quick_wins %}<li class="text">{{ win }}</li>{% endfor %}</ul>
 {% endif %}
 
+{% if fixes %}
+<h2>Suggested fixes ({{ fixes|length }})</h2>
+<p class="text">Proposed by a model and checked to match the cited file. Review before applying.</p>
+{% for fix in fixes %}
+<details class="panel">
+  <summary><span class="sev sev-{{ fix.severity }}">{{ fix.severity }}</span> {{ fix.title }}
+    {% set link = permalink(fix.file, fix.line) %}<span class="mono">{% if link %}<a href="{{ link }}">{{ fix.file }}:{{ fix.line }}</a>{% else %}{{ fix.file }}:{{ fix.line }}{% endif %}</span></summary>
+  <p class="text">{{ fix.explanation }}</p>
+  <pre>{{ fix.patch }}</pre>
+</details>
+{% endfor %}
+{% endif %}
+
 <h2>Issues ({{ report.issues|length }})</h2>
 {% for sev in severities %}
 {% set group = by_severity[sev] %}

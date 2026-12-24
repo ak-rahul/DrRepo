@@ -10,6 +10,13 @@
 #
 # Section names only group the keys; every key is unique across the file.
 
+[secrets]
+# Also read API keys from the OS keyring (Windows Credential Manager, macOS
+# Keychain, Secret Service), service "drrepo", one entry per variable, when the
+# environment and .env files don't set them. `drrepo keys set --keyring` stores
+# a key there and turns this on. Needs the `keyring` extra (uv sync --extra keyring).
+use_keyring = false
+
 [llm]
 model_provider = "groq"             # groq | openai | anthropic | openrouter | ollama
 # Empty model names fall back: role model -> model_name -> the provider's default
@@ -20,6 +27,11 @@ model_name_planner = ""             # Lead Investigator and documentation rubric
 model_name_narrative = ""           # short category summaries
 model_name_investigation = ""       # deep tool-calling investigations
 model_name_critic = ""              # second look at severe agent findings
+# A second provider for when the first can't serve a run: its circuit breaker
+# opened, or it refused the account (daily quota, no credits, rejected key), or
+# LLM_DAILY_TOKEN_LIMIT is spent. Needs that provider's key; "" = no fallback.
+fallback_provider = ""
+fallback_model_name = ""            # empty = the fallback provider's default model
 ollama_base_url = "http://localhost:11434"
 # Any other OpenAI-compatible endpoint (Gemini, Cerebras, Mistral, DeepSeek,
 # NVIDIA...) with MODEL_PROVIDER=openai, OPENAI_API_KEY and MODEL_NAME set.
@@ -76,6 +88,11 @@ enable_deep_investigation = true    # false = every category shallow
 enable_llm_judgment = true          # bounded LLM score adjustment (documentation rubric, +/-25)
 enable_agent_critic = true          # re-check high/critical agent findings
 max_tool_calls_per_investigator = 8
+# Opt-in: after the report is built, one LLM call proposes a patch (unified diff)
+# for the most severe findings that cite a line. Patches are checked against the
+# code and shown as suggestions, never applied. `drrepo audit --fixes` per run.
+enable_suggested_fixes = false
+max_suggested_fixes = 5
 max_agent_issues_per_category = 10  # agent findings kept per investigation, most severe first
 investigator_timeout_seconds = 90   # wall-clock budget per investigation
 llm_max_parallel_investigations = 0 # investigations at once (0 = unlimited)
@@ -104,6 +121,9 @@ enforce_llm_token_budget = true
 llm_daily_token_limit = 0
 # Expected cost of one deep investigation until score history has measurements.
 estimated_tokens_per_deep_investigation = 12000
+# Blended USD price per million tokens (input and output together), for the
+# estimated cost shown in reports and the terminal UI. 0 = don't estimate.
+llm_cost_per_million_tokens = 0.0
 estimated_tokens_per_summary = 1500     # one narrative, rubric, planner or critic call; set aside before sizing investigations
 
 [cache]

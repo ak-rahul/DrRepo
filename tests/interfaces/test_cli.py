@@ -522,7 +522,9 @@ def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
     from drrepo.interfaces import tui
 
     opened = []
-    monkeypatch.setattr(tui, "run", lambda config, theme=None: opened.append(theme) or 0)
+    monkeypatch.setattr(
+        tui, "run", lambda config, theme=None, env_file=".env": opened.append(theme) or 0
+    )
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
     monkeypatch.setattr(cli.sys, "stdin", _Tty(True))
@@ -545,7 +547,7 @@ def test_tui_logs_to_the_file_only(monkeypatch):
     from drrepo.interfaces import tui
 
     seen = {}
-    monkeypatch.setattr(tui, "run", lambda config, theme=None: 0)
+    monkeypatch.setattr(tui, "run", lambda config, theme=None, env_file=".env": 0)
     monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: seen.update(k))
     assert cli.main(["tui", "--log-file", ""]) == 0

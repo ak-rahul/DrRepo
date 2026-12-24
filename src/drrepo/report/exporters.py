@@ -135,6 +135,24 @@ def to_markdown(report: dict[str, Any]) -> str:
     if report.get("quick_wins"):
         lines += ["## Quick wins", ""] + [f"- {_inert(w)}" for w in report["quick_wins"]] + [""]
 
+    if fixes := report.get("suggested_fixes"):
+        lines += [
+            f"## Suggested fixes ({len(fixes)})",
+            "",
+            "Proposed by a model and checked to match the cited file. Review before applying.",
+            "",
+        ]
+        for fix in fixes:
+            where = _linked(_location(fix), issue_permalink(report, fix))
+            lines += [
+                f"### {_inert(fix.get('title', ''))} ({where})",
+                "",
+                _inert_block(fix.get("explanation", "")),
+                "",
+                *_fenced(fix.get("patch", ""), "diff"),
+                "",
+            ]
+
     vulnerable = [d for d in report.get("dependencies", []) if d.get("vulnerabilities")]
     if vulnerable:
         lines += [
@@ -197,6 +215,15 @@ def to_markdown(report: dict[str, Any]) -> str:
                 f"| {s['origin']} | {s.get('expires') or '-'} |"
             )
     return "\n".join(lines) + "\n"
+
+
+def _fenced(text: Any, language: str = "") -> list[str]:
+    """Untrusted text as a fenced code block it can't close: the fence is longer
+    than any backtick run in it."""
+    body = sanitize(text)
+    longest = max((len(run) for run in re.findall(r"`+", body)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}{language}", *body.splitlines(), fence]
 
 
 def _history_lines(history: dict[str, Any] | None) -> list[str]:

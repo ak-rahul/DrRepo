@@ -20,13 +20,13 @@ import re
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from drrepo.agents.llm import LLMRuntime, TokenBudget, build_chat_model
+from drrepo.agents.llm import FALLBACK_LABEL, LLMRuntime, TokenBudget, build_chat_model
 from drrepo.config import Config
 from drrepo.errors import CloneFailedError
 from drrepo.log import logger
@@ -79,7 +79,8 @@ class AnalysisService:
         self.store = store if store is not None else open_store(config)
         self.workflow = workflow or Workflow()
         self.role_clients: dict[str, Any] = {}
-        if llm_client is _UNSET:
+        build_clients = llm_client is _UNSET  # an injected client (tests) gets no fallback
+        if build_clients:
             llm_client = None
             if not config.validate_for_llm():
                 # One client per distinct model: roles sharing a model share a client.
@@ -90,6 +91,21 @@ class AnalysisService:
                     self.role_clients[role] = by_model[model]
                 llm_client = by_model.get(config.model_for()) or build_chat_model(config)
         self.llm_client = llm_client
+        # FALLBACK_PROVIDER: one client and its own breaker, so its health is apart.
+        self.fallback_config = config.fallback_config() if build_clients else None
+        self.fallback_client: Any = (
+            build_chat_model(self.fallback_config) if self.fallback_config is not None else None
+        )
+        self.fallback_breaker = (
+            CircuitBreaker(
+                failure_threshold=config.llm_circuit_breaker_threshold,
+                timeout=config.llm_circuit_breaker_timeout_seconds,
+                name="llm-fallback",
+                neutral=(ValueError,),
+            )
+            if self.fallback_client is not None and config.enable_llm_circuit_breaker
+            else None
+        )
         self.breaker = (
             CircuitBreaker(
                 failure_threshold=config.llm_circuit_breaker_threshold,
@@ -126,6 +142,20 @@ class AnalysisService:
         self._reports: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
 
+    def _fallback_runtime(self, budget: TokenBudget | None) -> LLMRuntime | None:
+        """The FALLBACK_PROVIDER runtime for one run: the run's budget, its own breaker."""
+        if self.fallback_client is None or self.fallback_config is None:
+            return None
+        return LLMRuntime(
+            client=self.fallback_client,
+            breaker=self.fallback_breaker,
+            budget=budget,
+            label=FALLBACK_LABEL + "other",
+            max_tokens=self.fallback_config.max_tokens,
+            structured_method=self.fallback_config.structured_method(),
+            provider=self.fallback_config.model_provider,
+        )
+
     def new_context(
         self,
         config: Config | None = None,
@@ -149,6 +179,8 @@ class AnalysisService:
                 role_clients=dict(self.role_clients),
                 max_tokens=config.max_tokens,
                 structured_method=config.structured_method(),
+                fallback=self._fallback_runtime(budget),
+                provider=config.model_provider,
             ),
             cache=self.cache,
             suppressions=list(suppressions or []),
@@ -173,6 +205,7 @@ class AnalysisService:
         cancel: threading.Event | None = None,
         keep_recon: ReconHandoff | None = None,
         reuse_recon: ReconHandoff | None = None,
+        on_tokens: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         """Run one analysis and return the report dict.
 
@@ -187,6 +220,7 @@ class AnalysisService:
         scanners are killed, investigations stop, the clone is removed, and
         `RunCancelled` is raised. `keep_recon`/`reuse_recon` hand one run's clone
         and recon to a later run of the same commit (see `pipeline.ReconHandoff`).
+        `on_tokens(used, max)` is called after every LLM call (a live meter).
 
         Raises:
             ValueError: a non-GitHub URL or an invalid ref.
@@ -217,10 +251,14 @@ class AnalysisService:
         if deep_categories is not None:
             context.deep_allowed = frozenset(deep_categories)
         if not llm:
-            context.llm = dataclasses.replace(context.llm, client=None, role_clients={})
+            context.llm = dataclasses.replace(
+                context.llm, client=None, role_clients={}, fallback=None
+            )
         if use_history:
             context.deep_investigation_tokens = self._deep_estimate(repo, config)
         daily, reserved = self._reserve_daily_tokens(config, context) if llm else (None, 0)
+        if on_tokens is not None and context.llm.budget is not None:
+            context.llm.budget.listener = on_tokens
         if daily:
             context.emit(daily["note"])
         try:
@@ -384,7 +422,15 @@ class AnalysisService:
                 reserved = 0
             budget.max_tokens = reserved
             self._daily_reserved += reserved
-        if not reserved:
+        if not reserved and context.llm.fallback is not None:
+            # The limit counts the primary provider's tokens: the fallback serves the run.
+            budget.max_tokens = config.llm_token_budget_per_run
+            context.llm = dataclasses.replace(context.llm, client=None, role_clients={})
+            note = (
+                f"Daily token limit reached ({limit - left:,} of {limit:,} used in the last "
+                f"24 hours): this run uses the fallback provider ({config.fallback_provider})."
+            )
+        elif not reserved:
             context.llm = dataclasses.replace(context.llm, client=None)
             note = (
                 f"Daily token limit reached ({limit - left:,} of {limit:,} used in the last "
@@ -399,7 +445,14 @@ class AnalysisService:
         budget = context.llm.budget
         if config.llm_daily_token_limit and budget is not None:
             try:
-                self.ledger.record(config.model_provider, budget.usage()["used_tokens"])
+                usage = budget.usage()
+                # Only the primary provider's tokens count toward its daily limit.
+                fallback = sum(
+                    tokens
+                    for label, tokens in usage["by_label"].items()
+                    if label.startswith(FALLBACK_LABEL)
+                )
+                self.ledger.record(config.model_provider, usage["used_tokens"] - fallback)
             except Exception as e:  # filelock.Timeout is an OSError; the ledger is a convenience
                 logger.warning(f"Token ledger not updated ({type(e).__name__}: {e})")
         with self._lock:

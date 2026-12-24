@@ -86,7 +86,7 @@ def test_parse_command(text, name, args):
     "text",
     [
         "not a repo at all",
-        "https://gitlab.com/a/b",
+        "https://example.com/a/b",
         "/nope",
         "/audit",
         "/audit a/b c/d",
@@ -214,3 +214,28 @@ def test_labels_and_depths_from_a_report_are_sanitized():
     assert (
         "\x1b" not in rows[0].label and "\x1b" not in rows[0].depth and "\x07" not in rows[0].depth
     )
+
+
+def test_key_and_provider_commands_parse_and_complete():
+    from drrepo.config import Config
+    from drrepo.interfaces import tui_data as td
+
+    assert td.parse_command("/key OpenRouter") == td.Command("key", {"target": "openrouter"})
+    assert td.parse_command("/key nope").name == "error"
+    assert td.parse_command("/provider groq") == td.Command(
+        "provider", {"provider": "groq", "model": ""}
+    )
+    assert td.parse_command("/provider openrouter x/y").args["model"] == "x/y"
+    assert td.parse_command("/provider nope").name == "error"
+    assert td.parse_command("/keys").name == "keys"
+    assert td.suggest("/key openr", []) == "/key openrouter"
+    assert td.suggest("/provider anth", []) == "/provider anthropic"
+    rows = {
+        r.target: r
+        for r in td.key_rows(
+            Config(groq_api_key="gsk_" + "a" * 40, fallback_provider="openrouter", github_token="")
+        )
+    }
+    assert rows["groq"].role == "provider" and rows["groq"].shown == "gsk_...aaaa"
+    assert rows["openrouter"].role == "fallback" and rows["openrouter"].shown == "not set"
+    assert rows["github"].variable == "GH_TOKEN/GITHUB_TOKEN"

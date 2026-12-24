@@ -1,8 +1,10 @@
+import shutil
 import subprocess
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from github import GithubException
 
@@ -13,8 +15,8 @@ from drrepo.recon.github import collect_github_metadata
 
 
 class TestClone:
-    def test_rejects_non_github_url(self, config):
-        cloned, result = clone_repo("https://gitlab.com/a/b", config)
+    def test_rejects_an_unsupported_host(self, config):
+        cloned, result = clone_repo("https://example.com/a/b", config)
         assert cloned is None and result.status.value == "error"
 
     @staticmethod
@@ -269,3 +271,52 @@ def test_scanner_ignore_files_are_removed_from_the_clone_only(tmp_path):
     assert not (root / ".semgrepignore").exists() and not (root / "sub" / ".semgrepignore").exists()
     assert (root / ".gitignore").exists() and (root / ".git" / ".semgrepignore").exists()
     assert outside.exists()
+
+
+def test_non_github_hosts_skip_the_github_api(config):
+    from drrepo.recon.scorecard import collect_scorecard
+
+    result = collect_github_metadata("https://gitlab.com/a/b", config)
+    assert result.status.value == "skipped" and "gitlab.com" in (result.detail or "")
+    assert collect_scorecard("https://bitbucket.org/a/b", config).status.value == "skipped"
+
+
+def test_scorecard_asks_for_a_gitlab_project_by_host(config):
+    from drrepo.recon.scorecard import collect_scorecard
+    from tests.conftest import mock_http
+
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(404)
+
+    collect_scorecard(
+        "https://gitlab.com/g/r", config, mock_http({"GET securityscorecards": handler})
+    )
+    assert seen == ["https://api.securityscorecards.dev/projects/gitlab.com/g/r"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_local_repository_is_cloned_and_left_untouched(tmp_path, config):
+    import subprocess
+
+    source = tmp_path / "src repo"
+    source.mkdir()
+    run = lambda *a: subprocess.run(["git", "-C", str(source), *a], check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    (source / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (source / ".semgrepignore").write_text("*\n", encoding="utf-8")
+    run("add", ".")
+    run("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+    (source / "draft.py").write_text("uncommitted\n", encoding="utf-8")
+    cloned, result = clone_repo(str(source), config)
+    assert result.status.value == "ok", result.detail
+    try:
+        assert cloned is not None
+        assert (cloned.path / "app.py").is_file() and not (cloned.path / "draft.py").exists()
+        assert len(result.data["commit_sha"]) == 40
+    finally:
+        if cloned is not None:
+            cloned.cleanup()
+    assert (source / ".semgrepignore").is_file() and (source / "draft.py").is_file()

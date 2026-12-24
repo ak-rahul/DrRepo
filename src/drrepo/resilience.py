@@ -140,6 +140,25 @@ class CircuitBreaker:
                     logger.error(f"CircuitBreaker '{self.name}': opening circuit")
                 self.state = CircuitState.OPEN
 
+    def is_rejecting(self) -> bool:
+        """Whether a call now would be rejected without reaching the provider."""
+        with self._lock:
+            if self.state == CircuitState.OPEN:
+                elapsed = time.monotonic() - (self.last_failure_time or 0.0)
+                return elapsed < self.timeout
+            return self.state == CircuitState.HALF_OPEN and self._probe_in_flight
+
+    def trip(self) -> None:
+        """Open the circuit now: the provider said it can't serve calls for a while
+        (a daily quota, no credits, a rejected key), so counting to the threshold
+        would only spend more failed calls."""
+        with self._lock:
+            if self.state != CircuitState.OPEN:
+                logger.error(f"CircuitBreaker '{self.name}': opening circuit")
+            self.failure_count = max(self.failure_count, self.failure_threshold)
+            self.last_failure_time = time.monotonic()
+            self.state = CircuitState.OPEN
+
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -255,6 +274,20 @@ def is_daily_quota_error(error: BaseException) -> bool:
     """True for a 429 that names a daily quota, which won't reset within a run."""
     message = str(error).lower()
     return _http_status(error) == 429 and any(m in message for m in _DAILY_QUOTA_ERRORS)
+
+
+# Statuses that mean the account can't be served this run, whatever is retried.
+_ACCOUNT_HTTP_STATUSES = frozenset({401, 402, 403})
+
+
+def is_account_error(error: BaseException) -> bool:
+    """True when the provider refuses the account rather than the request: a
+    rejected key, no credits, no access, or a daily quota. Another provider may
+    still serve the call (see `LLMRuntime.fallback`)."""
+    status = _http_status(error)
+    return is_daily_quota_error(error) or (
+        isinstance(status, int) and status in _ACCOUNT_HTTP_STATUSES
+    )
 
 
 def is_model_output_error(error: BaseException) -> bool:

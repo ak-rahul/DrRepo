@@ -135,14 +135,16 @@ def run_batch(
     workers: int = 2,
     deep: bool = False,
     progress: Callable[[str], None] | None = None,
+    llm: bool = True,
 ) -> list[BatchResult]:
-    """Analyze every URL, `workers` at a time. Results keep the input order."""
+    """Analyze every URL, `workers` at a time. Results keep the input order.
+    `llm=False` makes every run deterministic (no LLM call at all)."""
 
     def one(url: str) -> BatchResult:
         if progress:
             progress(f"Analyzing {url}")
         try:
-            report = service.analyze(url, deep=deep)
+            report = service.analyze(url, deep=deep, llm=llm)
         except Exception as e:  # one repository never fails the batch
             logger.warning(f"Batch: {url} failed: {type(e).__name__}: {e}")
             return BatchResult(url, error=f"{type(e).__name__}: {e}")

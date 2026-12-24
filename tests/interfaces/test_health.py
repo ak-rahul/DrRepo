@@ -94,6 +94,20 @@ def test_openrouter_checks_the_key_before_the_public_model_listing():
     assert check_llm(config, rejected).status == "down"
 
 
+def test_a_fallback_provider_is_checked_and_only_degrades():
+    routes = {
+        **GOOD,
+        "GET openrouter.ai/api/v1/key": httpx.Response(401),
+        "GET openrouter.ai/api/v1/models": {"data": []},
+    }
+    config = Config(
+        groq_api_key="k", github_token="t", openrouter_api_key="o", fallback_provider="openrouter"
+    )
+    status = check_all(config, client=mock_http(routes))
+    assert status["components"]["llm_fallback_openrouter"]["status"] == "down"
+    assert status["status"] == "degraded"
+
+
 def test_ollama_needs_no_key_and_matches_latest_tags():
     client = mock_http({"GET localhost:11434/api/tags": {"models": [{"name": "llama3.1:latest"}]}})
     assert check_llm(Config(model_provider="ollama"), client).status == "up"

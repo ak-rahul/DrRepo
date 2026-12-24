@@ -11,6 +11,8 @@ Hardening applied to every clone:
 - `core.symlinks=false`: symlinks are checked out as plain text files, so no
   file inside the clone can point outside it.
 - `GIT_LFS_SKIP_SMUDGE=1`: LFS objects are never downloaded.
+- `core.fsmonitor=false`: a local repository (`file://`, see `RepoRef`) can't name
+  a program for git to run through its own config.
 - a requested ref (branch, tag, or commit SHA) is validated against a strict
   pattern before it reaches `git`, and is always passed after `--`.
 
@@ -112,7 +114,11 @@ def _clone_commands(clone_url: str, dest: Path, ref: str | None, depth: int = 1)
     A named ref uses init + fetch instead of `clone --branch`, because only
     fetch accepts a commit SHA (GitHub serves any reachable commit).
     """
-    hardening = ["-c", "core.symlinks=false", "-c", "core.longpaths=true"]
+    hardening = [
+        *("-c", "core.symlinks=false"),
+        *("-c", "core.longpaths=true"),
+        *("-c", "core.fsmonitor=false"),
+    ]
     if ref is None:
         return [
             [

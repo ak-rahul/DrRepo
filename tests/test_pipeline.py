@@ -141,6 +141,17 @@ def test_end_to_end_shallow(collectors):
     assert "llm_usage" in report and report["drrepo_version"]
     assert progress[0] == "Cloning octo/demo" and progress[-1] == "Analysis complete"
     collectors["cloned"].cleanup.assert_called_once()
+    assert "estimated_cost_usd" not in report["llm_usage"]  # no price set
+
+
+def test_a_price_adds_the_estimated_cost(collectors):
+    budget = TokenBudget(1000)
+    budget.record(500_000, "planner")
+    priced = Config(
+        groq_api_key="k", enable_deep_investigation=False, llm_cost_per_million_tokens=2
+    )
+    report = Workflow().run(REPO, _ctx(priced, budget=budget))
+    assert report["llm_usage"]["estimated_cost_usd"] >= 1.0
 
 
 def test_every_node_runs_exactly_once(collectors):

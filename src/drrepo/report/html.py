@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 
-from drrepo.report.links import GITHUB_REPO_URL, help_url, permalink
+from drrepo.report.links import help_url, permalink, repo_url
 from drrepo.report.synthesis import count_suffix, grade
 
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -74,7 +74,7 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "repo": repo,
-        "repo_url": repo.get("url") if GITHUB_REPO_URL.match(str(repo.get("url") or "")) else None,
+        "repo_url": repo_url(repo.get("url")),
         "score": score,
         "grade": grade(score),
         "report": report,
@@ -84,6 +84,7 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
         "severities": SEVERITIES,
         "by_severity": by_severity,
         "quick_wins": report.get("quick_wins") or [],
+        "fixes": report.get("suggested_fixes") or [],
         "dependencies": dependencies,
         "vulnerable": sum(1 for d in dependencies if d.get("vulnerabilities")),
         "suppressed": report.get("suppressed") or [],
