@@ -84,6 +84,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Summaries and the planner now wait for the provider's `retry-after` (up to 60 s) instead of a fixed short backoff that a per-minute limit outlasts, and their retry warnings show the error type and HTTP status only. Before, the raw provider error, with the account's organization id, reached the console.
 - One deep investigation could spend a run's whole token budget (seen live: 50,000 of 60,000 tokens on dependencies), leaving every other planned investigation skipped. With the budget enforced, each investigation now stops at 1.5 times what the plan priced it at and submits what it found.
 - A rejected `GH_TOKEN` (expired or revoked) no longer costs the GitHub metadata: the collector and the investigators' git-history tool retry without it, and the collector's detail says so. Without the metadata, Maintainability notes which checks didn't run, instead of silently scoring 100.
+- The terminal UI's start screen centred the logo and the heart together, so the DrRepo logo sat right of centre. The logo is now centred on its own, and the heart shows beside it only when there is room. The tips row fits one line in a 120-column terminal.
+- `uv run poe install` left out the optional providers, so the global `drrepo` couldn't use Anthropic or Ollama (or the keyring) even after `/provider anthropic`. It now installs every extra, and the missing-extra error says how to fix the global install.
 - Dependency advisories no longer recommend upgrading "to" a git commit hash: OSV `GIT` ranges are ignored when choosing the fixed version.
 - Once an investigation started, the MCP SDK installed a Rich logging handler at INFO on the root logger, flooding the terminal with every HTTP request regardless of `-v`/`-q`. DrRepo now configures the root logger itself and starts the tool server at WARNING.
 - Failed LLM calls are logged with a short reason (HTTP status); the provider's raw message, which can carry account or organization ids, goes to the log file only and no longer to the console, which is often a CI log.
@@ -94,6 +96,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `Analyst.run_shallow`, `TokenBudget.reset` and `CircuitBreaker.reset`, which nothing but tests called. Call `analyst.narrate(analyst.assess(recon), llm)` for the shallow path, and build a new budget or breaker instead of resetting one.
 
 ### Documentation
+- A shorter README, with a screenshot of the terminal UI and an animated diagram of a run.
+- Animated diagrams (light and dark, CSS only, still under reduced motion) of the pipeline, a category's investigation, the prompt-injection guards and the provider fallback, in `architecture.md` and `agents.md`. Terminal UI screenshots are in `usage.md`. `scripts/docs_diagrams.py` and `scripts/tui_screenshots.py` regenerate them all.
 - `architecture.md` has a **Scope and standing decisions** section (local single-user scope, internal MCP, no GitHub Action, public GitHub only, ideas considered and not planned) and a list of known gaps, and its package layout lists every module.
 - `development.md` lists what an eval should watch: reproducibility, agent precision, grounding drop rate, critic agreement, recall and cost.
 

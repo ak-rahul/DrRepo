@@ -123,7 +123,7 @@ fix = { sequence = ["fmt", { cmd = "ruff check --fix src tests examples scripts"
 check = { cmd = "pre-commit run --all-files", help = "everything CI's lint job runs" }
 # `uv tool install` ignores uv.lock: pin the tool to the tested versions with a constraints file.
 pins = { cmd = "uv export --frozen --no-dev --all-extras --no-emit-project --no-hashes --quiet -o build/drrepo-pins.txt", help = "write uv.lock's runtime versions to build/drrepo-pins.txt" }
-install = { sequence = ["pins", { cmd = "uv tool install --editable . --reinstall -c build/drrepo-pins.txt" }], help = "install the global `drrepo` at uv.lock's versions (close any running drrepo first)" }
+install = { sequence = ["pins", { cmd = "uv tool install --editable '.[anthropic,ollama,keyring]' --reinstall -c build/drrepo-pins.txt" }], help = "install the global `drrepo`, with every optional provider, at uv.lock's versions (close any running drrepo first)" }
 
 [tool.ruff]
 line-length = 100

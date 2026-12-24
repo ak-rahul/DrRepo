@@ -76,6 +76,14 @@ CLEANUP_SECONDS = 20.0  # how long quitting mid-run waits for the run to clean u
 SUPPRESS_DAYS = 90  # how long a suppression added from the issue table lasts
 MAX_TABLE_ROWS = 400  # rows a text view lists before it says how many it left out
 PROMPT_PLACEHOLDER = "Paste a GitHub URL or owner/repo, or type / for commands"
+# The start screen's tips: (key, what it does).
+TIPS = (
+    ("owner/repo", "audit"),
+    ("/quick", "no LLM"),
+    ("/diff", "compare commits"),
+    ("/compare", "two repos"),
+    ("/help", "all commands"),
+)
 _PALETTE_KEYS = (
     "primary",
     "secondary",
@@ -763,17 +771,14 @@ class DrRepoApp(App[None]):
         self.set_timer(2.2, self._warm)
 
     def _tips(self) -> Text:
+        # One row of at most 108 cells, so it stays one centred line in a 120-column
+        # terminal (the footer already shows ctrl+t for the theme). No trailing gap:
+        # it would pull the row off centre.
         text = Text(justify="center")
-        for key, what in (
-            ("owner/repo", "audit"),
-            ("/quick", "no LLM"),
-            ("/diff", "compare commits"),
-            ("/compare", "two repos"),
-            ("/help", "all commands"),
-            ("ctrl+t", "theme"),
-        ):
+        for i, (key, what) in enumerate(TIPS):
+            text.append("   " if i else "")
             text.append(f" {key} ", "bold reverse")
-            text.append(f" {what}   ")
+            text.append(f" {what}")
         return text
 
     def _topbar(self) -> None:

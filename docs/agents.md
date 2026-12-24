@@ -6,6 +6,11 @@ What no agent does: decide scores. Scores and the file, line, rule and severity 
 
 ## How a run uses the agents
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/investigation-dark.svg">
+  <img alt="Animated: code assesses a category, an agent calls read-only tools in a bounded loop, grounding drops or caps findings the clone and trace don't support, a critic confirms, downgrades or disputes severe ones, and the score drops by at most 25 points." src="images/investigation-light.svg" width="100%">
+</picture>
+
 ```
 recon (no LLM) ─► Lead Investigator ─► for each of the 5 categories, in parallel:
                   (1 structured call)     assess() in code ─► Narrative (1 call)

@@ -87,6 +87,11 @@ When to use it:
 
 **An interface.** Call `AnalysisService`, never `Workflow` directly. The service owns the shared breaker, cache and client, builds a per-run `RunContext`, and records history.
 
+**The docs' pictures.** Everything in `docs/images/` is generated, so edit the script rather than the SVG:
+
+- `uv run python scripts/docs_diagrams.py` writes the animated diagrams. Each diagram is one function in that script, written in a light and a dark version. Motion is CSS keyframes only, and it stops under `prefers-reduced-motion`. Every element's static attributes are its finished state, so a still render reads correctly. Keep the diagrams in step with the code they describe.
+- `uv run python scripts/tui_screenshots.py [--report reports/eval/click.json]` writes the terminal UI screenshots. It drives the real UI headless with a service that replays a stored report, so no network or key is involved. Rerun it after changing what a screen looks like.
+
 ## Releasing
 
 Releases are automatic; don't tag or create a GitHub Release by hand. On the branch you will merge:

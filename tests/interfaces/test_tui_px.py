@@ -159,6 +159,16 @@ def test_splash_reveals_the_logo_behind_the_blade():
     assert hero.color.count(px.WHITE) > 300  # the white hero frame
 
 
+@pytest.mark.parametrize("w", [60, 80, 92, 100, 120, 124, 140, 200])
+def test_splash_logo_is_centred_and_the_heart_never_moves_it(w):
+    _, logo_x, _, heart_x, heart, logo_w = px._logo_layout(w, 28)
+    assert abs((w - logo_w) - 2 * logo_x) <= 1  # the logo itself is centred
+    if heart:
+        assert heart_x >= 1  # inside the frame, left of the logo with a gap
+        assert heart_x + len(px.HEART_BIG[0]) + px.HEART_GAP[0] <= logo_x
+    assert heart is (w >= 124)  # the heart needs room on both sides
+
+
 def test_heart_beats_and_stops():
     def heart(t: float, alive: bool = True) -> list[int]:
         frame = px.Frame(17, 16, BG)

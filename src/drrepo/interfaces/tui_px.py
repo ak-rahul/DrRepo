@@ -648,16 +648,22 @@ class Look:
     light: float = 1.0
 
 
+HEART_GAP = (4, 9)  # the fewest and most pixels between the heart and the logo
+
+
 def _logo_layout(w: int, h: int) -> tuple[int, int, int, int, bool, int]:
+    """(scale, logo x, logo y, heart x, heart shown, logo width). The logo is
+    centred on its own; the heart sits to its left only when it fits there, so
+    it never pushes the title off centre."""
     scale = 2 if w >= 92 and h >= 24 else 1
     mask = logo_mask(scale)
     logo_w = len(mask[0]) + 3
-    heart = scale == 2 and w >= logo_w + 30
-    block = logo_w + (len(HEART_BIG[0]) + 9 if heart else 0)
-    x0 = max(1, (w - block) // 2)
-    logo_x = x0 + (len(HEART_BIG[0]) + 9 if heart else 0)
+    logo_x = max(1, (w - logo_w) // 2)
+    gap = min(HEART_GAP[1], logo_x - 1 - len(HEART_BIG[0]))
+    heart = scale == 2 and gap >= HEART_GAP[0]
+    heart_x = logo_x - len(HEART_BIG[0]) - gap if heart else logo_x
     logo_y = 3 if scale == 2 else 2
-    return scale, logo_x, logo_y, x0, heart, logo_w
+    return scale, logo_x, logo_y, heart_x, heart, logo_w
 
 
 SPLASH_BOOT, SPLASH_SLASH, SPLASH_HERO = 0.35, 0.85, 0.93

@@ -2,6 +2,11 @@
 
 DrRepo runs one pipeline per analysis (`pipeline.Workflow`): recon collectors gather facts on a thread pool, a planner agent decides where to look harder, the five categories each run shallow or deep in parallel, and a synthesizer builds the report. Every interface (CLI, terminal UI, Python) goes through one `AnalysisService`.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/pipeline-dark.svg">
+  <img alt="Animated pipeline: clone, 13 recon collectors in parallel, the Lead Investigator plans a depth per category, five categories run in parallel, and a report with one score is written." src="images/pipeline-light.svg" width="100%">
+</picture>
+
 ```
 AnalysisService (one per process)
  ├─ Workflow            built once, stateless, shared by all runs
@@ -141,6 +146,11 @@ Planning never blocks a run. If deep mode is disabled, there is no clone, there 
 
 ## Stage 3: categories (`agents/analysts/`, `pipeline.Workflow.analyze_category`)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/investigation-dark.svg">
+  <img alt="Animated: code assesses a category, an agent calls read-only tools in a bounded loop, grounding drops or caps findings the clone and trace don't support, a critic confirms, downgrades or disputes severe ones, and the score drops by at most 25 points." src="images/investigation-light.svg" width="100%">
+</picture>
+
 The `Analyst` contract (`analysts/base.py`):
 
 - `assess(recon) -> Assessment` is pure code: issues (repeated findings for a rule grouped into one issue with `occurrences` and up to 100 `locations`, which path-scoped suppressions filter one by one), a score, a deterministic summary, and prompt-ready `narrative_facts`.
@@ -169,6 +179,11 @@ The `Analyst` contract (`analysts/base.py`):
 `synthesize_report` is pure. It computes the weighted mean over assessed categories (security 0.30, code quality 0.25, others 0.15, renormalized), sorts issues, and builds deduplicated quick wins. The service then records the run in its `ReportStore` (`report/store.py`). The default `JsonFileStore` keeps scores in `reports/history.json`: append-only, 20 runs per repository, written to a temp file and renamed into place, with a thread lock and a lock file (`history.json.lock`) serializing writers so the UI and CLI can share one `reports/` directory. It also keeps the latest full report of the 20 most recently analyzed repositories in `reports/latest/`, which `AnalysisService.latest_report`/`list_reports` fall back to, so the UI's recent analyses survive a restart. `SQLiteStore` (`STORE_BACKEND=sqlite`) keeps scores and full reports in one WAL-mode database, a connection per call, so threads and processes share it safely. If history can't be read or written, the report is still returned and a warning is logged. See [report-format.md](report-format.md) for the scoring math and output schema.
 
 ## Resilience (`resilience.py`, `agents/llm.py`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/fallback-dark.svg">
+  <img alt="Animated: an LLM call passes a retry and a circuit breaker to the main provider; a daily-quota refusal opens the breaker and the call moves to the fallback provider, which answers. If both fail, the category keeps its code-only result." src="images/fallback-light.svg" width="100%">
+</picture>
 
 ```
 LLMRuntime.complete / structured / guarded
@@ -202,6 +217,11 @@ The breaker wraps the retry loop. Investigators follow the same layering per mod
 **LLM-chosen tool arguments are hostile.** `resolve_safe_path` rejects `..`, absolute paths, drive letters, UNC and device paths, `:` (NTFS streams) and NUL bytes on the text alone, before any filesystem call, then resolves and rejects symlink escapes. The order matters on Windows: merely resolving `\\host\share\x` contacts that host over SMB and offers it the user's NTLM credentials. The README link check judges such targets the same way. Globs with `..`, absolute paths or drive letters, or longer than 200 characters, are rejected. Regexes and all outputs are capped. Tools are read-only.
 
 **Bounded reads.** `files.read_text_file`, which every collector uses for manifests and docs, refuses symlinks and files over 64 MB, so a repository can't make DrRepo load a multi-gigabyte lockfile.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/guardrails-dark.svg">
+  <img alt="Animated: a repository file's secret is redacted, hidden characters are stripped and the text is fenced as data before the model reads it; a UNC path the model asks for is rejected on its text, tools are read-only, and findings are bounded." src="images/guardrails-light.svg" width="100%">
+</picture>
 
 **Prompt injection.** Any file in the analyzed repository can carry text aimed at DrRepo's models. The defenses are layered, and the bounds are enforced in code, not by the prompts:
 

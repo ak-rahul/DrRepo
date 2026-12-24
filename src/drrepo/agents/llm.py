@@ -178,6 +178,7 @@ def _optional_import(module: str, extra: str) -> Any:
     except ImportError as e:
         raise ConfigurationError(
             f"MODEL_PROVIDER needs the optional '{extra}' extra: uv sync --extra {extra} "
+            f"in the checkout, `uv run poe install` again for the global drrepo "
             f"(or pip install 'drrepo[{extra}]')"
         ) from e
 

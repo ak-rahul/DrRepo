@@ -139,6 +139,13 @@ def _run(coro) -> None:
     asyncio.run(coro)
 
 
+def test_start_screen_tips_fit_one_line_in_120_columns():
+    app = _app(FakeService())
+    tips = app._tips()
+    assert len(tips.plain) <= 116  # 120 columns less the screen's padding
+    assert tips.plain == tips.plain.rstrip()  # no trailing gap pulling it off centre
+
+
 def test_start_screen_lists_recent_reports():
     async def scenario():
         app = _app(FakeService())
