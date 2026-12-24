@@ -96,8 +96,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `Analyst.run_shallow`, `TokenBudget.reset` and `CircuitBreaker.reset`, which nothing but tests called. Call `analyst.narrate(analyst.assess(recon), llm)` for the shallow path, and build a new budget or breaker instead of resetting one.
 
 ### Documentation
-- A shorter README, with a screenshot of the terminal UI and an animated diagram of a run.
-- Animated diagrams (light and dark, CSS only, still under reduced motion) of the pipeline, a category's investigation, the prompt-injection guards and the provider fallback, in `architecture.md` and `agents.md`. Terminal UI screenshots are in `usage.md`. `scripts/docs_diagrams.py` and `scripts/tui_screenshots.py` regenerate them all.
+- A shorter README in an editorial layout: a pixel-art hero drawn from the terminal UI's own logo and heart, a screenshot of a report, a table of what DrRepo does linking into the docs, and an animated plate of a run.
+- Four illustrated, animated plates (light and dark, CSS only, still under reduced motion) of the pipeline, a category's investigation, the prompt-injection guards and the provider fallback, in `architecture.md` and `agents.md`: a pulse runs along an ECG trace between instrument dials, grounding stamps each claim, the critic seals its verdicts, and a provider's monitor flatlines before the fallback's starts beating. Terminal UI screenshots are in `usage.md`. `scripts/docs_diagrams.py` and `scripts/tui_screenshots.py` regenerate them all.
 - `architecture.md` has a **Scope and standing decisions** section (local single-user scope, internal MCP, no GitHub Action, public GitHub only, ideas considered and not planned) and a list of known gaps, and its package layout lists every module.
 - `development.md` lists what an eval should watch: reproducibility, agent precision, grounding drop rate, critic agreement, recall and cost.
 

@@ -89,7 +89,7 @@ When to use it:
 
 **The docs' pictures.** Everything in `docs/images/` is generated, so edit the script rather than the SVG:
 
-- `uv run python scripts/docs_diagrams.py` writes the animated diagrams. Each diagram is one function in that script, written in a light and a dark version. Motion is CSS keyframes only, and it stops under `prefers-reduced-motion`. Every element's static attributes are its finished state, so a still render reads correctly. Keep the diagrams in step with the code they describe.
+- `uv run python scripts/docs_diagrams.py` writes the README's hero, the four animated plates and the themes strip. Each plate is one function in that script, written in a light version (ink on ECG chart paper) and a dark one (phosphor, the terminal UI's default theme). The hero's pixel logo and heart are the terminal UI's own masks from `tui_px`, and the themes strip reads `tui_data.THEMES`, so they follow the code. Motion is CSS keyframes only, and it stops under `prefers-reduced-motion`. Every element's static attributes are its finished state, so a still render reads correctly. Keep the plates in step with the code they describe.
 - `uv run python scripts/tui_screenshots.py [--report reports/eval/click.json]` writes the terminal UI screenshots. It drives the real UI headless with a service that replays a stored report, so no network or key is involved. Rerun it after changing what a screen looks like.
 
 ## Releasing

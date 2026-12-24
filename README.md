@@ -1,72 +1,96 @@
-<h1 align="center">🩺 DrRepo</h1>
+<div align="center">
 
-<p align="center">
-  <strong>Agentic health check for GitHub repositories.</strong><br>
-  Real scanners first, an LLM investigator second, one scored report.
-</p>
+<br>
 
-<p align="center">
-  <a href="https://github.com/ak-rahul/DrRepo/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ak-rahul/DrRepo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Python 3.11–3.14" src="https://img.shields.io/badge/python-3.11%E2%80%933.14-blue">
-  <img alt="mypy: strict" src="https://img.shields.io/badge/mypy-strict-blue">
-  <a href="LICENSE.md"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
+  <img src="docs/images/hero-light.svg" alt="DrRepo: a beating pixel heart beside the word DRREPO, over an ECG trace" width="860">
+</picture>
 
-<p align="center">
-  <img alt="The DrRepo terminal UI showing a report for pallets/click: a score of 65, issue counts, a bar per category and the issue table." src="docs/images/tui-report.svg" width="100%">
-</p>
+<sub>REAL SCANNERS FIRST &nbsp;·&nbsp; A BOUNDED AGENT SECOND &nbsp;·&nbsp; THE CODE IS NEVER RUN</sub>
 
-DrRepo clones a repository and runs real scanners over it: ruff, bandit, semgrep, a secret scanner, OSV.dev and more. A *Lead Investigator* LLM then decides which categories deserve a closer, tool-calling look. You get one report scored 0–100, with every finding tied to a file and line. The analyzed code is never executed.
+<br><br>
 
-## Quick start
+<img src="docs/images/tui-report.svg" alt="The DrRepo terminal UI showing the report for pallets/click: a score of 65, issue counts, a bar per category and the issue table" width="860">
 
-Needs [uv](https://docs.astral.sh/uv/) and `git`.
+_The report for pallets/click: one score, five categories, every finding at a file and line._
+
+<br>
+
+</div>
+
+---
+
+<div align="center">
+
+|                                                                   |                                                                                    |
+| ----------------------------------------------------------------: | :--------------------------------------------------------------------------------- |
+|                         [_audit a repository_](docs/usage.md#cli) | ruff, bandit, semgrep, secrets, OSV.dev and more, then an agent where it pays off |
+|                  [_browse the report_](docs/usage.md#terminal-ui) | issues, the agents' tool calls, dependencies and licenses, export to any format   |
+|     [_compare two commits_](docs/usage.md#comparing-two-commits) | what a change made new, worse or fixed                                             |
+| [_audit an organization_](docs/usage.md#auditing-an-organization) | its public repositories, ranked on a leaderboard                                   |
+|           [_keep watch_](docs/usage.md#watching-repositories) | re-audit saved repositories and flag a falling score                               |
+|                      [_gate a pull request_](docs/usage.md#in-ci) | exit codes, `--fail-under`, SARIF for code scanning                                |
+|      [_choose the model_](docs/configuration.md#llm-provider) | Groq, OpenAI, Anthropic, OpenRouter or local Ollama, a fallback, or none at all    |
+|                [_read the evidence_](docs/report-format.md) | JSON, Markdown, SARIF, CycloneDX SBOM, a self-contained HTML page                  |
+
+<sub>[_how it works_](docs/architecture.md): the pipeline, its guards, how it degrades &nbsp;·&nbsp; [_the agents_](docs/agents.md): what each may do, and its bounds &nbsp;·&nbsp; [_every setting_](docs/configuration.md)</sub>
+
+</div>
+
+---
+
+<div align="center">
+
+_set in motion_
+
+</div>
 
 ```bash
 git clone https://github.com/ak-rahul/DrRepo && cd DrRepo
-uv run poe install     # puts `drrepo` on your PATH
-drrepo                 # opens the terminal UI: paste owner/repo
+uv run poe install          # drrepo on your PATH
+drrepo                      # the terminal UI: paste owner/repo
 ```
 
-DrRepo works without an API key. The report is then fully deterministic. To add the LLM, run `drrepo keys set groq` (or `openai`, `anthropic`, `openrouter`; Ollama runs locally). GitLab, Bitbucket and local git folders work too.
+<div align="center"><sub>Python 3.11+, <a href="https://docs.astral.sh/uv/">uv</a> and git &nbsp;·&nbsp; no API key needed; <code>drrepo keys set groq</code> adds the agent &nbsp;·&nbsp; <a href="docs/usage.md">every command</a></sub></div>
 
-| Command | Does |
-|---|---|
-| `drrepo` | terminal UI: audit, browse the report, export it |
-| `drrepo audit <url>` | full audit (`--format json,md,sarif,cdx,html`, `--fail-under 70` for CI) |
-| `drrepo quick <url>` | deterministic audit, no LLM |
-| `drrepo diff <url> <base> [head]` | what a change made better or worse |
-| `drrepo org <owner>` | audit an organization, with a leaderboard |
-| `drrepo doctor` | check the setup |
+---
 
-Add `--provider` and `--model` to any command to use another LLM for that run. In the terminal UI, `/provider` and `/key` do the same, and `--session` keeps the change out of your saved settings.
+<div align="center">
 
-## How it works
+_how a run goes_
+
+<br>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.svg">
-  <img alt="Animated pipeline: clone, 13 recon collectors in parallel, the Lead Investigator plans a depth per category, five categories run in parallel, and a report with one score is written." src="docs/images/pipeline-light.svg" width="100%">
+  <img src="docs/images/pipeline-light.svg" alt="Animated: a pulse runs along an ECG trace through five dials: clone, recon with 13 collectors, the Lead Investigator's plan, five categories in parallel, and a report scored 0 to 100" width="860">
 </picture>
 
-Findings and scores come from code. The LLM plans, writes summaries, and adds findings only after a code check and a second model's review. It can never remove a scanner finding. If a scanner or the LLM fails, that part of the report degrades and the rest of the run finishes. The [architecture](docs/architecture.md) and [agents](docs/agents.md) docs show each step in detail.
+<sub>Scores and findings come from code. The agent plans, explains and adds findings that code has checked; it can lower a score by 25 at most and never removes a scanner's finding. Three more plates in <a href="docs/architecture.md">how it works</a>.</sub>
 
-| Category | Signals |
-|---|---|
-| Security | bandit, semgrep, secret scanner (and git history), zizmor, hadolint, OpenSSF Scorecard |
-| Code quality | ruff bug-class rules, complexity, function length, duplication |
-| Dependencies | OSV.dev advisories, licenses, deprecated or abandoned packages, pinning, SBOM |
-| Documentation | README structure, broken links, docstrings, the commands it tells you to run |
-| Maintainability | tests, CI, license, policies, activity |
+</div>
 
-## Documentation
+---
 
-| | |
-|---|---|
-| [Usage](docs/usage.md) | CLI, terminal UI, Python, Docker, CI and SARIF, troubleshooting |
-| [Configuration](docs/configuration.md) | every setting and environment variable |
-| [Architecture](docs/architecture.md) | pipeline, resilience, security model |
-| [Agents](docs/agents.md) | what each agent does, its tools and its bounds |
-| [Report format](docs/report-format.md) | JSON schema, scoring, SARIF and CycloneDX |
-| [Development](docs/development.md) | setup, tests, extending DrRepo |
+<div align="center">
 
-[Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · MIT [license](LICENSE.md)
+_with thanks to_
+
+|                |                                                                                                                                                                                  |
+| -------------: | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|         _code_ | [ruff](https://github.com/astral-sh/ruff), [bandit](https://github.com/PyCQA/bandit), [semgrep](https://github.com/semgrep/semgrep), [lizard](https://github.com/terryyin/lizard) |
+|   _advisories_ | [OSV.dev](https://osv.dev), [deps.dev](https://deps.dev)                                                                                                                         |
+| _supply chain_ | [OpenSSF Scorecard](https://github.com/ossf/scorecard), [zizmor](https://github.com/zizmorcore/zizmor), [hadolint](https://github.com/hadolint/hadolint)                         |
+|   _the screen_ | [Textual](https://github.com/Textualize/textual) and [Rich](https://github.com/Textualize/rich)                                                                                  |
+|      _colours_ | the terminal UI's five themes                                                                                                                                                    |
+
+<br>
+
+<img src="docs/images/themes.svg" alt="" width="600">
+
+<br><br>
+
+<sub>Code under [MIT](LICENSE.md) &nbsp;·&nbsp; [changelog](CHANGELOG.md) &nbsp;·&nbsp; [security](SECURITY.md) &nbsp;·&nbsp; [contributing](CONTRIBUTING.md)</sub>
+
+</div>
