@@ -100,15 +100,28 @@ def _mismatch(
 
 
 def prose_lines(text: str) -> list[tuple[int, str]]:
-    """(line number, line) for every README line outside fenced code blocks."""
+    """(line number, line) for every README line outside fenced code blocks.
+
+    As CommonMark: a fence closes only on a line of the same character, at least
+    as long as the opening and with nothing after it, so a shorter ``` or a ~~~
+    inside a ```` block stays code."""
     out: list[tuple[int, str]] = []
-    in_fence = False
+    fence = ""  # the open fence's run of backticks or tildes; "" outside one
     for number, line in enumerate(text.splitlines(), start=1):
-        if _FENCE.match(line):
-            in_fence = not in_fence
+        match = _FENCE.match(line)
+        if fence:
+            if (
+                match
+                and match.group(1)[0] == fence[0]
+                and len(match.group(1)) >= len(fence)
+                and not line[match.end() :].strip()
+            ):
+                fence = ""
             continue
-        if not in_fence:
-            out.append((number, line[:_MAX_LINE_CHARS]))
+        if match and not (match.group(1)[0] == "`" and "`" in line[match.end() :]):
+            fence = match.group(1)  # (a backtick fence's info string has no backtick)
+            continue
+        out.append((number, line[:_MAX_LINE_CHARS]))
     return out
 
 
@@ -346,12 +359,13 @@ def requires_python_minor(spec: str) -> int | None:
     """The oldest Python 3 minor version a version specifier allows, or None.
 
     `>=3.10,<4` is 10, `^3.9` and `~=3.9` are 9, and of `||` alternatives
-    (Poetry) the oldest counts."""
+    (Poetry) the oldest counts. A strict `>3.8` is still 8: PEP 440 lets 3.8.1
+    satisfy it, so it never says 3.8 is unsupported."""
     oldest: int | None = None
     for alternative in spec.split("||"):
         bound: int | None = None
         for match in re.finditer(r"(>=|~=|==|\^|~|>)\s*3\.(\d{1,2})", alternative):
-            minor = int(match.group(2)) + (1 if match.group(1) == ">" else 0)
+            minor = int(match.group(2))
             bound = minor if bound is None else max(bound, minor)
         if bound is not None:
             oldest = bound if oldest is None else min(oldest, bound)

@@ -1,7 +1,7 @@
 [project]
 name = "drrepo"
 version = "5.0.0"
-description = "Agentic multi-agent AI system that clones and audits public GitHub repositories"
+description = "A health check for your codebase: 15+ real scanners and checks for security, dependencies, quality and docs, then an AI investigator that has to quote its evidence. One scored report, right in your terminal."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

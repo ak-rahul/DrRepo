@@ -63,6 +63,12 @@ def dependency_cache_path(config: Config) -> Path:
     return ledger_path(config).with_name(DEPENDENCY_CACHE_FILE)
 
 
+def _name_key(name: str) -> str:
+    """A repository name as a lookup key: hosted names are case-insensitive, a local
+    path keeps its case (as `watch._key` and `history.normalize_repo_key` do)."""
+    return name if Path(name).is_absolute() else name.lower()
+
+
 class AnalysisService:
     def __init__(
         self,
@@ -329,7 +335,7 @@ class AnalysisService:
         if use_history:
             report = attach_history(report, self.store)
 
-        key = repo.full_name.lower()
+        key = _name_key(repo.full_name)
         with self._lock:
             self._reports[key] = report
             self._reports.move_to_end(key)
@@ -588,7 +594,7 @@ class AnalysisService:
         else from the store, so a restart keeps it (see `ReportStore.latest_report`)."""
         ref = RepoRef.parse(repo)
         with self._lock:
-            report = self._reports.get(ref.full_name.lower())
+            report = self._reports.get(_name_key(ref.full_name))
         if report is not None:
             return report
         try:
@@ -614,10 +620,10 @@ class AnalysisService:
         except (OSError, sqlite3.Error) as e:
             logger.warning(f"Stored reports not listed ({type(e).__name__}: {e})")
             stored = []
-        seen = {str(entry["repository"]).lower() for entry in listed}
+        seen = {_name_key(str(entry["repository"])) for entry in listed}
         for entry in stored:
-            if entry["repository"].lower() not in seen:
-                seen.add(entry["repository"].lower())
+            if _name_key(entry["repository"]) not in seen:
+                seen.add(_name_key(entry["repository"]))
                 listed.append({**entry, "issue_counts": None})
         return listed
 

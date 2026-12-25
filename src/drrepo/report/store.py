@@ -126,6 +126,13 @@ class JsonFileStore:
         return found
 
 
+# Every query compares a stored repo_key as `normalize_repo_key` does: hosted URLs
+# case-insensitively, a local repository's `file:` URL exactly. The expression is
+# written out in each query (literal SQL, no string building), and it must stay
+# identical to the index's for the index to serve it:
+#   (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END)
+
+
 class SQLiteStore:
     """Runs and full reports in one SQLite database."""
 
@@ -149,10 +156,13 @@ class SQLiteStore:
                     record TEXT NOT NULL,
                     report TEXT
                 );
-                -- Every lookup matches lower(repo_key): only an index on that
-                -- expression serves it (the old plain one never did).
+                -- Every lookup matches the key expression: only an index on that exact
+                -- expression serves it (the older ones never do).
                 DROP INDEX IF EXISTS runs_by_repo;
-                CREATE INDEX IF NOT EXISTS runs_by_repo_key ON runs (lower(repo_key), id);
+                DROP INDEX IF EXISTS runs_by_repo_key;
+                CREATE INDEX IF NOT EXISTS runs_by_key ON runs (
+                    (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END), id
+                );
                 """
             )
             db.execute(
@@ -179,7 +189,8 @@ class SQLiteStore:
                 rows = db.execute("SELECT id, record FROM runs ORDER BY id").fetchall()
             else:
                 rows = db.execute(
-                    "SELECT id, record FROM runs WHERE lower(repo_key) = ? ORDER BY id",
+                    "SELECT id, record FROM runs WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                    " ORDER BY id",
                     (normalize_repo_key(repo),),
                 ).fetchall()
         return [{**json.loads(row["record"]), "run_id": row["id"]} for row in rows]
@@ -200,15 +211,18 @@ class SQLiteStore:
                 ),
             )
             db.execute(
-                "DELETE FROM runs WHERE lower(repo_key) = ? AND id NOT IN ("
-                " SELECT id FROM runs WHERE lower(repo_key) = ? ORDER BY id DESC LIMIT ?)",
+                "DELETE FROM runs WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                " AND id NOT IN (SELECT id FROM runs"
+                " WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                " ORDER BY id DESC LIMIT ?)",
                 (entry["repo_key"], entry["repo_key"], self.max_runs_per_repo),
             )
 
     def latest_report(self, repo: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT report FROM runs WHERE lower(repo_key) = ? AND report IS NOT NULL"
+                "SELECT report FROM runs WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                " AND report IS NOT NULL"
                 " ORDER BY id DESC LIMIT 1",
                 (normalize_repo_key(repo),),
             ).fetchone()
@@ -218,7 +232,8 @@ class SQLiteStore:
         with self._connect() as db:
             rows = db.execute(
                 "SELECT record FROM runs WHERE id IN ("
-                " SELECT max(id) FROM runs WHERE report IS NOT NULL GROUP BY lower(repo_key))"
+                " SELECT max(id) FROM runs WHERE report IS NOT NULL GROUP BY"
+                " (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END))"
                 " ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()

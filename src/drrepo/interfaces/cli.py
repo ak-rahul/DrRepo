@@ -679,26 +679,31 @@ def _import_keys(args: argparse.Namespace) -> int:
     if not found:
         print(f"no API keys in {source}")
         return EXIT_OK
-    for target, key in found.items():
-        if args.keyring:
+    if args.keyring:
+        # Every key goes to the keyring and USE_KEYRING is on before any file copy is
+        # removed: a refusal part way through must not leave keys in neither place.
+        saved: list[tuple[str, str, str]] = []
+        for target, key in found.items():
             try:
-                name = keys.write_keyring(target, key)
+                saved.append((target, keys.write_keyring(target, key), key))
             except ConfigurationError:
                 raise
             except Exception as e:
                 print(
-                    f"error: the OS keyring refused {keys.variable(target)} ({type(e).__name__})",
+                    f"error: the OS keyring refused {keys.variable(target)} ({type(e).__name__});"
+                    f" {dest} is unchanged",
                     file=sys.stderr,
                 )
                 return EXIT_ERROR
+        keys.set_value(dest, "USE_KEYRING", "true")
+        for target, name, key in saved:
             keys.remove_key(dest, target)  # a copy in the file would win over the keyring
             print(f"{name} ({keys.mask(key)}) saved to the OS keyring")
-        else:
+        print(f"USE_KEYRING=true in {dest}")
+    else:
+        for target, key in found.items():
             name = keys.write_key(dest, target, key)
             print(f"{name} ({keys.mask(key)}) saved to {dest}")
-    if args.keyring:
-        keys.set_value(dest, "USE_KEYRING", "true")
-        print(f"USE_KEYRING=true in {dest}")
     if args.move:
         for target in found:
             keys.remove_key(source, target)

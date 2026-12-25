@@ -228,6 +228,18 @@ def test_escape_cancels_a_run_at_its_next_step():
     _run(scenario())
 
 
+def test_escape_hides_the_keys_help_panel():
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test() as pilot:
+            app.action_show_help_panel()
+            await _until(pilot, lambda: bool(app.screen.query("HelpPanel")))
+            await pilot.press("escape")
+            await _until(pilot, lambda: not app.screen.query("HelpPanel"))
+
+    _run(scenario())
+
+
 def test_progress_raises_once_cancelled():
     app = _app(FakeService())
     app._cancel.set()
@@ -266,6 +278,21 @@ def test_reopen_a_recent_report():
             await pilot.press("enter")
             await _until(pilot, lambda: app.report is not None)
             assert app.report["repository"]["full_name"] == "pallets/flask"
+
+    _run(scenario())
+
+
+def test_a_long_recent_name_keeps_its_full_id():
+    long = "/home/someone/projects/client-work/" + "a-fairly-long-repository-name" * 3
+
+    async def scenario():
+        service = FakeService()
+        service.store.recent_reports = lambda limit=20: [{"repository": long}]  # type: ignore[method-assign]
+        app = _app(service)
+        async with app.run_test(size=(120, 40)) as pilot:
+            recent = app.query_one("#recent", OptionList)
+            await _until(pilot, lambda: recent.option_count == 1 and long in app.recent)
+            assert recent.get_option_at_index(0).id == long
 
     _run(scenario())
 

@@ -123,6 +123,24 @@ def test_import_to_the_keyring(monkeypatch, env_file, capsys):
     assert not keys.file_keys(source)
 
 
+def test_import_to_a_refusing_keyring_leaves_the_user_file_alone(monkeypatch, env_file):
+    from drrepo import config as config_module
+
+    def set_password(service, name, value):
+        if value.startswith("ghp_"):
+            raise RuntimeError("locked")
+
+    fake = type("FakeKeyring", (), {"set_password": staticmethod(set_password)})
+    monkeypatch.setattr(keys, "keyring_module", lambda: fake)
+    user_local = config_module.local_env_file(config_module.user_env_file())
+    user_local.parent.mkdir(parents=True, exist_ok=True)
+    user_local.write_text(f"GROQ_API_KEY={GROQ_KEY}\n", encoding="utf-8")
+    source = env_file.with_name(".env.local")
+    source.write_text(f"GROQ_API_KEY={GROQ_KEY}\nGH_TOKEN=ghp_{'x' * 36}\n", encoding="utf-8")
+    assert cli.main(["keys", "import", str(source), "--keyring"]) == cli.EXIT_ERROR
+    assert keys.file_keys(user_local) == {"GROQ_API_KEY"}  # kept, and no USE_KEYRING
+
+
 def test_unset_warns_when_the_user_file_still_has_the_key(monkeypatch, env_file, capsys):
     from drrepo import config as config_module
 

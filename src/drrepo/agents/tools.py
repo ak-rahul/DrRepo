@@ -288,8 +288,10 @@ def make_file_tools(clone_root: str) -> list[Any]:
             text = read_text_file(path)
             if text is None:
                 continue
-            if "-----BEGIN " in text:  # a key's body lines must not match either
-                text = redact_secrets(text)
+            # Match the redacted text, not the raw one: otherwise hit/no-hit on
+            # guesses like `ghp_a`, `ghp_b`, ... would leak a secret one character
+            # at a time even though the shown line is redacted.
+            text = redact_secrets(text)
             for line_no, line in enumerate(text.splitlines(), start=1):
                 # Each line may take up to the per-line timeout, so a slow (not
                 # catastrophic) pattern over one big file would outlast the
@@ -562,10 +564,10 @@ def make_symbol_tools(clone_root: str, index: SymbolIndex | None = None) -> list
                 hits.append("... stopped: time budget reached")
                 break
             text = read_text_file(root / rel) or ""
-            if short not in text:
+            if short not in text:  # a cheap skip only: hits are decided on redacted text
                 continue
-            if "-----BEGIN " in text:
-                text = redact_secrets(text)
+            # Matching raw text would confirm guessed segments of a token (as search_code).
+            text = redact_secrets(text)
             for number, line in enumerate(text.splitlines(), start=1):
                 if (rel, number) in definitions or short not in line:
                     continue

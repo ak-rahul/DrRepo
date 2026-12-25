@@ -318,3 +318,12 @@ def test_read_file_and_search_see_a_key_header_from_inside_the_key(tmp_path):
     part = tools["read_file"].invoke({"path": "server.key", "start_line": 3, "end_line": 3})
     assert lines[1] not in part and part.startswith("    3| ")
     assert tools["search_code"].invoke({"pattern": lines[1][:8]}) == "No matches found"
+
+
+def test_search_code_cannot_guess_a_secret_one_character_at_a_time(tmp_path):
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    (tmp_path / "a.py").write_text(f'TOKEN = "{key}"\n', encoding="utf-8")
+    search = {t.name: t for t in make_file_tools(str(tmp_path))}["search_code"]
+    assert search.invoke({"pattern": key[:6]}) == "No matches found"
+    assert search.invoke({"pattern": "ghp_"}) == "No matches found"
+    assert "a.py:1" in search.invoke({"pattern": "TOKEN"})  # the line itself still matches

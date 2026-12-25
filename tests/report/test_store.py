@@ -126,6 +126,18 @@ def test_history_keys_ignore_case_and_trailing_slash(store, report_dict):
     assert len(store.runs("https://github.com/OCTO/demo/")) == 2
 
 
+def test_local_repository_keys_keep_their_case(tmp_path, report_dict):
+    # A file: key keeps its case, and the SQLite queries must compare it the same way.
+    sqlite_store = SQLiteStore(tmp_path / "drrepo.db", max_runs_per_repo=2)
+    local = (tmp_path / "Repo").as_uri()
+    report = dict(report_dict, repository={**report_dict["repository"], "url": local})
+    for score in (60.0, 70.0, 80.0):
+        attach_history(_report(report, score), sqlite_store)
+    assert [r["overall_score"] for r in sqlite_store.runs(local)] == [70.0, 80.0]  # pruned
+    assert sqlite_store.latest_report(local)["overall_score"] == 80.0
+    assert sqlite_store.runs(local.lower()) == [] or local == local.lower()
+
+
 def test_incomplete_previous_records_give_no_deltas(tmp_path, report_dict):
     import json
 

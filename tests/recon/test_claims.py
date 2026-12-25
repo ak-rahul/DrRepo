@@ -12,6 +12,7 @@ from drrepo.recon.claims import (
     license_from_text,
     license_matches,
     license_names,
+    prose_lines,
     requires_python_minor,
     static_badge,
 )
@@ -105,13 +106,34 @@ def test_static_badges_are_unescaped():
     assert static_badge("https://img.shields.io/pypi/pyversions/x") is None
 
 
+def test_prose_lines_close_a_fence_only_on_a_matching_one():
+    readme = "\n".join(
+        [
+            "before",  # 1
+            "````markdown",
+            "```",
+            "![CI](https://example.com/badge.svg)",  # still code: ``` can't close ````
+            "~~~",
+            "```",
+            "````",
+            "after",  # 8
+            "~~~",
+            "````",  # a backtick run can't close a tilde fence
+            "~~~~ ",  # closes it: longer, same character, only trailing space
+            "last",  # 12
+        ]
+    )
+    assert [n for n, _ in prose_lines(readme)] == [1, 8, 12]
+
+
 @pytest.mark.parametrize(
     ("spec", "minor"),
     [
         (">=3.10,<4", 10),
         ("^3.9", 9),
         ("~=3.11", 11),
-        (">3.7", 8),
+        (">3.7", 7),  # PEP 440: 3.7.1 satisfies >3.7
+        (">3.7.1", 7),
         (">=3.8 || >=3.10", 8),
         ("*", None),
     ],

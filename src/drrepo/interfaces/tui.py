@@ -2042,12 +2042,14 @@ class DrRepoApp(App[None]):
         for entry in [*session, *entries]:
             if len(names) >= 8:
                 break
-            name = one_line(entry.get("repository") or "", 80)
+            # The full name is the id (and what the suggester offers): `_reopen` parses
+            # it back. Only the shown text is cut.
+            name = str(entry.get("repository") or "").strip()
             if not name or name in names:
                 continue
             names.append(name)
             score = entry.get("overall_score")
-            prompt = Text(f"{name:<40}")
+            prompt = Text(f"{one_line(name, 80):<40}")
             if isinstance(score, int | float):
                 prompt.append(f"{score:5.1f}", self.palette[td.score_style(float(score))])
             options.add_option(Option(prompt, id=name))
@@ -2130,7 +2132,7 @@ class DrRepoApp(App[None]):
             ("0-4", "issue table: all, critical, high, medium, low"),
             ("o / e", "issue table: open on GitHub / export HTML"),
             ("f / s", "issue table: find text / suppress the selected issue"),
-            ("esc", "cancel a run, or back to the prompt"),
+            ("esc", "close the keys panel, cancel a run, or back to the prompt"),
             ("ctrl+t", "next theme"),
             ("ctrl+l", "start screen"),
             ("ctrl+q", "quit"),
@@ -2148,6 +2150,9 @@ class DrRepoApp(App[None]):
         self._show_text("help", lines)
 
     def action_escape(self) -> None:
+        if self.screen.query("HelpPanel"):  # Textual's keys panel (ctrl+p, Keys) has no close key
+            self.action_hide_help_panel()
+            return
         if self._pending_key is not None:
             self._end_key_prompt()
             self._key_queue, self._key_total = [], 1

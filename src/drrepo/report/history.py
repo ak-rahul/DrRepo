@@ -39,8 +39,13 @@ _history_lock = threading.Lock()
 
 def normalize_repo_key(key: str) -> str:
     """A repository URL in one canonical form: GitHub names are case-insensitive, so
-    `github.com/Octo/Demo` and `github.com/octo/demo/` are the same history."""
-    return key.strip().rstrip("/").removesuffix(".git").lower()
+    `github.com/Octo/Demo` and `github.com/octo/demo/` are the same history. A local
+    repository's `file://` URL keeps its case (as `watch._key` does): on a
+    case-sensitive filesystem `/src/App` and `/src/app` are different repositories."""
+    key = key.strip().rstrip("/")
+    if key[:5].lower() == "file:":
+        return key
+    return key.removesuffix(".git").lower()
 
 
 def repo_key(repository: dict[str, Any]) -> str:
