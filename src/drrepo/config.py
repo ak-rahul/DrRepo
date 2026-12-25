@@ -140,7 +140,7 @@ _DEFAULTS, _PROVIDER_DEFAULTS = _load_defaults()
 # Settings some `[providers.<name>]` table sets: they follow the provider when it changes.
 PROVIDER_SETTINGS = frozenset(name for table in _PROVIDER_DEFAULTS.values() for name in table)
 # Settings that name one provider's models or API: cleared when the provider changes.
-_PROVIDER_MODEL_SETTINGS = (
+PROVIDER_MODEL_SETTINGS = (
     "model_name_planner",
     "model_name_narrative",
     "model_name_investigation",
@@ -503,7 +503,7 @@ class Config:
         provider = provider.strip().lower()
         changes: dict[str, Any] = {"model_provider": provider, "model_name": model.strip()}
         if provider != self.model_provider:
-            changes.update(dict.fromkeys(_PROVIDER_MODEL_SETTINGS, ""))
+            changes.update(dict.fromkeys(PROVIDER_MODEL_SETTINGS, ""))
             for name in PROVIDER_SETTINGS:
                 if getattr(self, name) == provider_default(self.model_provider, name):
                     changes[name] = provider_default(provider, name)
@@ -540,6 +540,14 @@ class Config:
             )
         except ConfigurationError:
             return None  # e.g. an OPENAI_BASE_URL fallback without a model name
+        if fallback.model_provider != self.model_provider:
+            # LLM_DAILY_TOKEN_LIMIT is the primary provider's quota; another has its own.
+            fallback = dataclasses.replace(
+                fallback,
+                llm_daily_token_limit=provider_default(
+                    fallback.model_provider, "llm_daily_token_limit"
+                ),
+            )
         if fallback.validate_for_llm():
             return None
         if (

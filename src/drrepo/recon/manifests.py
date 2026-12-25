@@ -34,7 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from drrepo.recon.files import iter_repo_files, read_text_file
+from drrepo.recon.files import is_test_path, iter_repo_files, read_text_file
+from drrepo.recon.secrets import is_fixture_path
 
 Package = tuple[str, str, str]  # (ecosystem, name, version)
 
@@ -509,6 +510,18 @@ MAX_UNSUPPORTED_LISTED = 20
 _MAX_CARGO_TOMLS = 200
 
 
+_DOC_DIRS = {"doc", "docs"}
+
+
+def _sample_path(rel: str) -> bool:
+    """A test fixture, example or docs file: not the project's own dependencies."""
+    return (
+        is_test_path(rel)
+        or is_fixture_path(rel)
+        or any(part.lower() in _DOC_DIRS for part in rel.split("/")[:-1])
+    )
+
+
 @dataclass
 class Discovery:
     deps: ParsedDeps
@@ -527,7 +540,9 @@ def discover(root: Path) -> Discovery:
     wanted = set(MANIFEST_PARSERS) | set(LOCKFILE_PARSERS) | {"Cargo.lock"}
     for path in iter_repo_files(root, max_bytes=20_000_000):
         name = path.name
-        if name in _UNSUPPORTED or name.endswith(_UNSUPPORTED_SUFFIXES):
+        if (name in _UNSUPPORTED or name.endswith(_UNSUPPORTED_SUFFIXES)) and not _sample_path(
+            path.relative_to(root).as_posix()
+        ):
             unsupported.append(path)
         if name not in wanted:
             continue

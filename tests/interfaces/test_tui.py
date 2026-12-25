@@ -796,3 +796,33 @@ def test_a_saved_provider_survives_session_reset_and_brings_its_defaults(tmp_pat
     text = env.with_name(".env.local").read_text(encoding="utf-8")
     assert "MODEL_PROVIDER='groq'" in text and "FALLBACK_PROVIDER=''" in text
     assert "openai" not in text
+
+
+def test_a_saved_provider_change_clears_the_old_role_models_on_disk(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("MODEL_NAME_INVESTIGATION=llama-3.3-70b-versatile\n", encoding="utf-8")
+
+    async def scenario():
+        app = _app(FakeService(), env_file=str(env))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/provider openrouter")
+            assert app.config.model_name_investigation == ""
+
+    _run(scenario())
+    text = env.with_name(".env.local").read_text(encoding="utf-8")
+    assert "MODEL_NAME_INVESTIGATION=''" in text and "MODEL_PROVIDER='openrouter'" in text
+
+
+def test_text_view_titles_are_never_read_as_markup():
+    """Titles carry report text (a local repository's folder path, say)."""
+
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test(size=(120, 40)) as pilot:
+            for title in ("D:/src/[old] app", "x [/] y", "[bold red]z"):
+                app._show_text(title, [])
+                await pilot.pause()
+                shown = app.query_one("#text", RichLog)._border_title
+                assert shown is not None and shown.plain == title
+
+    _run(scenario())

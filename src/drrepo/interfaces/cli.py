@@ -78,14 +78,21 @@ SUBCOMMANDS = {
 def _load_config(args: argparse.Namespace) -> Config:
     """The configuration for this command: env files and variables, then
     `--provider`/`--model`, which pick the LLM for this command only (nothing is saved)."""
-    config = Config.from_env(env_file=args.env_file or None)
+    return _load_config_and_sources(args)[0]
+
+
+def _load_config_and_sources(args: argparse.Namespace) -> tuple[Config, dict[str, str]]:
+    """`_load_config`, plus which layer set each setting. Read once: loading the env
+    files copies them into `os.environ`, so a second read would call them all
+    "environment"."""
+    config, sources = Config.from_env_with_sources(args.env_file or None)
     provider = getattr(args, "provider", None)
     model = getattr(args, "model", None)
     if provider:
         config = config.with_provider(provider, model or "")
     elif model:
         config = config.with_provider(config.model_provider, model)
-    return config
+    return config, sources
 
 
 # ---------------------------------------------------------------- output ---
@@ -393,10 +400,9 @@ def cmd_tui(args: argparse.Namespace) -> int:
         sys.stdout.flush()
     from drrepo.interfaces.tui import run
 
-    config = _load_config(args)
     # Which layer set each setting, so the UI can warn when a value it saves will
     # lose to a real environment variable at the next start.
-    _, sources = Config.from_env_with_sources(args.env_file or None)
+    config, sources = _load_config_and_sources(args)
     configure_logging(
         config.log_level, log_file=args.log_file, console=False, fmt=config.log_format
     )
@@ -678,6 +684,10 @@ def cmd_keys(args: argparse.Namespace) -> int:
     if args.default and target != "github":
         keys.set_value(local, "MODEL_PROVIDER", target)
         print(f"MODEL_PROVIDER={target} saved to {local}")
+        if target != config.model_provider and (
+            blanked := keys.clear_provider_models(local, Path(args.env_file))
+        ):
+            print(f"cleared {', '.join(blanked)} (they named {config.model_provider} models)")
         if sources["model_provider"] == "environment":
             print(
                 "warning: MODEL_PROVIDER is also an environment variable, which wins",

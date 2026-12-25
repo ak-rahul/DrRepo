@@ -1134,7 +1134,9 @@ class DrRepoApp(App[None]):
         shown = f"{len(self._issue_rows)} {severity or 'total'}"
         if self.query_text:
             shown += f' matching "{one_line(self.query_text, 40)}"'
-        table.border_title = f"issues: {shown}  (0-4 filter, f find, s suppress, o open, e export)"
+        table.border_title = Text(
+            f"issues: {shown}  (0-4 filter, f find, s suppress, o open, e export)"
+        )
         self._show_detail(self._issue_rows[0].index if self._issue_rows else None)
 
     @on(DataTable.RowHighlighted, "#issues")
@@ -1192,7 +1194,8 @@ class DrRepoApp(App[None]):
     def _show_text(self, title: str, lines: Sequence[RenderableType]) -> None:
         log = self.query_one("#text", RichLog)
         log.clear()
-        log.border_title = one_line(title, 100)
+        # Text, not str: a str title is parsed as markup, and titles carry report text.
+        log.border_title = Text(one_line(title, 100))
         self._show("text")  # shown first: a log that was never on screen renders 78 wide
         for line in lines:
             log.write(line, expand=isinstance(line, Table))  # tables use the full width
@@ -1415,6 +1418,10 @@ class DrRepoApp(App[None]):
             saved = None
             if not session and local is not None:
                 saved = self._saved_config.with_provider(provider, model)
+                if saved.model_provider != self._saved_config.model_provider:
+                    # The per-role models name the old provider's: clear them on disk
+                    # too, or the next start brings them back.
+                    keys.clear_provider_models(local, Path(self.env_file), model_name=False)
                 keys.set_value(local, "MODEL_PROVIDER", provider)
                 keys.set_value(local, "MODEL_NAME", model)
         except (ConfigurationError, OSError) as e:

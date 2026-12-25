@@ -145,6 +145,22 @@ def remove_keyring(target: str) -> list[str]:
     return removed
 
 
+def clear_provider_models(local: Path, env_file: Path, *, model_name: bool = True) -> list[str]:
+    """Blank, in `local`, every saved setting that names the old provider's models
+    (MODEL_NAME unless `model_name` is False, the per-role models,
+    STRUCTURED_OUTPUT_METHOD) when the saved provider changes: the next start would
+    send those names to the new provider. Blank rather than removed, because an
+    empty value in `.env.local` also hides one in `.env`. Returns the names blanked."""
+    from drrepo.config import PROVIDER_MODEL_SETTINGS
+
+    names = [n.upper() for n in (("model_name",) if model_name else ()) + PROVIDER_MODEL_SETTINGS]
+    saved = file_keys(local) | file_keys(env_file)
+    blanked = [name for name in names if name in saved]
+    for name in blanked:
+        set_value(local, name, "")
+    return blanked
+
+
 def file_keys(path: Path) -> set[str]:
     """The variables set (non-empty) in the dotenv file `path`."""
     from dotenv import dotenv_values

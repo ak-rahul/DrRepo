@@ -1,7 +1,8 @@
 import httpx
 
-from drrepo.config import Config
-from drrepo.interfaces.health import check_all, check_github, check_llm
+from drrepo.config import DEFAULT_MODELS, Config
+from drrepo.interfaces import health
+from drrepo.interfaces.health import check_all, check_github, check_key, check_llm
 from tests.conftest import mock_http
 
 GOOD = {
@@ -113,3 +114,40 @@ def test_ollama_needs_no_key_and_matches_latest_tags():
     assert check_llm(Config(model_provider="ollama"), client).status == "up"
     down = check_llm(Config(model_provider="ollama"), mock_http({}))
     assert down.status == "down" and "HTTP 404" in down.detail
+
+
+def test_check_key_checks_another_provider_as_if_it_were_chosen(monkeypatch):
+    """The primary's MODEL_NAME and per-role models mean nothing to another provider."""
+    offered = {"data": [{"id": DEFAULT_MODELS["openai"]}]}
+    monkeypatch.setattr(health, "new_client", lambda: mock_http({"GET api.openai.com": offered}))
+    config = Config(
+        groq_api_key="g",
+        openai_api_key="o",
+        model_name="llama-3.3-70b-versatile",
+        model_name_critic="llama-3.1-8b-instant",
+    )
+    assert check_key(config, "openai") == (True, "up")
+
+
+def test_an_openai_compatible_key_is_only_sent_to_its_own_endpoint(monkeypatch):
+    hosts = []
+
+    def models(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={"data": [{"id": "gemini-x"}]})
+
+    client = mock_http({"GET example.test/v1beta/openai/models": models})
+    config = Config(
+        model_provider="openai",
+        openai_api_key="o",
+        openai_base_url="https://example.test/v1beta/openai/",
+        model_name="gemini-x",
+    )
+    assert check_llm(config, client).status == "up"
+    assert hosts == ["example.test"]
+    # Another provider's key check can't know the endpoint's model: it says so, sends nothing.
+    monkeypatch.setattr(health, "new_client", lambda: mock_http({}))
+    usable, status = check_key(
+        Config(openai_api_key="o", openai_base_url="https://example.test/v1"), "openai"
+    )
+    assert not usable and status.startswith("not checked")

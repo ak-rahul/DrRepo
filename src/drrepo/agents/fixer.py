@@ -93,6 +93,14 @@ def _strip_prefix(path: str) -> str:
     return path[2:] if path.startswith(("a/", "b/")) else path
 
 
+def _second_file(body: list[str]) -> bool:
+    """Whether `body` starts another file: a ---/+++ pair followed by a hunk."""
+    return any(
+        a.startswith("--- ") and b.startswith("+++ ") and _HUNK_RE.match(c)
+        for a, b, c in zip(body, body[1:], body[2:], strict=False)
+    )
+
+
 def check_patch(patch: str, file: str, file_lines: list[str]) -> str | None:
     """The patch, cleaned, if it passes every check, else None."""
     text = sanitize(patch.replace("\r\n", "\n")).strip("\n")
@@ -103,18 +111,20 @@ def check_patch(patch: str, file: str, file_lines: list[str]) -> str | None:
         return None
     if text.startswith("```"):  # a model that wrapped the diff in a fence
         lines = [line for line in lines if not line.startswith("```")]
-    headers = [i for i, line in enumerate(lines) if line.startswith("--- ")]
-    if len(headers) != 1 or headers[0] + 1 >= len(lines):
+    # The header is the ---/+++ pair just before the first hunk. Found by position,
+    # not by prefix: a removed line `-- comment` (SQL, Lua, Haskell) reads `--- comment`.
+    first_hunk = next((i for i, line in enumerate(lines) if _HUNK_RE.match(line)), None)
+    if first_hunk is None or first_hunk < 2:
         return None
-    start = headers[0]
+    start = first_hunk - 2
     old, new = lines[start], lines[start + 1]
-    if not new.startswith("+++ "):
+    if not old.startswith("--- ") or not new.startswith("+++ "):
         return None
     wanted = file.lstrip("/")
     if _strip_prefix(old[4:]) != wanted or _strip_prefix(new[4:]) != wanted:
         return None
-    body = lines[start + 2 :]
-    if not body or not _HUNK_RE.match(body[0]):
+    body = lines[first_hunk:]
+    if _second_file(body):
         return None
     present = {line.rstrip() for line in file_lines}
     changed = False

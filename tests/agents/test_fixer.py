@@ -39,6 +39,14 @@ def test_a_patch_that_matches_the_file_is_kept():
     assert check_patch(GOOD.replace("a/app.py", "app.py"), "app.py", FILE) is not None
 
 
+def test_a_removed_sql_comment_is_not_taken_for_a_file_header():
+    sql = ["SELECT 1;", "-- TODO password", "SELECT 2;"]
+    patch = "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,2 @@\n SELECT 1;\n--- TODO password\n SELECT 2;\n"
+    assert check_patch(patch, "q.sql", sql) == patch.strip("\n")
+    preamble = "diff --git a/q.sql b/q.sql\nindex 1..2 100644\n" + patch
+    assert check_patch(preamble, "q.sql", sql) == patch.strip("\n")
+
+
 @pytest.mark.parametrize(
     "patch",
     [

@@ -719,6 +719,50 @@ def test_an_investigation_the_primary_refuses_is_retried_on_the_fallback(collect
     assert report["category_scores"]["security"]["investigation_depth"] == "deep"
 
 
+def test_an_investigation_on_the_fallback_runs_under_the_fallbacks_own_limits(collectors):
+    # OpenAI primary (large context, no parallel cap), Groq fallback (free-tier limits):
+    # the retried investigation must fit Groq's, not OpenAI's.
+    quota = Exception("Rate limit reached on tokens per day (TPD)")
+    quota.status_code = 429  # type: ignore[attr-defined]
+    refused = InvestigationError("failed: quota")
+    refused.__cause__ = quota
+    result = InvestigationResult(summary="ok", issues=[], trace=[])
+    budget = TokenBudget(100_000)
+    primary = Config(model_provider="openai", openai_api_key="o", groq_api_key="g")
+    fallback = primary.with_provider("groq")  # as fallback_config() builds it
+    assert primary.investigation_context_tokens != fallback.investigation_context_tokens
+    ctx = RunContext(
+        config=primary,
+        llm=LLMRuntime(client=_client(), breaker=CircuitBreaker(name="p"), budget=budget),
+        fallback_config=fallback,
+    )
+    ctx.llm.fallback = LLMRuntime(
+        client=_client(), budget=budget, label="fallback:other", provider="groq"
+    )
+    held: list[bool] = []
+
+    def run(**kwargs):
+        if kwargs["llm"].is_fallback:  # its own provider's slot is the one held
+            assert ctx._fallback_slots is not None
+            held.append(not ctx._fallback_slots.acquire(blocking=False))
+        if len(held) == 0:
+            raise refused
+        return result
+
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", side_effect=run) as inv,
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        Workflow().run(REPO, ctx)
+    first, second = (call.kwargs for call in inv.call_args_list)
+    assert first["context_tokens"] == primary.investigation_context_tokens
+    assert second["context_tokens"] == fallback.investigation_context_tokens
+    assert second["timeout_seconds"] == fallback.investigator_timeout_seconds
+    assert second["reserve_tokens"] == fallback.max_tokens
+    assert held == [True]  # Groq's one slot
+
+
 def test_an_investigation_failure_without_a_fallback_keeps_the_shallow_pass(collectors):
     refused = InvestigationError("failed: boom")
     refused.__cause__ = RuntimeError("boom")

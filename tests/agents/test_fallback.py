@@ -158,6 +158,48 @@ def test_a_spent_daily_limit_hands_the_run_to_the_fallback_and_counts_only_the_p
     assert [e["tokens"] for e in entries if e["provider"] == "groq"] == [1000, 50]
 
 
+def test_the_fallbacks_own_daily_limit_is_counted_and_enforced(monkeypatch, tmp_path):
+    # Groq as the fallback brings Groq's free-tier daily limit with it.
+    monkeypatch.setattr("drrepo.service.build_chat_model", lambda c, m=None: object())
+    config = Config(
+        model_provider="openai",
+        openai_api_key="o",
+        groq_api_key="g",
+        fallback_provider="groq",
+        store_path=str(tmp_path / "history.json"),
+    )
+    service = AnalysisService(config, store=JsonFileStore(tmp_path / "history.json"))
+    assert config.llm_daily_token_limit == 0  # OpenAI: none of its own
+    groq_limit = service.fallback_config.llm_daily_token_limit
+    assert groq_limit > 0
+    context = service.new_context()
+    assert context.fallback_config is service.fallback_config
+    assert context.llm.budget is not None
+    context.llm.budget.record(50, "planner")
+    context.llm.budget.record(300, "fallback:narrative")
+    service._record_daily_usage(config, context, 0)
+    assert service.ledger.used("groq") == 300 and service.ledger.used("openai") == 0
+    assert service.fallback_tokens_left() == groq_limit - 300
+
+    service.ledger.record("groq", groq_limit)  # spent: the next run gets no fallback
+    spent = service.new_context()
+    assert spent.llm.fallback is None and spent.fallback_config is None
+
+
+def test_another_model_of_the_same_provider_has_its_own_daily_line(monkeypatch, tmp_path):
+    monkeypatch.setattr("drrepo.service.build_chat_model", lambda c, m=None: object())
+    config = Config(
+        model_provider="openai",
+        groq_api_key="g",
+        fallback_provider="groq",
+        fallback_model_name="m2",
+        store_path=str(tmp_path / "history.json"),
+    ).with_provider("groq")  # with Groq's own defaults, as from_env gives them
+    service = AnalysisService(config, store=JsonFileStore(tmp_path / "history.json"))
+    service.ledger.record("groq", config.llm_daily_token_limit)  # the primary model's
+    assert service.new_context().llm.fallback is not None  # Groq's quota is per model
+
+
 def test_fallback_for_names_where_a_self_driven_call_retries():
     # The investigator drives the client itself, so it asks after a failure.
     llm, _ = runtimes(Client(), Client())

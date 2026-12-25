@@ -298,6 +298,11 @@ class LLMRuntime:
     def available(self) -> bool:
         return self.client is not None or (self.fallback is not None and self.fallback.available)
 
+    @property
+    def is_fallback(self) -> bool:
+        """Whether this is the FALLBACK_PROVIDER's runtime (its usage is labelled so)."""
+        return self.label.startswith(FALLBACK_LABEL)
+
     def _primary_usable(self) -> bool:
         return self.client is not None and not (
             self.breaker is not None and self.breaker.is_rejecting()

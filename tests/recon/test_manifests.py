@@ -325,6 +325,11 @@ def test_discover_reports_dependency_files_it_cannot_read(make_repo):
             "ruby/Gemfile": "gem 'rack'\n",
             "ruby/Gemfile.lock": "GEM\n  specs:\n    rack (3.0.8)\n",  # read: the Gemfile isn't needed
             "lib/Gemfile": "gem 'rails'\n",  # no lockfile next to it
+            # Samples, not the project's own dependencies.
+            "tests/fixtures/java/pom.xml": "<project/>",
+            "examples/go/go.mod": "module x\n",
+            "docs/Gemfile": "gem 'jekyll'\n",
+            "testdata/build.gradle": "",
         }
     )
     found = discover(root)

@@ -22,6 +22,8 @@ SECRETS = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "MODEL_PROVIDER",
+    "MODEL_NAME",
+    "MODEL_NAME_CRITIC",
     "USE_KEYRING",
 )
 
@@ -67,6 +69,25 @@ def test_set_keeps_the_other_lines_and_default_sets_the_provider(monkeypatch, en
     assert "LOG_LEVEL=DEBUG" in text and "old" not in text
     assert "MODEL_PROVIDER='openrouter'" in text
     assert text.count("OPENROUTER_API_KEY") == 1
+
+
+def test_default_to_another_provider_clears_the_old_providers_models(monkeypatch, env_file, capsys):
+    from drrepo.config import Config
+
+    env_file.write_text("MODEL_NAME=llama-3.3-70b-versatile\nLOG_LEVEL=DEBUG\n", encoding="utf-8")
+    local = env_file.with_name(".env.local")
+    local.write_text("MODEL_NAME_CRITIC=llama-3.1-8b-instant\n", encoding="utf-8")
+    code = run_keys(
+        monkeypatch, env_file, "set", "openrouter", "--default", "--no-check", stdin=OPENROUTER_KEY
+    )
+    assert code == cli.EXIT_OK
+    assert "cleared MODEL_NAME, MODEL_NAME_CRITIC" in capsys.readouterr().out
+    for name in ("MODEL_PROVIDER", "MODEL_NAME", "MODEL_NAME_CRITIC"):  # a new process
+        os.environ.pop(name, None)
+    config = Config.from_env(str(env_file))
+    assert config.model_provider == "openrouter"
+    assert config.model_name == "" and config.model_name_critic == ""
+    assert config.log_level == "DEBUG"  # the rest of .env still applies
 
 
 @pytest.mark.parametrize(

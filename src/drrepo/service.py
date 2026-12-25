@@ -142,9 +142,39 @@ class AnalysisService:
         self._reports: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
 
+    def fallback_tokens_left(self) -> int | None:
+        """Tokens the fallback provider's own LLM_DAILY_TOKEN_LIMIT leaves (Groq's
+        free tier, say), or None without a fallback or a limit."""
+        fallback = self.fallback_config
+        if (
+            fallback is None
+            or not fallback.llm_daily_token_limit
+            or not fallback.enable_llm_budget_tracking
+        ):
+            return None
+        return max(
+            0,
+            fallback.llm_daily_token_limit - self.ledger.used(self._fallback_ledger_key(fallback)),
+        )
+
+    def _fallback_ledger_key(self, fallback: Config) -> str:
+        """The ledger line the fallback's tokens count under: its provider's, or, for
+        another model of the primary's provider (Groq's quota is per model), its own."""
+        if fallback.model_provider != self.config.model_provider:
+            return fallback.model_provider
+        return f"{fallback.model_provider}/{fallback.model_for()}"
+
     def _fallback_runtime(self, budget: TokenBudget | None) -> LLMRuntime | None:
-        """The FALLBACK_PROVIDER runtime for one run: the run's budget, its own breaker."""
+        """The FALLBACK_PROVIDER runtime for one run: the run's budget, its own breaker.
+        None when its own daily limit is spent: a run can't push it past its quota."""
         if self.fallback_client is None or self.fallback_config is None:
+            return None
+        left = self.fallback_tokens_left()
+        if left is not None and left < self.fallback_config.estimated_tokens_per_summary:
+            logger.info(
+                f"Fallback provider ({self.fallback_config.model_provider}) not used: "
+                "its daily token limit is spent"
+            )
             return None
         return LLMRuntime(
             client=self.fallback_client,
@@ -170,6 +200,7 @@ class AnalysisService:
             if config.enable_llm_budget_tracking
             else None
         )
+        fallback = self._fallback_runtime(budget)
         context = RunContext(
             config=config,
             llm=LLMRuntime(
@@ -179,11 +210,12 @@ class AnalysisService:
                 role_clients=dict(self.role_clients),
                 max_tokens=config.max_tokens,
                 structured_method=config.structured_method(),
-                fallback=self._fallback_runtime(budget),
+                fallback=fallback,
                 provider=config.model_provider,
             ),
             cache=self.cache,
             suppressions=list(suppressions or []),
+            fallback_config=self.fallback_config if fallback is not None else None,
         )
         if progress is not None:
             context.progress = progress
@@ -425,8 +457,12 @@ class AnalysisService:
             budget.max_tokens = reserved
             self._daily_reserved += reserved
         if not reserved and context.llm.fallback is not None:
-            # The limit counts the primary provider's tokens: the fallback serves the run.
+            # The limit counts the primary provider's tokens: the fallback serves the
+            # run, within what its own daily limit leaves.
+            fallback_left = self.fallback_tokens_left()
             budget.max_tokens = config.llm_token_budget_per_run
+            if fallback_left is not None:
+                budget.max_tokens = min(budget.max_tokens, fallback_left)
             context.llm = dataclasses.replace(context.llm, client=None, role_clients={})
             note = (
                 f"Daily token limit reached ({limit - left:,} of {limit:,} used in the last "
@@ -445,16 +481,23 @@ class AnalysisService:
     def _record_daily_usage(self, config: Config, context: RunContext, reserved: int) -> None:
         """Add the run's tokens to the ledger, then release its hold. Never raises."""
         budget = context.llm.budget
-        if config.llm_daily_token_limit and budget is not None:
+        fallback_config = context.fallback_config
+        fallback_limited = fallback_config is not None and bool(
+            fallback_config.llm_daily_token_limit
+        )
+        if budget is not None and (config.llm_daily_token_limit or fallback_limited):
             try:
                 usage = budget.usage()
-                # Only the primary provider's tokens count toward its daily limit.
+                # Each provider's tokens count toward its own daily limit.
                 fallback = sum(
                     tokens
                     for label, tokens in usage["by_label"].items()
                     if label.startswith(FALLBACK_LABEL)
                 )
-                self.ledger.record(config.model_provider, usage["used_tokens"] - fallback)
+                if config.llm_daily_token_limit:
+                    self.ledger.record(config.model_provider, usage["used_tokens"] - fallback)
+                if fallback_config is not None and fallback_limited and fallback:
+                    self.ledger.record(self._fallback_ledger_key(fallback_config), fallback)
             except Exception as e:  # filelock.Timeout is an OSError; the ledger is a convenience
                 logger.warning(f"Token ledger not updated ({type(e).__name__}: {e})")
         with self._lock:

@@ -212,16 +212,37 @@ class RunContext:
     # or take them from here instead of cloning and scanning (see ReconHandoff).
     keep_recon: ReconHandoff | None = None
     reuse_recon: ReconHandoff | None = None
-    # Built from `config.llm_max_parallel_investigations`; None means unlimited.
+    # FALLBACK_PROVIDER's configuration (`Config.fallback_config`): its own provider
+    # limits apply to work on the fallback runtime. None without a fallback.
+    fallback_config: Config | None = None
+    # Built from `llm_max_parallel_investigations` (the primary's, the fallback's);
+    # None means unlimited.
     _slots: threading.BoundedSemaphore | None = field(init=False, default=None, repr=False)
+    _fallback_slots: threading.BoundedSemaphore | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
-        limit = self.config.llm_max_parallel_investigations
-        self._slots = threading.BoundedSemaphore(limit) if limit > 0 else None
+        def slots(config: Config) -> threading.BoundedSemaphore | None:
+            limit = config.llm_max_parallel_investigations
+            return threading.BoundedSemaphore(limit) if limit > 0 else None
 
-    def investigation_slot(self) -> AbstractContextManager[Any]:
-        """Hold one of the run's investigation slots (a no-op when unlimited)."""
-        return self._slots if self._slots is not None else contextlib.nullcontext()
+        self._slots = slots(self.config)
+        if self.fallback_config is not None:
+            self._fallback_slots = slots(self.fallback_config)
+
+    def limits_for(self, llm: LLMRuntime) -> Config:
+        """The configuration whose provider limits (context size, timeout, completion
+        size) apply to calls on `llm`: the fallback's own on the fallback runtime,
+        so Groq's free-tier limits follow Groq whichever role it plays."""
+        if llm.is_fallback and self.fallback_config is not None:
+            return self.fallback_config
+        return self.config
+
+    def investigation_slot(self, llm: LLMRuntime | None = None) -> AbstractContextManager[Any]:
+        """Hold one of the run's investigation slots for `llm`'s provider (a no-op
+        when unlimited). The fallback has its own: its limits are its provider's."""
+        on_fallback = llm is not None and llm.is_fallback and self.fallback_config is not None
+        slots = self._fallback_slots if on_fallback else self._slots
+        return slots if slots is not None else contextlib.nullcontext()
 
     def deep_estimate(self) -> tuple[int, str]:
         """Tokens one deep investigation is expected to cost, and where that came from."""
@@ -621,13 +642,23 @@ class Workflow:
         tools = build_tools(analyst.tool_families, **tool_args)
 
         def run_investigation() -> Any:
-            ctx.emit(f"{category.label}: {depth.value} investigation started ({len(tools)} tools)")
             # The fallback provider's runtime when the primary can't serve this run.
             llm = ctx.llm.for_role("investigation", label=f"investigation:{category.value}")
             llm = llm.active()
+            started = False
             while True:
                 try:
-                    return investigate_with(llm)
+                    # Optional cap on concurrent investigations per provider
+                    # (LLM_MAX_PARALLEL_INVESTIGATIONS), so small per-minute token
+                    # limits aren't hit by every category at once.
+                    with ctx.investigation_slot(llm):
+                        if not started:
+                            started = True
+                            ctx.emit(
+                                f"{category.label}: {depth.value} investigation started "
+                                f"({len(tools)} tools)"
+                            )
+                        return investigate_with(llm)
                 except InvestigationError as e:
                     # The primary refused the account (daily quota, no credits) or its
                     # breaker opened mid-investigation: start again on the fallback.
@@ -640,6 +671,7 @@ class Workflow:
                     llm = fallback
 
         def investigate_with(llm: LLMRuntime) -> Any:
+            limits = ctx.limits_for(llm)  # the provider serving it: its own limits
             return investigate(
                 category=category,
                 system_prompt=analyst.investigation_prompt,
@@ -652,20 +684,17 @@ class Workflow:
                 },
                 known_issues=shallow.issues,
                 max_tool_calls=max_tool_calls,
-                timeout_seconds=ctx.config.investigator_timeout_seconds,
+                timeout_seconds=limits.investigator_timeout_seconds,
                 user_context=state["description"],
-                context_tokens=ctx.config.investigation_context_tokens,
-                reserve_tokens=ctx.config.max_tokens,
+                context_tokens=limits.investigation_context_tokens,
+                reserve_tokens=limits.max_tokens,
                 max_issues=ctx.config.max_agent_issues_per_category,
                 provider=llm.provider or ctx.config.model_provider,
                 token_cap=token_cap,
             )
 
         try:
-            # Optional cap on concurrent investigations (LLM_MAX_PARALLEL_INVESTIGATIONS),
-            # so small per-minute token limits aren't hit by every category at once.
-            with ctx.investigation_slot():
-                result = run_investigation()
+            result = run_investigation()
         except InvestigationError as e:
             ctx.emit(
                 f"{category.label}: {depth.value} investigation {e.reason}; using automated pass"

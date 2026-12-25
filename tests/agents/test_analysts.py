@@ -426,6 +426,23 @@ class TestDependencies:
         assert partly.assessed and partly.notes == [
             "Not audited: pom.xml (a format DrRepo can't read)."
         ]
+        # Unpinned packages are still a finding beside a file DrRepo can't read.
+        unpinned = DependencyAnalyst().assess(
+            {
+                "dependency_audit": ok(
+                    {
+                        "packages_checked": 0,
+                        "manifests": ["requirements.txt"],
+                        "unpinned": ["requests"],
+                        "unsupported": ["go.mod"],
+                    }
+                )
+            }
+        )
+        assert unpinned.assessed and unpinned.notes == [
+            "Not audited: go.mod (a format DrRepo can't read)."
+        ]
+        assert [i.rule_id for i in unpinned.issues] == ["unpinned-dependencies"]
 
     def test_audit_failure_unassessed(self):
         result = DependencyAnalyst().assess({"dependency_audit": failed("OSV down")})

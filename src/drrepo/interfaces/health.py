@@ -8,7 +8,6 @@ explicit `Config` and an injectable `httpx.Client`, so tests use fakes.
 
 from __future__ import annotations
 
-import dataclasses
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -18,6 +17,7 @@ from typing import Any
 import httpx
 
 from drrepo.config import Config
+from drrepo.errors import ConfigurationError
 from drrepo.version import __version__
 
 _TIMEOUT = 5.0
@@ -48,7 +48,11 @@ def _list_models(config: Config, client: httpx.Client) -> tuple[int, set[str]]:
         key = client.get(_OPENROUTER_KEY_URL, headers=headers)
         if key.status_code != 200:
             return key.status_code, set()
-    resp = client.get(_PROVIDER_MODELS_URL[config.model_provider], headers=headers)
+    url = _PROVIDER_MODELS_URL[config.model_provider]
+    if config.model_provider == "openai" and config.openai_base_url:
+        # An OpenAI-compatible endpoint's key belongs to that host: never send it to OpenAI.
+        url = f"{config.openai_base_url.rstrip('/')}/models"
+    resp = client.get(url, headers=headers)
     if resp.status_code != 200:
         return resp.status_code, set()
     return 200, {m.get("id") for m in resp.json().get("data", [])}
@@ -144,11 +148,14 @@ def check_osv(client: httpx.Client) -> ComponentHealth:
 def check_key(config: Config, target: str) -> tuple[bool, str]:
     """(usable, one-line status) for one `drrepo keys` target's key in `config`:
     "github" or a provider name. Spends no tokens."""
+    if target not in ("github", config.model_provider):
+        # As if MODEL_PROVIDER named it: the old provider's models mean nothing to it.
+        try:
+            config = config.with_provider(target)
+        except ConfigurationError as e:
+            return False, f"not checked ({e})"
     with new_client() as http:
-        if target == "github":
-            result = check_github(config, http)
-        else:
-            result = check_llm(dataclasses.replace(config, model_provider=target), http)
+        result = check_github(config, http) if target == "github" else check_llm(config, http)
     return result.healthy, result.status + (f" ({result.detail})" if result.detail else "")
 
 

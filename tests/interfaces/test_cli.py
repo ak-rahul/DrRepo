@@ -528,7 +528,7 @@ def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
         lambda config, theme=None, env_file=".env", sources=None: opened.append(theme) or 0,
     )
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
+    monkeypatch.setattr(cli, "_load_config_and_sources", lambda _env: (Config(), {}))
     monkeypatch.setattr(cli.sys, "stdin", _Tty(True))
     out = _Tty(True)
     monkeypatch.setattr(cli.sys, "stdout", out)
@@ -550,7 +550,7 @@ def test_tui_logs_to_the_file_only(monkeypatch):
 
     seen = {}
     monkeypatch.setattr(tui, "run", lambda config, theme=None, env_file=".env", sources=None: 0)
-    monkeypatch.setattr(cli, "_load_config", lambda _env: Config())
+    monkeypatch.setattr(cli, "_load_config_and_sources", lambda _env: (Config(), {}))
     monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: seen.update(k))
     assert cli.main(["tui", "--log-file", ""]) == 0
     assert seen["console"] is False and seen["log_file"] is None
@@ -559,7 +559,9 @@ def test_tui_logs_to_the_file_only(monkeypatch):
 def test_provider_and_model_flags_apply_to_this_command_only(monkeypatch, tmp_path):
     import argparse
 
-    monkeypatch.setattr(Config, "from_env", classmethod(lambda cls, env_file=None: Config()))
+    monkeypatch.setattr(
+        Config, "from_env_with_sources", classmethod(lambda cls, env_file=None: (Config(), {}))
+    )
     base = {"env_file": str(tmp_path / ".env")}
     assert cli._load_config(argparse.Namespace(**base)) == Config()
     switched = cli._load_config(argparse.Namespace(**base, provider="anthropic", model="m"))
@@ -571,3 +573,26 @@ def test_provider_and_model_flags_apply_to_this_command_only(monkeypatch, tmp_pa
     assert parsed.provider == "openrouter" and parsed.model is None
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["audit", "o/r", "--provider", "mistral"])
+
+
+def test_tui_sources_name_the_env_file_not_the_environment(monkeypatch, tmp_path):
+    """One read: a second `from_env` would see the loaded files as real env vars."""
+    import argparse
+
+    from drrepo.interfaces import tui
+
+    env = tmp_path / ".env"
+    (tmp_path / ".env.local").write_text("GROQ_API_KEY=gsk_from_file\n")
+    # Registered first, so the value load_dotenv copies in is undone at teardown.
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.delenv("GROQ_API_KEY")
+    seen = {}
+    monkeypatch.setattr(
+        tui,
+        "run",
+        lambda config, theme=None, env_file=".env", sources=None: seen.update(sources) or 0,
+    )
+    monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
+    args = argparse.Namespace(env_file=str(env), theme=None, log_file="", provider=None, model=None)
+    assert cli.cmd_tui(args) == 0
+    assert seen["groq_api_key"].endswith(".env.local")

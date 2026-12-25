@@ -326,8 +326,9 @@ class DependencyAnalyst(Analyst):
             f"{', '.join(unsupported[:5])}{' and more' if len(unsupported) > 5 else ''}"
             " (a format DrRepo can't read)"
         )
-        if not checked and unsupported:
+        if not checked and not unpinned and unsupported:
             # A score here would read "no vulnerable dependencies" for ones never read.
+            # Unpinned packages are still a finding: the category stays assessed for them.
             return self.unassessed(f"Dependencies were not audited: {not_read}.")
         if not manifests:
             return Assessment(issues=[], score=100.0, summary="No dependency manifests were found.")
