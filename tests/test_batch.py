@@ -101,6 +101,13 @@ def test_score_of_a_failed_result_is_none():
     assert BatchResult("u", error="x").score is None
 
 
+def test_a_report_without_an_overall_score_ranks_last_without_crashing():
+    result = BatchResult("https://github.com/o/r", report={"overall_score": None})
+    assert result.score is None
+    (row,) = leaderboard([result])
+    assert "no category assessed" in leaderboard_markdown("o", [row])
+
+
 def test_leaderboard_cells_are_inert_and_links_checked():
     rows = [
         {

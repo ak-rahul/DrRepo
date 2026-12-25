@@ -41,7 +41,7 @@ from urllib.parse import unquote
 
 from drrepo import rules
 from drrepo.models import CollectorResult, CollectorStatus, RepoRef
-from drrepo.recon.files import read_text_file
+from drrepo.recon.files import as_table, read_text_file
 
 NAME = "claims"
 STALE_DAYS = 365
@@ -258,7 +258,8 @@ def _manifest_licenses(root: Path) -> list[tuple[str, int, set[str]]]:
             data = tomllib.loads(text)
         except tomllib.TOMLDecodeError:
             data = {}
-        project, poetry = data.get("project") or {}, (data.get("tool") or {}).get("poetry") or {}
+        project = as_table(data.get("project"))
+        poetry = as_table(as_table(data.get("tool")).get("poetry"))
         for declared in (project.get("license"), poetry.get("license")):
             # PEP 621's {text = "..."}; {file = "..."} names no license.
             value = declared.get("text") if isinstance(declared, dict) else declared
@@ -284,7 +285,7 @@ def _manifest_licenses(root: Path) -> list[tuple[str, int, set[str]]]:
     if cargo.is_file():
         text = read_text_file(cargo) or ""
         try:
-            value = (tomllib.loads(text).get("package") or {}).get("license")
+            value = as_table(tomllib.loads(text).get("package")).get("license")
         except tomllib.TOMLDecodeError:
             value = None
         if isinstance(value, str) and value.strip():
@@ -380,9 +381,9 @@ def _requires_python(root: Path) -> str | None:
         data = tomllib.loads(read_text_file(pyproject) or "")
     except tomllib.TOMLDecodeError:
         return None
-    value = (data.get("project") or {}).get("requires-python")
+    value = as_table(data.get("project")).get("requires-python")
     if value is None:
-        deps = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+        deps = as_table(as_table(as_table(data.get("tool")).get("poetry")).get("dependencies"))
         value = deps.get("python") if isinstance(deps, dict) else None
     return value if isinstance(value, str) else None
 
@@ -491,6 +492,10 @@ def check_coverage_badge(
 # ------------------------------------------------------------- dependencies ---
 
 
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
 def runtime_dependencies(root: Path) -> dict[str, list[str]]:
     """Manifest -> runtime dependency names, for root manifests that declare any."""
     found: dict[str, list[str]] = {}
@@ -502,12 +507,12 @@ def runtime_dependencies(root: Path) -> dict[str, list[str]]:
             data = {}
         names = [
             re.split(r"[\s\[<>=!~;(]", d, maxsplit=1)[0]
-            for d in (data.get("project") or {}).get("dependencies") or []
+            for d in _list(as_table(data.get("project")).get("dependencies"))
             if isinstance(d, str) and d.strip()
         ]
-        poetry = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
-        if isinstance(poetry, dict):
-            names += [n for n in poetry if n.lower() != "python"]
+        poetry = as_table(as_table(as_table(data.get("tool")).get("poetry")).get("dependencies"))
+        if poetry:
+            names += [n for n in poetry if str(n).lower() != "python"]
         if names:
             found["pyproject.toml"] = names
     package = root / "package.json"

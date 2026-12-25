@@ -335,3 +335,16 @@ def test_discover_reports_dependency_files_it_cannot_read(make_repo):
     found = discover(root)
     assert sorted(found.unsupported) == ["java/pom.xml", "lib/Gemfile", "web/yarn.lock"]
     assert ("RubyGems", "rack", "3.0.8") in found.deps.packages
+
+
+def test_discover_lists_a_malformed_manifest_as_unreadable(make_repo):
+    root = make_repo(
+        {
+            "package.json": json.dumps(["not", "an", "object"]),
+            "requirements.txt": "httpx==0.28.1\n",
+        }
+    )
+    found = discover(root)
+    assert ("PyPI", "httpx", "0.28.1") in found.deps.packages
+    assert "requirements.txt" in found.manifests
+    assert "package.json" in found.unsupported

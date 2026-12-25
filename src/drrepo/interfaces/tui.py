@@ -2123,7 +2123,8 @@ class DrRepoApp(App[None]):
         p = self.palette
         lines = [Text("Commands", f"bold {p['primary']}")]
         for spec in td.COMMANDS.values():
-            line = Text(f"  {spec.usage:<40}", p["foreground"])
+            # A long usage keeps a gap before its help instead of running into it.
+            line = Text(f"  {spec.usage:<40}  ", p["foreground"])
             line.append(spec.help, p["foreground-muted"])
             lines.append(line)
         lines += [Text(""), Text("Keys", f"bold {p['primary']}")]

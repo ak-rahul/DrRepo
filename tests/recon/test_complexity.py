@@ -74,6 +74,7 @@ def test_collect_measures_product_code_only(make_repo):
     assert [f["name"] for f in data["complex_functions"]] == ["tangled"]
     assert data["complex_functions"][0]["file"] == "src/pkg/core.py"
     assert data["complex_count"] == 1 and data["long_count"] == 0
+    assert data["very_complex_count"] == 0 and data["thresholds"]["very_ccn"] == 30
     duplication = data["duplication"]
     assert duplication["duplicated_lines"] == 22  # the shared body and return, in both files
     assert {b["file"] for b in duplication["blocks"]} == {"src/pkg/one.py", "src/pkg/two.py"}

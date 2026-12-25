@@ -81,7 +81,9 @@ def to_markdown(report: dict[str, Any]) -> str:
             else []
         ),
         f"**Generated:** {report.get('generated_at', '')} by DrRepo {report.get('drrepo_version', '')}  ",
-        "**Issues:** " + ", ".join(f"{n} {sev}" for sev, n in counts.items()) if counts else "",
+        ("**Issues:** " + ", ".join(f"{n} {sev}" for sev, n in counts.items()) + "  ")
+        if counts
+        else "",
         *_history_lines(report.get("score_history")),
         *_llm_notice_lines(report),
         "",
@@ -220,7 +222,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         for entry in suppressed:
             issue, s = entry["issue"], entry["suppression"]
             lines.append(
-                f"| {_inert(issue['title'])} | {_location(issue) or '-'} | {_inert(s['reason'])} "
+                f"| {_inert(issue['title'])} | {_cell(_location(issue)) or '-'} | {_inert(s['reason'])} "
                 f"| {s['origin']} | {s.get('expires') or '-'} |"
             )
     return "\n".join(lines) + "\n"
@@ -327,7 +329,7 @@ def diff_to_markdown(diff: dict[str, Any], max_issues: int = 10) -> str:
         return f"{sha} ({score})"
 
     delta = diff.get("overall_delta")
-    verdict = "no change" if not delta else f"{delta:+.1f}"
+    verdict = "score n/a" if delta is None else "no change" if not delta else f"{delta:+.1f}"
     lines = [
         f"### DrRepo diff: {name}: {verdict}",
         "",

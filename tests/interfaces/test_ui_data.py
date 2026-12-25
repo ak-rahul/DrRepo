@@ -33,6 +33,15 @@ def test_matches_searches_title_file_category_source_and_rule():
     assert len(titles("  ")) == len(ISSUES)
 
 
+def test_matches_searches_every_location_of_a_grouped_issue():
+    grouped = {
+        "title": "Weak hash",
+        "file": "a.py",
+        "locations": [{"file": "a.py", "line": 1}, {"file": "pkg/later.py", "line": 9}],
+    }
+    assert ui.matches(grouped, "later.py")
+
+
 REPORT = {
     "dependencies": [
         {

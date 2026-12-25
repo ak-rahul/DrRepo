@@ -197,3 +197,9 @@ def test_unc_and_drive_link_targets_are_never_resolved(tmp_path, monkeypatch):
     broken = collect_doc_checks(str(tmp_path)).data["broken_links"]
     assert {b["reason"] for b in broken} == {"points outside the repository"} and len(broken) == 2
     assert not [t for t in touched if "attacker" in t or "Windows" in t]
+
+
+def test_a_pyproject_of_the_wrong_shape_is_not_a_crash(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('project = "x"\ntool = 1\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    assert collect_doc_checks(str(tmp_path)).status.value == "ok"

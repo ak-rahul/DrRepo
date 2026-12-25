@@ -242,7 +242,7 @@ _CI_PATHS = (
     "Jenkinsfile",
     "bitbucket-pipelines.yml",
     ".drone.yml",
-    "buildkite",
+    ".buildkite/",
 )
 _LOCKFILES = {
     "uv.lock",
@@ -266,6 +266,17 @@ _CHANGELOG_NAMES = ("changelog", "changes", "history", "news", "release-notes", 
 _MAX_LISTED = 20
 
 
+def as_table(value: Any) -> dict[str, Any]:
+    """`value` if it is a table (dict), else empty: a malformed manifest is data, not a crash."""
+    return value if isinstance(value, dict) else {}
+
+
+def _names(value: Any) -> list[str]:
+    """The string keys of a table, or the strings of a list, sorted (else none)."""
+    items = value if isinstance(value, dict | list) else []
+    return sorted(str(item) for item in items if isinstance(item, str))
+
+
 def _load_toml(path: Path) -> dict[str, Any]:
     try:
         data = tomllib.loads(read_text_file(path) or "")
@@ -286,9 +297,9 @@ def build_config(root: Path) -> dict[str, Any]:
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         data = _load_toml(pyproject)
-        project = data.get("project") or {}
-        poetry = (data.get("tool") or {}).get("poetry") or {}
-        scripts = {**(poetry.get("scripts") or {}), **(project.get("scripts") or {})}
+        project = as_table(data.get("project"))
+        poetry = as_table(as_table(data.get("tool")).get("poetry"))
+        scripts = {*_names(poetry.get("scripts")), *_names(project.get("scripts"))}
         config["python"] = {
             "name": project.get("name") or poetry.get("name"),
             "requires_python": project.get("requires-python"),
@@ -302,25 +313,27 @@ def build_config(root: Path) -> dict[str, Any]:
             pkg = {}
         if isinstance(pkg, dict):
             bin_field = pkg.get("bin")
+            name = pkg.get("name") if isinstance(pkg.get("name"), str) else None
             bins = (
-                sorted(bin_field)
+                _names(bin_field)
                 if isinstance(bin_field, dict)
-                else ([pkg.get("name")] if isinstance(bin_field, str) else [])
+                else ([name] if isinstance(bin_field, str) and name else [])
             )
             config["node"] = {
-                "name": pkg.get("name"),
+                "name": name,
                 "bin": bins[:_MAX_LISTED],
-                "scripts": sorted(pkg.get("scripts") or {})[:_MAX_LISTED],
+                "scripts": _names(as_table(pkg.get("scripts")))[:_MAX_LISTED],
                 "engines": pkg.get("engines") if isinstance(pkg.get("engines"), dict) else None,
             }
     cargo = root / "Cargo.toml"
     if cargo.is_file():
         data = _load_toml(cargo)
+        cargo_bins = data.get("bin")
         config["rust"] = {
-            "name": (data.get("package") or {}).get("name"),
-            "bins": [b.get("name") for b in data.get("bin", []) if isinstance(b, dict)][
-                :_MAX_LISTED
-            ],
+            "name": as_table(data.get("package")).get("name"),
+            "bins": [b.get("name") for b in cargo_bins if isinstance(b, dict)][:_MAX_LISTED]
+            if isinstance(cargo_bins, list)
+            else [],
         }
     go_mod = root / "go.mod"
     if go_mod.is_file():
@@ -410,8 +423,15 @@ def collect_repo_layout(clone_path: str) -> CollectorResult:
                 fs["has_security_policy"] = True
             if lower.startswith("code_of_conduct"):
                 fs["has_code_of_conduct"] = True
-        if len(parts) == 1 and lower in _README_NAMES and readme_path is None:
-            readme_path = rel
+        if (
+            len(parts) == 1
+            and lower in _README_NAMES
+            and (
+                readme_path is None
+                or _README_NAMES.index(lower) < _README_NAMES.index(readme_path.lower())
+            )
+        ):
+            readme_path = rel  # README.md before README.rst, .txt, then a bare README
         if name in _LOCKFILES:
             fs["has_lockfile"] = True
         if name in _TYPE_CONFIGS:

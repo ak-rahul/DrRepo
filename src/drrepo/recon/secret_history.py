@@ -25,6 +25,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+from drrepo import cancellation
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
@@ -120,6 +121,7 @@ def _stream(process: subprocess.Popen[str], cap: int, commits: list[str]) -> Ite
         if read > cap:
             raise OverflowError
         if line.startswith(_COMMIT_MARK):
+            cancellation.check()  # a cancelled run stops here (the finally kills git)
             commits.append(line[1:41])
         yield line
 

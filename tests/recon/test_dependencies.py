@@ -87,6 +87,19 @@ def test_build_vulnerabilities_details_and_dev_flag():
     assert vuln["dev"] is True
 
 
+def test_cached_vuln_records_do_not_spend_the_detail_budget(monkeypatch):
+    from drrepo.recon import dependencies
+
+    monkeypatch.setattr(dependencies, "MAX_VULN_DETAIL_LOOKUPS", 1)
+    cache = DependencyLookupCache()
+    cache.set_vuln("GHSA-aaaa", VULN_RECORD)
+    client = mock_http({"GET /v1/vulns/GHSA-bbbb": {**VULN_RECORD, "id": "GHSA-bbbb"}})
+    vulns = build_vulnerabilities(
+        client, {("PyPI", "requests", "2.0.0"): ["GHSA-aaaa", "GHSA-bbbb"]}, cache
+    )
+    assert [v["severity"] for v in vulns] == ["medium", "medium"]
+
+
 def test_build_vulnerabilities_survives_detail_failure():
     client = mock_http({"GET /v1/vulns/": httpx.Response(500)})
     [vuln] = build_vulnerabilities(client, {("npm", "x", "1.0.0"): ["GHSA-x"]})
@@ -314,6 +327,7 @@ class TestCache:
             "vuln_entries": 1,
             "version_entries": 0,
             "package_entries": 0,
+            "archived_entries": 0,
         }
 
     def test_a_saved_cache_is_read_back_by_a_new_one(self, tmp_path):

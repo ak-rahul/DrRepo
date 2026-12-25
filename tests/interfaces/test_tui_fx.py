@@ -47,3 +47,8 @@ def test_beat_and_progress():
     assert fx.progress(0) == 0
     values = [fx.progress(n) for n in range(100)]
     assert values == sorted(values) and values[-1] < 1  # never claims done
+
+
+def test_a_monitor_with_no_rows_draws_nothing():
+    assert fx.braille([0.5, 0.5], 0) == []
+    assert fx.sweep(10, 0, frame=3).rows == []

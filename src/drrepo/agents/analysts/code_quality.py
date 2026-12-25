@@ -18,6 +18,7 @@ from drrepo.agents.analysts.base import (
     sort_issues,
 )
 from drrepo.models import Category, Issue, Location, Severity
+from drrepo.recon.complexity import VERY_HIGH_CCN
 
 # Real bugs (undefined names, syntax errors, broken comparisons) vs. likely bugs
 # (bugbear) vs. hygiene (unused imports/variables, style).
@@ -27,9 +28,6 @@ _MEDIUM_PREFIXES = rules.load().ruff_medium_prefixes
 # Penalty per 1k lines of Python that maps to ~37/100.
 _PENALTY_PER_KLOC_SCALE = 30.0
 _ABSOLUTE_SCALE = 80.0
-# Complexity bands: above the collector's threshold (15) is hard to test,
-# above this one is hard to change safely.
-VERY_HIGH_CCN = 30
 DUPLICATION_LOW = 0.05
 DUPLICATION_MEDIUM = 0.15
 MIN_DUPLICATED_LINES = 50
@@ -63,27 +61,30 @@ def complexity_issues(data: dict[str, Any]) -> list[Issue]:
     ccn_floor = int(thresholds.get("ccn", 15))
     nloc_floor = int(thresholds.get("nloc", 100))
     complex_functions: list[dict[str, Any]] = data.get("complex_functions") or []
+    very_floor = int(thresholds.get("very_ccn", VERY_HIGH_CCN))
     total_complex = int(data.get("complex_count", len(complex_functions)))
-    very = [f for f in complex_functions if f["ccn"] > VERY_HIGH_CCN]
-    # Samples are the worst 30, so a count beyond them can only be in the lower band.
-    high = [f for f in complex_functions if f["ccn"] <= VERY_HIGH_CCN]
-    high_count = total_complex - len(very)
+    very = [f for f in complex_functions if f["ccn"] > very_floor]
+    high = [f for f in complex_functions if f["ccn"] <= very_floor]
+    # The samples are only the worst 30: the collector counts the band itself.
+    very_count = int(data.get("very_complex_count", len(very)))
+    high_count = total_complex - very_count
 
     issues = []
     for functions, count, severity, rule, floor in (
-        (very, len(very), Severity.MEDIUM, "very-high-complexity", VERY_HIGH_CCN),
+        (very, very_count, Severity.MEDIUM, "very-high-complexity", very_floor),
         (high, high_count, Severity.LOW, "high-complexity", ccn_floor),
     ):
         if count <= 0:
             continue
+        worst = f" Worst: {_function_list(functions, 'ccn')}." if functions else ""
         issues.append(
             Issue(
                 severity=severity,
                 category=Category.CODE_QUALITY,
                 title=f"{count} function{'s' if count != 1 else ''} above cyclomatic complexity {floor}",
                 description=(
-                    f"Functions with many independent paths are hard to test and to change "
-                    f"safely. Worst: {_function_list(functions, 'ccn')}."
+                    "Functions with many independent paths are hard to test and to change "
+                    f"safely.{worst}"
                 ),
                 recommendation="Split these functions into smaller ones, starting with the most complex.",
                 source="lizard",

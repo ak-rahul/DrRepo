@@ -4,6 +4,16 @@ from drrepo.report import history as history
 from drrepo.report.store import JsonFileStore, attach_history
 
 
+def test_repo_key_folds_hosted_case_but_keeps_local_path_case():
+    assert history.normalize_repo_key("https://github.com/Octo/Demo.git/") == (
+        "https://github.com/octo/demo"
+    )
+    assert history.normalize_repo_key("file:///src/App") == "file:///src/App"
+    assert history.normalize_repo_key("file:///src/App") != history.normalize_repo_key(
+        "file:///src/app"
+    )
+
+
 class TestHistory:
     def test_attach_and_record(self, tmp_path, report_dict):
         path = tmp_path / "history.json"

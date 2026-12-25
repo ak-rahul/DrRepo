@@ -72,6 +72,9 @@ def test_gradient_endpoints_and_theme_cycle():
         ("/open Logs", "open", {"folder": "logs"}),
         ("/open data", "open", {"folder": "data"}),
         ("/theme amber", "theme", {"theme": "amber"}),
+        ("/theme Amber", "theme", {"theme": "amber"}),
+        ("/export HTML,Md", "export", {"formats": ("html", "md")}),
+        ("/export summary", "export", {"formats": ("summary",)}),
         ("/theme", "theme", {"theme": None}),
         ("/q", "quit", {}),
         ("/", "help", {}),
@@ -200,6 +203,17 @@ def test_issue_detail():
     assert detail["Rule"] == "bandit/B1"
     assert detail["Also at"] == "b.py"
     assert "What" not in detail  # empty fields are left out
+
+
+def test_issue_detail_says_how_many_more_locations_there_are():
+    locations = [{"file": f"f{i}.py", "line": i} for i in range(1, 10)]
+    detail = dict(td.issue_detail({"file": "f1.py", "line": 1, "locations": locations}))
+    assert detail["Also at"].endswith("f6.py:6, and 3 more")
+
+
+def test_ref_without_a_value_says_so():
+    command = td.parse_command("/audit psf/requests --ref")
+    assert command.name == "error" and "--ref needs a value" in command.error
 
 
 def test_history_rows_and_sparkline():

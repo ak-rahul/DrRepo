@@ -1,7 +1,7 @@
 """Dependency vulnerability + license audit via OSV.dev and deps.dev.
 
 Reads manifests/lockfiles already in the clone (see `manifests.py`), never
-installs anything. Three lookups, each bounded and cached:
+installs anything. Five lookups, each bounded and cached:
 1. OSV `querybatch` -> vulnerability ids per exact package version;
 2. OSV `vulns/{id}` -> summary, severity, fixed versions (capped);
 3. deps.dev version -> declared license and upstream deprecation (no batch
@@ -306,6 +306,7 @@ class DependencyLookupCache:
                 "vuln_entries": len(self._vuln),
                 "version_entries": len(self._version),
                 "package_entries": len(self._package),
+                "archived_entries": len(self._archived),
             }
 
 
@@ -401,8 +402,9 @@ def build_vulnerabilities(
     detail_budget = MAX_VULN_DETAIL_LOOKUPS
     for (ecosystem, name, version), ids in ids_by_package.items():
         for vuln_id in ids:
-            record = None
-            if detail_budget > 0:
+            # A cached record is free: only network lookups spend the budget.
+            record = cache.get_vuln(vuln_id) if cache else None
+            if record is None and detail_budget > 0:
                 record = fetch_vuln_record(client, vuln_id, cache)
                 detail_budget -= 1
             vulns.append(

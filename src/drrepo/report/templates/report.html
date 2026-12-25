@@ -168,7 +168,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
       <div class="text"><strong>Fix:</strong> {{ issue.recommendation }}</div>
       {% if issue.locations|length > 1 %}
       <div class="meta">Also at:
-        {% for loc in issue.locations[1:10] %}{% set link = permalink(loc.file, loc.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{% else %}<span class="mono">{% endif %}{{ loc.file }}{% if loc.line %}:{{ loc.line }}{% endif %}{% if link %}</a>{% else %}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+        {% for loc in issue.locations[1:10] %}{% set link = permalink(loc.file, loc.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{% else %}<span class="mono">{% endif %}{{ loc.file }}{% if loc.line %}:{{ loc.line }}{% endif %}{% if link %}</a>{% else %}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}{% set more = [issue.occurrences or 1, issue.locations|length]|max - [issue.locations|length, 10]|min %}{% if more > 0 %}, and {{ more }} more{% endif %}
       </div>
       {% endif %}
     </div>

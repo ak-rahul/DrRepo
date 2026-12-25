@@ -1,3 +1,4 @@
+import json
 import re
 from pathlib import Path
 
@@ -106,3 +107,24 @@ def test_repo_relative_matches_relative_posix(tmp_path):
     (tmp_path / "pkg" / "a.py").write_text("x = 1\n")
     for path in iter_repo_files(tmp_path):
         assert repo_relative(path, tmp_path) == relative_posix(path, tmp_path) == "pkg/a.py"
+
+
+def test_layout_survives_manifests_of_the_wrong_shape(make_repo):
+    root = make_repo(
+        {
+            "pyproject.toml": 'project = "x"\ntool = 1\n',
+            "package.json": json.dumps({"name": 3, "bin": ["x"], "scripts": "build"}),
+            "Cargo.toml": 'package = "x"\nbin = "y"\n',
+        }
+    )
+    assert collect_repo_layout(str(root)).status.value == "ok"
+
+
+def test_layout_prefers_readme_md_over_a_bare_readme(make_repo):
+    root = make_repo({"README": "plain\n", "README.md": "# Title\n", "README.txt": "text\n"})
+    assert collect_repo_layout(str(root)).data["readme_path"] == "README.md"
+
+
+def test_layout_detects_buildkite_ci(make_repo):
+    root = make_repo({".buildkite/pipeline.yml": "steps: []\n"})
+    assert collect_repo_layout(str(root)).data["file_structure"]["has_ci"]

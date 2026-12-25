@@ -165,7 +165,8 @@ def new_client() -> httpx.Client:
 
 
 def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, Any]:
-    """Run every check; `status` is "healthy" only if all components are up."""
+    """Run every check; `status` is "healthy" only if all components are up, and
+    "unhealthy" only if one is down (a missing key is "degraded")."""
     own_client = client is None
     http = client or new_client()
     fallback_config = config.fallback_config()
@@ -181,8 +182,8 @@ def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, A
 
     if all(c.status == "up" for c in components):
         overall = "healthy"
-    elif all(c.healthy for c in components):
-        overall = "degraded"
+    elif all(c.healthy or c.status == "not_configured" for c in components):
+        overall = "degraded"  # no key: runs still work, deterministic only
     else:
         overall = "unhealthy"
     if fallback is not None:

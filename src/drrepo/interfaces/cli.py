@@ -46,7 +46,7 @@ from drrepo.log import configure_logging, logger, register_secrets
 from drrepo.report.exporters import FORMATS
 from drrepo.report.suppressions import SuppressionError
 from drrepo.report.synthesis import count_suffix, llm_notice
-from drrepo.untrusted import one_line
+from drrepo.untrusted import one_line, sanitize
 from drrepo.version import __version__
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FAIL_UNDER = 0, 1, 2, 3
@@ -460,6 +460,13 @@ def cmd_health(args: argparse.Namespace) -> int:
     return EXIT_OK if status["status"] != "unhealthy" else EXIT_ERROR
 
 
+# Providers whose LangChain package is an optional extra: (module, extra name).
+_PROVIDER_EXTRAS = {
+    "anthropic": ("langchain_anthropic", "anthropic"),
+    "ollama": ("langchain_ollama", "ollama"),
+}
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     ok = True
 
@@ -516,6 +523,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         if config.openai_base_url and config.model_provider == "openai":
             line(True, "OpenAI-compatible endpoint", config.openai_base_url)
+        if extra := _PROVIDER_EXTRAS.get(config.model_provider):
+            module, name = extra
+            try:
+                importlib.import_module(module)
+                line(True, f"import {module}")
+            except ImportError:
+                line(False, f"import {module}", f"uv sync --extra {name} (the {name} provider)")
         _doctor_token_budget(line, config)
     except ConfigurationError as e:
         line(False, "configuration", str(e))
@@ -1254,14 +1268,18 @@ def cmd_label(args: argparse.Namespace) -> int:
     done = 0
     for number, task in enumerate(tasks, 1):
         issue = task.issue
-        print(f"[{number}/{len(tasks)}] {task.case}: [{issue.get('severity')}] {issue['title']}")
+        # Report text is untrusted: one_line strips terminal escapes and control characters.
+        print(
+            f"[{number}/{len(tasks)}] {one_line(task.case)}: "
+            f"[{one_line(issue.get('severity'))}] {one_line(issue['title'])}"
+        )
         if link := permalink(task.report, issue):
             print(f"  {link}")
-        print(f"  {issue.get('description', '')}")
+        print(f"  {one_line(issue.get('description', ''), 2000)}")
         for step in evidence_steps(issue, task.report)[:2]:
             print(f"  -- {step['tool']} {json.dumps(step['tool_input'])[:120]}")
             for line in str(step["observation"]).splitlines()[:12]:
-                print(f"     {line}")
+                print(f"     {sanitize(line, 300)}")  # keeps the code's indentation
         while True:
             try:
                 answer = input("  verdict [t/f/s/q]: ").strip().lower()
@@ -1281,6 +1299,21 @@ def cmd_label(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------- parser ---
+
+
+def _count(minimum: int) -> Callable[[str], int]:
+    """An argparse type: a whole number of at least `minimum`."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"must be {minimum} or more, not {value}")
+        return value
+
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1345,7 +1378,7 @@ def build_parser() -> argparse.ArgumentParser:
             " folder: `drrepo open`)",
         )
         p.add_argument("--json", action="store_true", help="print the full JSON report to stdout")
-        p.add_argument("--top", type=int, default=10, help="issues to list in the summary")
+        p.add_argument("--top", type=_count(0), default=10, help="issues to list in the summary")
         p.add_argument(
             "--fail-under", type=float, help="exit 3 if the overall score is below this (for CI)"
         )
@@ -1362,7 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument(
             "--scan-history",
-            type=int,
+            type=_count(0),
             metavar="N",
             help="also scan the lines the last N commits added for secrets (clones N+1 commits)",
         )
@@ -1420,10 +1453,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("-o", "--output-dir", help="where to write files (default: the reports folder)")
     p.add_argument("--json", action="store_true", help="print the diff JSON to stdout")
-    p.add_argument("--top", type=int, default=10, help="issues to list per section")
+    p.add_argument("--top", type=_count(0), default=10, help="issues to list per section")
     p.add_argument(
         "--fail-on-new",
-        choices=("critical", "high", "medium", "low"),
+        choices=SEVERITY_LEVELS,
         help="exit 3 if a new or worsened issue is at this severity or above",
     )
     p.add_argument(
@@ -1467,8 +1500,10 @@ def build_parser() -> argparse.ArgumentParser:
         "org", parents=[common], help="audit an organization's public repositories (leaderboard)"
     )
     p.add_argument("owner", help="GitHub organization or user")
-    p.add_argument("--limit", type=int, default=20, help="repositories to audit, newest push first")
-    p.add_argument("--workers", type=int, default=2, help="analyses at once")
+    p.add_argument(
+        "--limit", type=_count(1), default=20, help="repositories to audit, newest push first"
+    )
+    p.add_argument("--workers", type=_count(1), default=2, help="analyses at once")
     p.add_argument("--deep", action="store_true", help="allow LLM investigations (costs tokens)")
     p.add_argument("--include-forks", action="store_true")
     p.add_argument("--include-archived", action="store_true")
@@ -1503,7 +1538,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     w.add_argument("--llm", action="store_true", help="LLM summaries too (default: deterministic)")
     w.add_argument("--deep", action="store_true", help="allow LLM investigations (implies --llm)")
-    w.add_argument("--workers", type=int, default=2, help="analyses at once")
+    w.add_argument("--workers", type=_count(1), default=2, help="analyses at once")
     w.add_argument("--json", action="store_true", help="print the rows as JSON")
     w.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     p.set_defaults(func=cmd_watch)
@@ -1519,7 +1554,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", default=".drrepo.toml", help="file to write")
     p.add_argument(
         "--expires-days",
-        type=int,
+        type=_count(0),
         default=90,
         help="expire each suppression after N days (0 = never; default 90)",
     )
@@ -1561,7 +1596,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "repo", help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder"
     )
-    p.add_argument("--limit", type=int, default=20, help="newest runs to show")
+    p.add_argument("--limit", type=_count(1), default=20, help="newest runs to show")
     p.add_argument("--json", action="store_true", help="print the run records as JSON")
     p.set_defaults(func=cmd_history)
 

@@ -23,6 +23,8 @@ def test_missing_key_and_unknown_model_are_degraded_not_down():
     client = mock_http({**GOOD, "GET api.groq.com/openai/v1/models": {"data": [{"id": "other"}]}})
     assert check_llm(Config(groq_api_key="k"), client).status == "degraded"
     assert check_llm(Config(groq_api_key=""), client).status == "not_configured"
+    # Runs still work without a key (deterministic only), so the setup is degraded.
+    assert check_all(Config(groq_api_key=""), client=mock_http(GOOD))["status"] == "degraded"
 
 
 def test_rejected_key_is_down_and_unhealthy():

@@ -29,7 +29,9 @@ from drrepo.recon.scanners import find_executable
 
 TOOLS = ("git", "ruff", "bandit", "semgrep", "zizmor", "hadolint")
 _VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)*")
-INSTRUCTION_FILES = ("planner", "shared", *(c.value for c in Category))
+# Every instructions file a run can send: the planner, shared rules, each category,
+# and the critic and fixer (agents/prompts.py).
+INSTRUCTION_FILES = ("planner", "shared", *(c.value for c in Category), "critic", "fixer")
 
 
 def tool_version(tool: str, config: Config | None = None) -> str | None:

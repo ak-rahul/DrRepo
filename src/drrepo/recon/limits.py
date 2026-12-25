@@ -346,6 +346,14 @@ def run_capped(
                 if timed_out:
                     raise subprocess.TimeoutExpired(argv, timeout) from None
                 raise OverLimit(f"{argv[0]} stopped: over its limit") from None
+            except BaseException:
+                # Ctrl+C or another interrupt: Popen's own exit leaves the child
+                # running (it leads its own group, so it got no signal), and it
+                # must not outlive the run.
+                kill_tree(process)
+                if cleanup is not None:
+                    cleanup()
+                raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 

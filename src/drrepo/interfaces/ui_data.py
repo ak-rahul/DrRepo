@@ -30,13 +30,20 @@ def location(issue: dict[str, Any]) -> str:
 
 
 def matches(issue: dict[str, Any], query: str) -> bool:
-    """True if `query` (case-insensitive) is in the issue's title, file, category,
-    source or rule; an empty query matches everything."""
+    """True if `query` (case-insensitive) is in the issue's title, category, source,
+    rule or any of its files (a grouped issue has several); an empty query matches
+    everything."""
     needle = query.strip().lower()
     if not needle:
         return True
+    files = [
+        str(loc.get("file") or "") for loc in issue.get("locations") or [] if isinstance(loc, dict)
+    ]
     haystack = " ".join(
-        str(issue.get(k) or "") for k in ("title", "file", "category", "source", "rule_id")
+        [
+            *(str(issue.get(k) or "") for k in ("title", "file", "category", "source", "rule_id")),
+            *files,
+        ]
     )
     return needle in haystack.lower()
 

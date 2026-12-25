@@ -144,11 +144,11 @@ def configure_logging(
     """Attach a stderr console handler (and optionally a file handler) to the DrRepo logger.
 
     `level` applies to the file; `console_level` (default: same as `level`) lets
-    the CLI keep the terminal quiet while still logging everything to disk.
-    Safe to call repeatedly: handlers are
-    replaced, never duplicated. Console output goes to stderr, which keeps
-    stdout clean for `--json` output. `console=False` attaches no console handler,
-    for the terminal UI, where stray stderr lines would tear the screen.
+    the CLI keep the terminal quiet while still logging everything to disk. Safe
+    to call repeatedly: handlers are replaced, never duplicated. Console output
+    goes to stderr, which keeps stdout clean for `--json` output. `console=False`
+    attaches no console handler, for the terminal UI, where stray stderr lines
+    would tear the screen.
     """
     numeric_level = _level(level)
     numeric_console = _level(console_level, numeric_level) if console_level else numeric_level

@@ -30,10 +30,13 @@ import json
 import re
 import tomllib
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from drrepo.log import logger
 from drrepo.recon.files import is_test_path, iter_repo_files, read_text_file
 from drrepo.recon.secrets import is_fixture_path
 
@@ -457,11 +460,11 @@ def parse_package_lock_json(text: str) -> ParsedDeps:
             ):
                 continue
             name = meta.get("name") or path.rsplit("node_modules/", 1)[-1]
-            deps.add(("npm", name, meta["version"]), dev=bool(meta.get("dev")))
+            deps.add(("npm", str(name), str(meta["version"])), dev=bool(meta.get("dev")))
     else:  # lockfileVersion 1
         for name, meta in (data.get("dependencies") or {}).items():
             if isinstance(meta, dict) and meta.get("version"):
-                deps.add(("npm", name, meta["version"]), dev=bool(meta.get("dev")))
+                deps.add(("npm", name, str(meta["version"])), dev=bool(meta.get("dev")))
     return deps
 
 
@@ -560,9 +563,18 @@ def discover(root: Path) -> Discovery:
     combined = ParsedDeps()
     runtime_seen: set[Package] = set()
     used: list[str] = []
+    unreadable: list[Path] = []
 
-    def take(path: Path, parsed: ParsedDeps) -> None:
+    def take(path: Path, parse: Callable[[], ParsedDeps]) -> None:
         nonlocal runtime_seen
+        try:
+            parsed = parse()
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            # Valid JSON/TOML of the wrong shape (`"dependencies": 5`): this file is
+            # skipped as unreadable, the rest of the audit goes on.
+            logger.info(f"Dependency file {path.name} not parsed ({type(e).__name__}: {e})")
+            unreadable.append(path)
+            return
         runtime_seen |= set(parsed.packages) - parsed.dev
         combined.extend(parsed)
         used.append(path.relative_to(root).as_posix())
@@ -577,16 +589,14 @@ def discover(root: Path) -> Discovery:
                 or (filename == "Cargo.toml" and covered_by_cargo_lock(directory))
             ):
                 continue
-            if filename == "Cargo.lock":
-                text = read_text_file(path)
-                if text is not None:
-                    take(path, parse_cargo_lock(text, _cargo_roots(by_dir, directory)))
-                continue
             text = read_text_file(path)
             if text is None:
                 continue
+            if filename == "Cargo.lock":
+                take(path, partial(parse_cargo_lock, text, _cargo_roots(by_dir, directory)))
+                continue
             parser = LOCKFILE_PARSERS.get(filename) or MANIFEST_PARSERS[filename]
-            take(path, parser(text))
+            take(path, partial(parser, text))
 
     unique = list(dict.fromkeys(combined.packages))
     pinned_names = {name for _, name, _ in unique}
@@ -594,7 +604,7 @@ def discover(root: Path) -> Discovery:
         path.relative_to(root).as_posix()
         for path in unsupported
         if not ((lock := _UNSUPPORTED.get(path.name)) and (path.parent / lock).is_file())
-    ]
+    ] + [path.relative_to(root).as_posix() for path in unreadable]
     return Discovery(
         deps=ParsedDeps(
             packages=unique,

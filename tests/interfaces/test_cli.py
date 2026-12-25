@@ -575,6 +575,22 @@ def test_provider_and_model_flags_apply_to_this_command_only(monkeypatch, tmp_pa
         cli.build_parser().parse_args(["audit", "o/r", "--provider", "mistral"])
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["history", "o/r", "--limit", "0"],  # runs[-0:] would be every run
+        ["audit", "o/r", "--top", "-1"],
+        ["org", "octo", "--workers", "0"],
+        ["baseline", "o/r", "--expires-days", "-5"],
+        ["audit", "o/r", "--scan-history", "x"],
+    ],
+)
+def test_counts_out_of_range_are_usage_errors(argv):
+    with pytest.raises(SystemExit) as raised:
+        cli.build_parser().parse_args(argv)
+    assert raised.value.code == 2
+
+
 def test_tui_sources_name_the_env_file_not_the_environment(monkeypatch, tmp_path):
     """One read: a second `from_env` would see the loaded files as real env vars."""
     import argparse

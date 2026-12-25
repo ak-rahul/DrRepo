@@ -230,6 +230,13 @@ class TestCodeQuality:
         assert "also at src/b.go:5" in duplication.description
         # Small or rare duplication is not worth an issue.
         assert complexity_issues(self._metrics(ratio=0.2, duplicated=20)) == []
+
+    def test_complexity_counts_every_very_complex_function_not_only_the_samples(self):
+        metrics = self._metrics(ccns=(45, 31, 20))
+        metrics["complex_count"], metrics["very_complex_count"] = 100, 60
+        issues = {i.rule_id: i for i in complexity_issues(metrics)}
+        assert issues["very-high-complexity"].occurrences == 60
+        assert issues["high-complexity"].occurrences == 40
         assert complexity_issues(self._metrics(ratio=0.01, duplicated=900)) == []
 
     def test_renamed_copies_are_a_low_issue_when_common_enough(self):

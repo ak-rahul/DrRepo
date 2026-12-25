@@ -79,6 +79,18 @@ All notable changes to this project are documented here. The format follows [Kee
 - Text addressed to AI reviewers is `low` instead of `medium` when the phrase is quoted on its own (`"ignore previous instructions"`), as documentation and changelogs quote examples.
 
 ### Fixed
+- A manifest with valid syntax but the wrong shape (`project = "x"` in `pyproject.toml`, a JSON list as `package.json`) crashed the repository layout, documentation, claims and dependency collectors. Each now reads what it can; the dependency audit lists such a file as one it could not read.
+- The very-high-complexity issue counted only the 30 sampled complex functions, so a repository with hundreds of them reported at most 30. The collector now counts them all (`very_complex_count`).
+- A copy with renamed identifiers that began after lines an exact copy already covered could name itself as the place it was copied from.
+- Instruction hashes in the report's provenance now cover `critic.md` and `fixer.md`, so `drrepo eval` notices when either prompt changes.
+- Ctrl+C during a scanner run left the scanner's process tree running, and a cancelled run kept reading `git log` until the history scan finished.
+- The dependency audit spent its 40 advisory lookups on cached records too, so a repository with many cached advisories showed later ones without severity or fixed versions.
+- `drrepo health` reported UNHEALTHY and exited 1 when no LLM key was set, though a run without an LLM works; a missing key is now `degraded`. `drrepo doctor` checks that the optional package of an `anthropic` or `ollama` provider is installed.
+- `drrepo history --limit 0` showed every run, and negative `--top`, `--limit`, `--workers`, `--expires-days` or `--scan-history` values were accepted; they are now usage errors.
+- `drrepo label` printed finding titles, descriptions and tool output from the reports without stripping terminal escape sequences.
+- The terminal UI's `/find`, and the issue filter, now search every location of a grouped issue, not only its first. Issue details, the HTML report and Markdown say how many more locations there are. `/theme` and `/export` accept any case, `/export summary` is listed, `--ref` without a value says so, and the help no longer runs long commands into their descriptions.
+- Markdown reports: the issue counts and the trend no longer run together on one line, a `|` in a suppressed finding's file name no longer breaks the table, and a diff whose score is unknown reads "score n/a" instead of "no change".
+- A README chosen among several is now `README.md` before `.rst`, `.txt` and a bare `README`, and Buildkite CI is detected from `.buildkite/`.
 - A run cancelled at its very start (esc right after `/audit`) kept its hold on `LLM_DAILY_TOKEN_LIMIT` for the rest of the process, so later runs saw less daily budget, or none. The hold is now released however the run ends.
 - A `FALLBACK_PROVIDER` whose optional extra isn't installed (`anthropic`, `ollama`) made every command fail, `quick` and `--no-llm` included, with an error naming `MODEL_PROVIDER`. DrRepo now runs without the fallback, logs why, and says so in each run's progress.
 - A run that moved to the fallback provider could spend past what the fallback's own daily limit left: the run was capped at it only when the primary's daily limit was the reason for the switch, and parallel runs (`org`, `watch`) didn't share it. Each run now holds its share of the fallback's limit, and fallback calls past it are refused before any request.

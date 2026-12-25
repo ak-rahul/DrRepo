@@ -34,7 +34,13 @@ from typing import Any
 from urllib.parse import unquote
 
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix, repo_relative
+from drrepo.recon.files import (
+    as_table,
+    iter_repo_files,
+    read_text_file,
+    relative_posix,
+    repo_relative,
+)
 
 NAME = "doc_checks"
 MAX_MARKDOWN_FILES = 200
@@ -344,8 +350,9 @@ def _project_facts(root: Path) -> dict[str, Any]:
             data = tomllib.loads(read_text_file(pyproject) or "")
         except tomllib.TOMLDecodeError:
             data = {}
-        project = data.get("project") or {}
-        poetry = (data.get("tool") or {}).get("poetry") or {}
+        # A malformed table (`project = "x"`) is data, not a crash.
+        project = as_table(data.get("project"))
+        poetry = as_table(as_table(data.get("tool")).get("poetry"))
         for name in (project.get("name"), poetry.get("name")):
             if isinstance(name, str):
                 facts["names"].add(name.lower())

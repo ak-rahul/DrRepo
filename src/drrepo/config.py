@@ -365,8 +365,6 @@ class Config:
     # [tui]
     tui_theme: str = _default("tui_theme")
 
-    # [api]
-
     def __post_init__(self) -> None:
         """Reject values that would only fail later, deep inside a run.
 

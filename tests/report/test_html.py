@@ -72,3 +72,11 @@ def test_a_minimal_report_renders(report_dict):
     }
     html = to_html(minimal)
     assert "No issues." in html and 'href="https://github.com/octo/demo"' in html
+
+
+def test_a_grouped_issue_says_how_many_more_locations_it_has(report_dict):
+    report = copy.deepcopy(report_dict)
+    issue = report["issues"][0]
+    issue["locations"] = [{"file": f"src/m{i}.py", "line": i} for i in range(1, 16)]
+    issue["file"], issue["line"] = "src/m1.py", 1
+    assert "and 5 more" in to_html(report)

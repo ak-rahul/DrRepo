@@ -54,7 +54,8 @@ class BatchResult:
 
     @property
     def score(self) -> float | None:
-        return float(self.report["overall_score"]) if self.report else None
+        score = (self.report or {}).get("overall_score")  # None: no category assessed
+        return float(score) if score is not None else None
 
 
 def _pages(
@@ -82,6 +83,10 @@ def _pages(
                 f"GitHub API {response.status_code} listing {owner}'s repositories{hint}"
             )
         batch = response.json()
+        if not isinstance(batch, list):
+            raise RepositoryListError(
+                f"unexpected GitHub API answer listing {owner}'s repositories"
+            )
         repos += batch
         if len(batch) < _PAGE_SIZE:
             break
@@ -196,6 +201,11 @@ def _repo_link(name: str, url: str) -> str:
     return f"[{_cell(name)}]({url})" if GITHUB_REPO_URL.match(url) else _cell(name)
 
 
+def _failure(error: str | None) -> str:
+    """The score cell of a repository without a score."""
+    return f"failed: {_cell(error[:120])}" if error else "no category assessed"
+
+
 def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
     categories = sorted({c for row in rows for c in row["categories"]})
     header = ["#", "Repository", "Score", "Change", "Critical", "High"] + [
@@ -212,8 +222,8 @@ def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
     for rank, row in enumerate(rows, 1):
         if row["score"] is None:
             lines.append(
-                f"| {rank} | {_cell(row['repository'])} | failed: {_cell(str(row['error'])[:120])} |"
-                + " |" * (len(header) - 3)
+                f"| {rank} | {_cell(row['repository'])} "
+                f"| {_failure(row['error'])} |" + " |" * (len(header) - 3)
             )
             continue
         delta = f"{row['delta']:+.1f}" if isinstance(row["delta"], (int, float)) else ""

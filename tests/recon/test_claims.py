@@ -313,3 +313,15 @@ def test_mismatches_become_bounded_documentation_issues():
     assessment = DocumentationAnalyst().assess(recon)
     assert {"claim-license", "claim-maintained"} <= {i.rule_id for i in assessment.issues}
     assert assessment.score < 80.0
+
+
+def test_manifests_of_the_wrong_shape_are_not_a_crash(make_repo):
+    root = make_repo(
+        {
+            "README.md": "# Demo\n\nZero dependencies. Python 3.8+.\n",
+            "pyproject.toml": 'project = "x"\n[tool]\npoetry = "y"\n',
+            "Cargo.toml": 'package = "x"\n',
+            "LICENSE": MIT,
+        }
+    )
+    assert _claims(root)["mismatches"] == []

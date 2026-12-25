@@ -252,6 +252,7 @@ class CommandSpec:
     help: str
 
 
+EXPORT_FORMATS = ("html", "md", "json", "sarif", "cdx", "summary")
 COMMANDS = {
     "audit": CommandSpec("/audit <repo> [--ref R] [--shallow]", "full audit (LLM when configured)"),
     "quick": CommandSpec("/quick <repo> [--ref R]", "deterministic audit, no LLM calls"),
@@ -274,7 +275,7 @@ COMMANDS = {
         "/suppress <reason>", "mark the selected issue a false positive (90 days)"
     ),
     "export": CommandSpec(
-        "/export [html,md,json,sarif,cdx]", "write the open report (default html)"
+        "/export [" + ",".join(EXPORT_FORMATS) + "]", "write the open report (default html)"
     ),
     "open": CommandSpec(
         "/open [" + "|".join(FOLDERS) + "]",
@@ -318,7 +319,6 @@ ALIASES = {
     "key": "set-keys",
     "unkey": "unset-keys",
 }
-EXPORT_FORMATS = ("html", "md", "json", "sarif", "cdx", "summary")
 
 
 @dataclass(frozen=True)
@@ -382,7 +382,9 @@ def parse_command(text: str) -> Command:
             positional = []
             i = 0
             while i < len(rest):
-                if rest[i] == "--ref" and i + 1 < len(rest):
+                if rest[i] == "--ref":
+                    if i + 1 == len(rest):
+                        return Command("error", error=f"--ref needs a value. Usage: {usage}")
                     args["ref"] = rest[i + 1]
                     i += 2
                     continue
@@ -434,7 +436,7 @@ def parse_command(text: str) -> Command:
                 return Command("error", error=f"Say why it doesn't apply. Usage: {usage}")
             return Command(name, {"reason": reason})
         if name == "export":
-            formats = tuple(f for f in ",".join(rest).split(",") if f) or ("html",)
+            formats = tuple(f.lower() for f in ",".join(rest).split(",") if f) or ("html",)
             unknown = [f for f in formats if f not in EXPORT_FORMATS]
             if unknown:
                 return Command(
@@ -476,11 +478,12 @@ def parse_command(text: str) -> Command:
                 return Command("error", error=f"Usage: {usage}")
             return Command(name, {"reset": rest == ["reset"]})
         if name == "theme":
-            if rest and rest[0] not in THEMES:
+            theme = rest[0].lower() if rest else None
+            if theme is not None and theme not in THEMES:
                 return Command(
                     "error", error=f"Unknown theme {rest[0]}; choose from {', '.join(THEMES)}"
                 )
-            return Command(name, {"theme": rest[0] if rest else None})
+            return Command(name, {"theme": theme})
     except ValueError as e:
         return Command("error", error=str(e))
     if rest:
@@ -688,11 +691,14 @@ def clip(text: str, width: int) -> str:
 def issue_detail(issue: dict[str, Any]) -> list[tuple[str, str]]:
     """(heading, sanitized text) pairs describing one issue, empty fields left out."""
     rule = "/".join(one_line(issue.get(k) or "", 80) for k in ("source", "rule_id") if issue.get(k))
-    others = [
-        location(loc)
-        for loc in (issue.get("locations") or [])[1:6]
+    rest = [
+        loc
+        for loc in (issue.get("locations") or [])[1:]
         if isinstance(loc, dict) and loc.get("file")
     ]
+    others = [location(loc) for loc in rest[:5]]
+    if len(rest) > 5:
+        others.append(f"and {len(rest) - 5} more")
     pairs = [
         ("Where", location(issue)),
         ("Rule", rule),

@@ -23,8 +23,9 @@ and wall time are capped; a capped run says so in `truncated`.
 `data` schema (status OK):
     files_analyzed: int, functions: int, nloc: int, languages: {ext: files},
     average_ccn: float | None, truncated: bool,
-    thresholds: {ccn, nloc, window},
-    complex_count: int, complex_functions: [{file, line, name, ccn, nloc}]
+    thresholds: {ccn, very_ccn, nloc, window},
+    complex_count: int, very_complex_count: int (CCN above `very_ccn`),
+    complex_functions: [{file, line, name, ccn, nloc}]
         (CCN above the threshold, worst first, up to 30),
     long_count: int, long_functions: [{file, line, name, ccn, nloc}]
         (NLOC above the threshold, longest first, up to 30),
@@ -50,6 +51,8 @@ from drrepo.recon.files import iter_repo_files, read_text_file, repo_relative
 NAME = "complexity"
 
 CCN_THRESHOLD = 15
+# Above this a function is hard to change safely, not just hard to test.
+VERY_HIGH_CCN = 30
 NLOC_THRESHOLD = 100
 DUPLICATE_WINDOW = 8
 # A renamed-clone window needs this many tokens and this many different abstract
@@ -322,9 +325,13 @@ def _blocks(
     blocks: list[dict[str, Any]] = []
     for path in sorted(covered):
         lines = files[path]
-        # A run starts at a window start, so it always has a partner location.
         for first, last in _runs(sorted(covered[path])):
-            other_path, other_start = partner.get((path, first), (path, first))
+            # An exact run starts at a window start; a renamed one may start after
+            # lines an exact clone already counted, so take the run's first partner.
+            other_path, other_start = next(
+                (partner[(path, i)] for i in range(first, last + 1) if (path, i) in partner),
+                (path, first),
+            )
             blocks.append(
                 {
                     "file": path,
@@ -430,6 +437,7 @@ def collect_complexity(clone_path: str, config: Config) -> CollectorResult:
             "truncated": truncated,
             "thresholds": _thresholds(),
             "complex_count": len(complex_functions),
+            "very_complex_count": sum(1 for f in complex_functions if f["ccn"] > VERY_HIGH_CCN),
             "complex_functions": complex_functions[:MAX_SAMPLES],
             "long_count": len(long_functions),
             "long_functions": long_functions[:MAX_SAMPLES],
@@ -440,4 +448,9 @@ def collect_complexity(clone_path: str, config: Config) -> CollectorResult:
 
 
 def _thresholds() -> dict[str, int]:
-    return {"ccn": CCN_THRESHOLD, "nloc": NLOC_THRESHOLD, "window": DUPLICATE_WINDOW}
+    return {
+        "ccn": CCN_THRESHOLD,
+        "very_ccn": VERY_HIGH_CCN,
+        "nloc": NLOC_THRESHOLD,
+        "window": DUPLICATE_WINDOW,
+    }

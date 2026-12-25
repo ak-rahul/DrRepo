@@ -3,9 +3,9 @@
 `Canvas` is a grid of (character, Rich style) cells that the app turns into
 line-API strips (`runs` merges a row's neighbouring cells of one style); pixel
 scenes (`tui_px.py`) are drawn into it as half blocks. Here: the EKG sweep in
-braille and the progress curve. Every
-effect is a function of a frame number, so a frame can be rebuilt and tested
-without a terminal. Nothing here touches report data.
+braille and the progress curve. Every effect is a function of a frame number,
+so a frame can be rebuilt and tested without a terminal. Nothing here touches
+report data.
 """
 
 from __future__ import annotations
@@ -75,6 +75,8 @@ def braille(values: list[float | None], height: int) -> list[str]:
     """A line through `values` (0-1, one per sub-column, None = gap) drawn with
     braille dots: two sub-columns and four sub-rows per cell, `height` cells high."""
     width = (len(values) + 1) // 2
+    if height <= 0:  # a terminal too small for the monitor
+        return []
     sub_rows = height * 4
     bits = [[0] * width for _ in range(height)]
     previous: int | None = None
@@ -133,6 +135,3 @@ def is_beat(phase: float) -> bool:
 def progress(steps: int, scale: float = 12.0) -> float:
     """An honest indeterminate bar: it moves with every step but never claims done."""
     return 1.0 - math.exp(-max(0, steps) / scale)
-
-
-# ---------------------------------------------------------------- shine ---
