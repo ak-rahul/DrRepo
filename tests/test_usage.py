@@ -30,7 +30,14 @@ def test_an_unreadable_ledger_counts_nothing_and_is_replaced(tmp_path):
     assert ledger.used("groq") == 42
 
 
-def test_the_ledger_sits_next_to_the_store(tmp_path):
+def test_the_ledger_sits_next_to_the_store(tmp_path, monkeypatch):
+    from drrepo import paths
+
+    # Pinned, not taken from wherever pytest runs: a checkout with a .env is a
+    # project folder, CI's clean one is not.
+    monkeypatch.chdir(tmp_path)
+    assert ledger_path(Config()) == paths.user_data_dir() / "llm_usage.json"
+    (tmp_path / ".env").write_text("", encoding="utf-8")
     assert ledger_path(Config()).as_posix() == "reports/llm_usage.json"
     store = tmp_path / "db" / "drrepo.db"
     assert ledger_path(Config(store_path=str(store))) == store.parent / "llm_usage.json"
