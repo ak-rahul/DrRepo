@@ -688,15 +688,15 @@ def hero() -> Scene:
         250,
         5 * tui_px.BEAT,
         "DrRepo",
-        "The DrRepo logo in pixel letters beside a beating pixel heart, over an ECG "
-        "trace: a health check for code repositories.",
+        "The DrRepo wordmark, written in pixels with a broad pen, beside a beating "
+        "pixel heart, over an ECG trace: a health check for code repositories.",
     )
     px = 6.0
     heart, logo = tui_px.HEART_BIG, tui_px.logo_mask(2)
-    gap = 36
+    gap = tui_px.HEART_GAP[1] * px  # as close as in the terminal UI
     hw, lw = len(heart[0]) * px, len(logo[0]) * px
     x0 = (W - hw - gap - lw) / 2
-    top = 46
+    top = 34  # the wordmark's descender clears the ECG's R waves
     hy = top + (len(logo) - len(heart)) * px / 2
     cell = px - 0.9
 

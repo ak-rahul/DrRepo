@@ -3,6 +3,7 @@
 import asyncio
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -297,6 +298,21 @@ def test_export_writes_the_open_report(tmp_path, monkeypatch):
 
     _run(scenario())
     assert sorted(p.suffix for p in tmp_path.iterdir()) == [".html", ".md"]
+
+
+def test_open_shows_a_drrepo_folder(tmp_path, monkeypatch):
+    opened: list[Path] = []
+    monkeypatch.setattr(tui.paths, "open_folder", lambda path: opened.append(path) or True)
+
+    async def scenario():
+        app = _app(FakeService())
+        async with app.run_test() as pilot:
+            await _submit(pilot, app, "/open")
+            await _submit(pilot, app, "/open logs")
+            await _until(pilot, lambda: len(opened) == 2)
+
+    _run(scenario())
+    assert opened == [tui.paths.reports_dir(), tui.paths.log_file().parent]
 
 
 def test_quit_during_a_run_needs_a_second_press():

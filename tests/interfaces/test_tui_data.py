@@ -68,6 +68,9 @@ def test_gradient_endpoints_and_theme_cycle():
         ("/suppress test fixture only", "suppress", {"reason": "test fixture only"}),
         ("/export", "export", {"formats": ("html",)}),
         ("/export md,sarif", "export", {"formats": ("md", "sarif")}),
+        ("/open", "open", {"folder": "reports"}),
+        ("/open Logs", "open", {"folder": "logs"}),
+        ("/open data", "open", {"folder": "data"}),
         ("/theme amber", "theme", {"theme": "amber"}),
         ("/theme", "theme", {"theme": None}),
         ("/q", "quit", {}),
@@ -94,6 +97,8 @@ def test_parse_command(text, name, args):
         "/quick a/b --shallow",
         "/diff a/b",
         "/export pdf",
+        "/open keys",
+        "/open logs data",
         "/theme nope",
         "/help extra",
         "/compare a/b",
@@ -116,6 +121,7 @@ def test_suggest():
     assert td.suggest("/qu", recent) == "/quick "
     assert td.suggest("/quick ps", recent) == "/quick psf/requests"
     assert td.suggest("/theme sy", recent) == "/theme synthwave"
+    assert td.suggest("/open l", recent) == "/open logs"
     assert td.suggest("pal", recent) == "pallets/flask"
     assert td.suggest("/compare ps", recent) == "/compare psf/requests"
     assert td.suggest("/compare psf/requests pa", recent) == "/compare psf/requests pallets/flask"

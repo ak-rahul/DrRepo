@@ -766,20 +766,30 @@ class Look:
     light: float = 1.0
 
 
-HEART_GAP = (4, 9)  # the fewest and most pixels between the heart and the logo
+HEART_GAP = (2, 4)  # the fewest and most empty pixels between the heart and the first letter
+
+
+def ink_lead(mask: Mask, rows: int) -> int:
+    """How far in the first letter's ink starts over the top `rows` rows (the
+    italic wordmark leans, so its box starts left of the letter)."""
+    return min((row.index("#") for row in mask[:rows] if "#" in row), default=0)
 
 
 def _logo_layout(w: int, h: int) -> tuple[int, int, int, int, bool, int]:
     """(scale, logo x, logo y, heart x, heart shown, logo width). The logo is
     centred on its own; the heart sits to its left only when it fits there, so
-    it never pushes the title off centre."""
+    it never pushes the title off centre. The gap is measured to the first
+    letter's ink beside the heart, not to the logo's box, and `heartbeat` draws
+    one pixel in from `heart x`."""
     scale = 2 if w >= 92 and h >= 28 else 1 if w >= 64 and h >= 24 else 0
     mask = logo_mask(scale)
     logo_w = len(mask[0]) + 3
     logo_x = max(1, (w - logo_w) // 2)
-    gap = min(HEART_GAP[1], logo_x - 1 - len(HEART_BIG[0]))
+    ink_x = logo_x + ink_lead(mask, len(HEART_BIG) + 1)
+    width = len(HEART_BIG[0]) + 1
+    gap = min(HEART_GAP[1], ink_x - 1 - width)
     heart = scale == 2 and gap >= HEART_GAP[0]
-    heart_x = logo_x - len(HEART_BIG[0]) - gap if heart else logo_x
+    heart_x = ink_x - gap - width if heart else logo_x
     logo_y = 2
     return scale, logo_x, logo_y, heart_x, heart, logo_w
 

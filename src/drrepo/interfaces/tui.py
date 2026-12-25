@@ -1051,6 +1051,8 @@ class DrRepoApp(App[None]):
             self.query_one("#recent", OptionList).focus()
         elif name == "export":
             self._export(args["formats"])
+        elif name == "open":
+            self._open_folder(args["folder"])
         elif name == "keys":
             self._show_keys()
         elif name in ("set-keys", "unset-keys"):
@@ -2089,6 +2091,19 @@ class DrRepoApp(App[None]):
             return save_report(report, paths.reports_dir(self.config.data_dir), formats)
 
         self._background(work, lambda paths: self.toast("Wrote " + ", ".join(map(str, paths))))
+
+    def _open_folder(self, name: str) -> None:
+        path = paths.folder(name, self.config.data_dir)
+
+        def done(opened: bool) -> None:
+            if opened:
+                self.toast(f"Opened {path.absolute()}")
+            else:
+                self.toast(
+                    f"Could not start a file manager; the folder is {path.absolute()}", "warning"
+                )
+
+        self._background(lambda: paths.open_folder(path), done)
 
     # ---------------------------------------------------------- actions ---
 

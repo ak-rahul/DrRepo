@@ -81,6 +81,9 @@ def _user_env_file_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> 
     monkeypatch.setattr(drrepo.paths, "user_config_dir", lambda: home / "config")
     monkeypatch.setattr(drrepo.paths, "user_data_dir", lambda: home / "data")
     monkeypatch.setattr(drrepo.paths, "user_log_dir", lambda: home / "logs")
+    monkeypatch.setattr(drrepo.paths, "user_reports_dir", lambda: home / "documents")
+    # Nothing a test does may start the real file manager.
+    monkeypatch.setattr(drrepo.paths, "open_folder", lambda path: False)
 
 
 @pytest.fixture(autouse=True)

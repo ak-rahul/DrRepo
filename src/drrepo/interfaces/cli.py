@@ -7,13 +7,15 @@
     drrepo org   <owner> [--limit 20]         audit an organization's repositories, write a leaderboard
     drrepo health      [--json]               connectivity of LLM provider, GitHub, OSV.dev
     drrepo doctor                             full local diagnostics
+    drrepo open        [reports|data|logs]    show a DrRepo folder in the file manager
     drrepo eval        [--deep] [--update-baseline]   run the evaluation set vs. its baseline
     drrepo label       [reports/eval]          label agent findings for eval precision
     drrepo baseline    <url> [-o .drrepo.toml]         accept current findings as suppressions
     drrepo history     <repo>                 recorded scores of a repository
     drrepo config                             every setting, its value and where it came from
-    drrepo keys set <provider> [--default]    save an API key to .env.local (hidden input)
-    drrepo keys list | unset <provider>       which keys are set and where; remove one
+    drrepo keys set <key ...|all> [--default] save API keys to .env.local (hidden input)
+    drrepo keys list | unset <key ...|all>    which keys are set and where; remove them
+    drrepo keys import <file> [--move]        copy keys from another env file
     drrepo watch add|remove|list <repo>       repositories to re-audit
     drrepo watch run [--max-drop 5]           re-audit them; exit 3 when a score dropped
 
@@ -73,6 +75,7 @@ SUBCOMMANDS = {
     "config",
     "keys",
     "watch",
+    "open",
 }
 
 
@@ -524,6 +527,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     data_dir = config.data_dir if config is not None else ""
     for label, dir_path in (
         ("reports folder", paths.reports_dir(data_dir)),
+        ("data folder", paths.state_dir(data_dir)),
         ("log folder", paths.log_file(data_dir).parent),
     ):
         if dir_path.is_dir():
@@ -551,6 +555,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else "\nSome checks failed -- see docs/usage.md (Troubleshooting)."
     )
     return EXIT_OK if ok else EXIT_ERROR
+
+
+def cmd_open(args: argparse.Namespace) -> int:
+    """Print a DrRepo folder and show it in the file manager."""
+    config = _load_config(args)
+    path = paths.folder(args.folder, config.data_dir)
+    print(path.absolute())
+    if args.print_only:
+        return EXIT_OK
+    if not paths.open_folder(path):
+        print("Could not start a file manager; the folder is above.", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
 
 
 def cmd_history(args: argparse.Namespace) -> int:
@@ -1319,7 +1336,8 @@ def build_parser() -> argparse.ArgumentParser:
             "-o",
             "--output-dir",
             default=None,
-            help="where to write reports (default: reports/ here, or the per-user folder)",
+            help="where to write reports (default: reports/ here, or the per-user reports"
+            " folder: `drrepo open`)",
         )
         p.add_argument("--json", action="store_true", help="print the full JSON report to stdout")
         p.add_argument("--top", type=int, default=10, help="issues to list in the summary")
@@ -1420,6 +1438,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("health", parents=[common], help="check external connectivity")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser(
+        "open", parents=[common], help="show the reports, data or log folder in the file manager"
+    )
+    p.add_argument(
+        "folder",
+        nargs="?",
+        default="reports",
+        choices=paths.FOLDERS,
+        help="reports (default): report files; data: score history and ledgers; logs",
+    )
+    p.add_argument(
+        "--print", dest="print_only", action="store_true", help="only print the folder's path"
+    )
+    p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("doctor", parents=[common], help="diagnose the local installation")
     p.add_argument("--offline", action="store_true", help="skip network checks")

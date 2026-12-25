@@ -20,15 +20,15 @@ drrepo                         # the terminal UI; `drrepo --help` lists every co
 
 Without a clone, `uv tool install git+https://github.com/ak-rahul/DrRepo` installs the latest `main` (`@v5.0.0` for a release). Edit settings in a `.env` of your own then, since there is no `.env.example` beside it.
 
-**Where it reads and writes.** `drrepo` reads `.env` and `.env.local` from the current folder, then the per-user `.env.local` and `.env` under them: a setting in the folder's files wins, and a key kept only in the per-user files works in every folder. `drrepo keys set` and the terminal UI's `/set-keys` save to the folder's `.env.local` when the folder has a `.env` or `.env.local`, and to the per-user one otherwise. To move keys you already have into the per-user file, run `drrepo keys import <file> --move` once (add `--keyring` for the OS keyring). An explicit `--env-file` is always used as given. Real environment variables (`GROQ_API_KEY`, `GH_TOKEN`) win over every file. Reports, score history and logs follow the same rule. In a project folder (one with a `.env` or `.env.local`, such as this checkout) they go to its `reports/` and `logs/`, as before. Anywhere else `drrepo` behaves like an installed app and keeps everything in one per-user place, so runs from different folders share their history:
+**Where it reads and writes.** `drrepo` reads `.env` and `.env.local` from the current folder, then the per-user `.env.local` and `.env` under them: a setting in the folder's files wins, and a key kept only in the per-user files works in every folder. `drrepo keys set` and the terminal UI's `/set-keys` save to the folder's `.env.local` when the folder has a `.env` or `.env.local`, and to the per-user one otherwise. To move keys you already have into the per-user file, run `drrepo keys import <file> --move` once (add `--keyring` for the OS keyring). An explicit `--env-file` is always used as given. Real environment variables (`GROQ_API_KEY`, `GH_TOKEN`) win over every file. Reports, score history and logs follow the same rule. In a project folder (one with a `.env` or `.env.local`, such as this checkout) they go to its `reports/` and `logs/`, as before. Anywhere else `drrepo` behaves like an installed app, so runs from different folders share their history. Report files, which you open and share, go where documents go; keys, score history, the LLM usage ledger, the watch list and the dependency cache stay in the per-user app folder, out of a Documents folder that OneDrive or iCloud may sync:
 
-| | keys (`.env.local`) | reports and score history | log |
+| | report files | keys, history and ledgers | log |
 |---|---|---|---|
-| Windows | `%LOCALAPPDATA%\drrepo` | `%LOCALAPPDATA%\drrepo\reports` | `%LOCALAPPDATA%\drrepo\Logs\app.log` |
-| Linux | `~/.config/drrepo` | `~/.local/share/drrepo/reports` | `~/.local/state/drrepo/log/app.log` |
-| macOS | `~/Library/Application Support/drrepo` | `…/drrepo/reports` | `~/Library/Logs/drrepo/app.log` |
+| Windows | `Documents\DrRepo` | `%LOCALAPPDATA%\drrepo` | `%LOCALAPPDATA%\drrepo\Logs\app.log` |
+| macOS | `~/Documents/DrRepo` | `~/Library/Application Support/drrepo` | `~/Library/Logs/drrepo/app.log` |
+| Linux | `~/.local/share/drrepo/reports` | `~/.local/share/drrepo` (keys in `~/.config/drrepo`) | `~/.local/state/drrepo/log/app.log` |
 
-On Linux the `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` variables move them. `DATA_DIR` puts `reports/` and `logs/` under one folder you choose (the Docker image sets `/app`), and `--output-dir`, `--log-file` and `STORE_PATH` still override single paths. `drrepo doctor` prints the folders in use. If no file has a key, it runs deterministically and the terminal UI's top bar names the missing key (`GROQ_API_KEY not set: deterministic only`). Don't start `drrepo` inside a folder you don't trust, such as a repository you downloaded: its `.env` would be loaded, and a setting like `OPENAI_BASE_URL` sends your API key to whatever server it names. DrRepo's own clones go to a temporary folder and are never read as configuration.
+`drrepo open` shows the reports folder in the file manager (`drrepo open data` or `logs` for the others, `--print` for the path only); the terminal UI has `/open`. Windows' Documents folder is found where it really is, also when OneDrive moved it. On Linux the `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` variables move them. `DATA_DIR` puts `reports/` and `logs/` under one folder you choose (the Docker image sets `/app`), and `--output-dir`, `--log-file` and `STORE_PATH` still override single paths. `drrepo doctor` prints the folders in use. If no file has a key, it runs deterministically and the terminal UI's top bar names the missing key (`GROQ_API_KEY not set: deterministic only`). Don't start `drrepo` inside a folder you don't trust, such as a repository you downloaded: its `.env` would be loaded, and a setting like `OPENAI_BASE_URL` sends your API key to whatever server it names. DrRepo's own clones go to a temporary folder and are never read as configuration.
 
 `uv run poe install` runs `uv tool install --editable '.[anthropic,ollama,keyring]' --reinstall` (every optional provider, and the keyring) with the versions in `uv.lock` as constraints (`build/drrepo-pins.txt`). A bare `uv tool install` ignores the lockfile and resolves the newest release of every dependency, which no test has run against. Close every running `drrepo` first: Windows locks the files of a running program, and the reinstall stops halfway with "Access is denied".
 
@@ -93,6 +93,7 @@ uv run drrepo                                       # terminal UI (also `drrepo 
 uv run drrepo health [--json]                       # LLM provider / GitHub / OSV connectivity
 uv run drrepo doctor [--offline]                    # local diagnostics: scanners where runs use them, store, connectivity
 uv run drrepo history owner/repo [--json]           # recorded scores, overall and per category
+uv run drrepo open [reports|data|logs] [--print]    # show a DrRepo folder in the file manager
 uv run drrepo config [--json]                       # every setting, its value and where it came from (secrets masked)
 uv run drrepo keys set <key ...|all> [--default]    # save keys to .env.local (hidden prompts), then check them
 uv run drrepo keys list                             # which keys are set (masked) and where
@@ -124,6 +125,7 @@ uv run drrepo keys import <file> [--move] [--keyring]   # copy a file's keys to 
 | `/details` | the Lead Investigator's plan, LLM token use per step, the model per role, scanner versions, collector status and suppressed findings |
 | `/suppress <reason>` | mark the selected issue a false positive for 90 days (see Suppressions) |
 | `/export [html,md,json,sarif,cdx,summary]` | write the open report to the reports folder (default `html`) |
+| `/open [reports\|data\|logs]` | show the reports folder (default), the data folder or the log folder in the file manager |
 | `/keys` | which API keys are set (masked), what each is used for, and the active provider |
 | `/set-keys [groq\|openai\|anthropic\|openrouter\|github\|all ...] [--session]` (or `/key`) | paste keys at a hidden prompt, one after another (several by spaces or commas, `all` for every one; enter with nothing skips one, esc cancels the rest). With no key named, a list shows every key and whether it is set: space picks one, `a` picks all, enter goes on, esc cancels. Keys are saved to `.env.local`, used at once, and checked without spending tokens. With `--session` it is used until you quit and never written anywhere |
 | `/unset-keys [key ...\|all] [--session]` (or `/unkey`) | with no key named, pick them from the same list; then stop using those keys now and remove them from `.env.local` (and the OS keyring with `USE_KEYRING`); a warning names any other file or environment variable that would bring one back at the next start. With `--session` the files are untouched and the keys come back when you restart |
@@ -233,7 +235,7 @@ DrRepo analyzes the public GitHub copy of the repository, not the CI checkout. E
 
 ## Troubleshooting
 
-Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports, configuration, writable directories, and connectivity, and marks each item OK, WARN, or FAIL. `uv run drrepo health` checks only connectivity. Detailed logs are in `logs/app.log`; set `LOG_LEVEL=DEBUG` or pass `-v` for more.
+Start with `uv run drrepo doctor`. It checks Python, git, the scanners, imports, configuration, writable directories, and connectivity, and marks each item OK, WARN, or FAIL. `uv run drrepo health` checks only connectivity. Detailed logs are in `app.log` in the log folder (`drrepo open logs`; `logs/app.log` in a project folder); set `LOG_LEVEL=DEBUG` or pass `-v` for more.
 
 | Symptom | Cause | Fix |
 |---|---|---|

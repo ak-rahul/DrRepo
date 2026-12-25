@@ -17,6 +17,7 @@ from drrepo.config import SUPPORTED_PROVIDERS, Config
 from drrepo.interfaces.keys import ALL_TARGETS, KEY_TARGETS, expand_targets, mask, variables
 from drrepo.interfaces.ui_data import matches
 from drrepo.models import RepoRef
+from drrepo.paths import FOLDERS
 from drrepo.report.synthesis import count_suffix, grade
 from drrepo.untrusted import one_line
 
@@ -275,6 +276,10 @@ COMMANDS = {
     "export": CommandSpec(
         "/export [html,md,json,sarif,cdx]", "write the open report (default html)"
     ),
+    "open": CommandSpec(
+        "/open [" + "|".join(FOLDERS) + "]",
+        "show the reports (default), data or log folder in the file manager",
+    ),
     "keys": CommandSpec("/keys", "which API keys are set (masked) and the active provider"),
     "set-keys": CommandSpec(
         "/set-keys [" + "|".join(KEY_TARGETS) + "|all ...] [--session]",
@@ -427,6 +432,10 @@ def parse_command(text: str) -> Command:
                     error=f"Unknown format {', '.join(unknown)}; choose from {', '.join(EXPORT_FORMATS)}",
                 )
             return Command(name, {"formats": formats})
+        if name == "open":
+            if len(rest) > 1 or (rest and rest[0].lower() not in FOLDERS):
+                return Command("error", error=f"Usage: {usage}")
+            return Command(name, {"folder": rest[0].lower() if rest else "reports"})
         if name in ("set-keys", "unset-keys", "provider", "fallback"):
             session = SESSION_FLAG in rest
             rest = [part for part in rest if part != SESSION_FLAG]
@@ -543,6 +552,9 @@ def suggest(text: str, recent: list[str]) -> str | None:
         }[head]
         match = next((n for n in options if n.startswith(tail.lower()) and n != tail), None)
         return f"/{head} {match}" if match else None
+    if head == "open" and " " not in tail:
+        match = next((n for n in FOLDERS if n.startswith(tail.lower()) and n != tail), None)
+        return f"/open {match}" if match else None
     if head == "theme" and " " not in tail:
         match = next((n for n in THEMES if n.startswith(tail) and n != tail), None)
         return f"/theme {match}" if match else None

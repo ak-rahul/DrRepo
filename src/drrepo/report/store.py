@@ -240,11 +240,11 @@ class SQLiteStore:
 
 
 def store_path(config: Config) -> Path:
-    """STORE_PATH, or the backend's file in the reports folder (`drrepo.paths`)."""
+    """STORE_PATH, or the backend's file in the data folder (`drrepo.paths.state_dir`)."""
     if config.store_path:
         return Path(config.store_path)
     default = DEFAULT_SQLITE_PATH if config.store_backend == "sqlite" else DEFAULT_HISTORY_PATH
-    return paths.reports_dir(config.data_dir) / default.name
+    return paths.state_dir(config.data_dir) / default.name
 
 
 def open_store(config: Config) -> ReportStore:

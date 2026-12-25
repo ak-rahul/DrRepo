@@ -4,7 +4,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
-  <img src="docs/images/hero-light.svg" alt="DrRepo: a beating pixel heart beside the word DRREPO, over an ECG trace" width="860">
+  <img src="docs/images/hero-light.svg" alt="DrRepo: a beating pixel heart beside the word DrRepo, written in pixels with a broad pen, over an ECG trace" width="860">
 </picture>
 
 <sub>REAL SCANNERS FIRST &nbsp;·&nbsp; A BOUNDED AGENT SECOND &nbsp;·&nbsp; THE CODE IS NEVER RUN</sub>
