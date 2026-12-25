@@ -2,7 +2,7 @@
 
 Recon collectors produce `CollectorResult`s; analysts and investigators produce
 `CategoryFinding`s built from `Issue`s; the synthesizer turns those into one
-`Report`. LangGraph state holds these objects directly (nothing is persisted
+`Report`. The pipeline's state holds these objects directly (nothing is persisted
 mid-run); `to_dict()` exists only for the final report and its exporters.
 """
 
@@ -11,71 +11,143 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path, PureWindowsPath
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # Version of the `Report.to_dict()` contract (report/report.schema.json).
 # Minor bump: a new optional field. Major bump: a removed, renamed, or retyped field.
-REPORT_SCHEMA_VERSION = "1.2"
+REPORT_SCHEMA_VERSION = "1.5"
 
 # ---------------------------------------------------------- repository ---
 
-_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
+_GITHUB_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})\Z")
 # `owner/repo` with no host: GitHub owners never contain a dot, hosts always do.
-_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
+GITHUB = "github.com"
+GITLAB = "gitlab.com"
+BITBUCKET = "bitbucket.org"
+LOCAL = "local"
+_HOSTS = {
+    "github.com": GITHUB,
+    "www.github.com": GITHUB,
+    "gitlab.com": GITLAB,
+    "www.gitlab.com": GITLAB,
+    "bitbucket.org": BITBUCKET,
+    "www.bitbucket.org": BITBUCKET,
+}
+# What a local path looks like when typed: ./x ../x /x ~/x C:\x C:/x file://...
+_LOCAL_RE = re.compile(r"^(?:\.{1,2}(?:[\\/]|\Z)|[\\/]|~|[A-Za-z]:[\\/]|file://)")
+# \\host\share, //host/share, \\?\ and \\.\ device paths: never touched (on Windows
+# even checking one contacts the host over SMB and offers it the user's credentials).
+_REMOTE_PATH_RE = re.compile(r"^(?:[\\/]{2}|file://[^/])")
 
 
 @dataclass(frozen=True)
 class RepoRef:
-    """A validated public GitHub repository reference.
+    """A validated repository reference: public GitHub, GitLab or Bitbucket, or a
+    git repository on this machine.
 
     `parse()` accepts what people paste -- `https://github.com/o/r`, `.../o/r.git`,
-    `.../o/r/tree/main/sub`, `github.com/o/r`, `o/r` -- and rejects everything else. Only
-    the normalized `clone_url` ever reaches `git`.
+    `.../o/r/tree/main/sub`, `github.com/o/r`, `o/r` (GitHub), `gitlab.com/group/sub/r`,
+    `bitbucket.org/ws/r`, or a local path (`./r`, `/src/r`, `C:/src/r`) -- and
+    rejects everything else. Only the normalized `clone_url` ever reaches `git`.
     """
 
     owner: str
     name: str
+    host: str = GITHUB
+    local_path: str = ""  # absolute path of a local repository (host "local")
 
     @property
-    def full_name(self) -> str:
+    def path(self) -> str:
+        """`owner/name` on its host (GitLab owners may hold subgroups: `a/b`)."""
         return f"{self.owner}/{self.name}"
 
     @property
+    def full_name(self) -> str:
+        """The name shown and used as identity: `owner/name` on GitHub, with the
+        host in front elsewhere, and the path for a local repository. `parse`
+        reads it back."""
+        if self.host == GITHUB:
+            return self.path
+        if self.host == LOCAL:
+            return self.local_path
+        return f"{self.host}/{self.path}"
+
+    @property
+    def is_github(self) -> bool:
+        return self.host == GITHUB
+
+    @property
     def html_url(self) -> str:
-        return f"https://github.com/{self.full_name}"
+        if self.host == LOCAL:
+            return Path(self.local_path).as_uri()
+        return f"https://{self.host}/{self.path}"
 
     @property
     def clone_url(self) -> str:
-        return f"https://github.com/{self.full_name}.git"
+        if self.host == LOCAL:
+            return Path(self.local_path).as_uri()  # file://: shallow clones work
+        return f"https://{self.host}/{self.path}.git"
 
     @classmethod
     def parse(cls, url: str) -> RepoRef:
-        """Raises ValueError (user-presentable) for anything but a github.com repo URL."""
+        """Raises ValueError (user-presentable) for anything but a supported repository."""
         raw = (url or "").strip()
         if not raw:
             raise ValueError("Repository URL cannot be empty")
+        if _LOCAL_RE.match(raw):
+            return cls._local(raw)
         if _SHORTHAND_RE.match(raw):
             raw = "github.com/" + raw
         if "://" not in raw:
             raw = "https://" + raw
         parsed = urlparse(raw)
-        host = (parsed.hostname or "").lower()
-        if parsed.scheme not in ("https", "http") or host not in ("github.com", "www.github.com"):
-            raise ValueError("Only https://github.com/<owner>/<repo> URLs are supported")
+        host = _HOSTS.get((parsed.hostname or "").lower())
+        if parsed.scheme not in ("https", "http") or host is None:
+            raise ValueError(
+                "Only github.com, gitlab.com and bitbucket.org repository URLs, "
+                "or a local git repository path, are supported"
+            )
         if parsed.username or parsed.password:
             raise ValueError("Repository URLs must not contain credentials")
         parts = [p for p in parsed.path.split("/") if p]
+        if host == GITLAB:
+            # Subgroups nest; `/-/` starts GitLab's own pages (tree, blob, merge requests).
+            parts = parts[: parts.index("-")] if "-" in parts else parts
+        else:
+            parts = parts[:2]
         if len(parts) < 2:
-            raise ValueError("Expected a URL of the form https://github.com/<owner>/<repo>")
-        owner, name = parts[0], parts[1].removesuffix(".git")
-        if (
-            not _GITHUB_NAME_RE.match(owner)
-            or not _GITHUB_NAME_RE.match(name)
-            or name in (".", "..")
-        ):
-            raise ValueError(f"'{owner}/{name}' is not a valid GitHub repository name")
-        return cls(owner=owner, name=name)
+            raise ValueError(f"Expected a URL of the form https://{host}/<owner>/<repo>")
+        parts[-1] = parts[-1].removesuffix(".git")
+        if any(not _GITHUB_NAME_RE.match(p) or p in (".", "..") for p in parts):
+            raise ValueError(f"'{'/'.join(parts)}' is not a valid repository name")
+        return cls(owner="/".join(parts[:-1]), name=parts[-1], host=host)
+
+    @classmethod
+    def _local(cls, raw: str) -> RepoRef:
+        """A git repository on this machine. Its committed state is audited (a clone
+        of it), never the working tree, and the folder itself is never changed."""
+        if _REMOTE_PATH_RE.match(raw):
+            raise ValueError("Network paths are not supported: use a local folder")
+        text = unquote(raw.removeprefix("file://")) if raw.startswith("file://") else raw
+        if re.match(r"^/[A-Za-z]:[\\/]", text):  # file:///C:/x
+            text = text[1:]
+        # Checked again on the unquoted text, before any filesystem call:
+        # file:////host/share and file:///%5C%5Chost become UNC paths only here.
+        if _REMOTE_PATH_RE.match(text) or PureWindowsPath(text).drive[:2] in ("\\\\", "//"):
+            raise ValueError("Network paths are not supported: use a local folder")
+        folder = Path(text).expanduser().resolve()
+        if not folder.is_dir():
+            raise ValueError(f"No such folder: {folder}")
+        if not (folder / ".git").exists():
+            raise ValueError(
+                f"{folder} is not a git repository: DrRepo audits committed code (git init, commit)"
+            )
+        return cls(
+            owner=LOCAL, name=folder.name or "repository", host=LOCAL, local_path=str(folder)
+        )
 
 
 # ------------------------------------------------------------ findings ---

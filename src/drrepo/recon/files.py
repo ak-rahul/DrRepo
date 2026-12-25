@@ -24,6 +24,7 @@ code-quality findings.
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from drrepo import cancellation
 from drrepo.models import CollectorResult, CollectorStatus
 from drrepo.recon.limits import CONTAINER_ROOT
 from drrepo.recon.readme import MAX_README_CHARS
@@ -61,6 +63,40 @@ SKIP_DIRS = frozenset(
     }
 )
 DEFAULT_MAX_FILE_BYTES = 512_000
+
+
+def repo_relative(path: Path, root: str | Path) -> str:
+    """`relative_posix` for a path `iter_repo_files` yielded: it is lexically under
+    `root` (no symlink is followed), so no filesystem call is needed. That
+    matters on Windows, where resolving a path costs a system call per file."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return relative_posix(path, root)
+
+
+# Where str.splitlines() breaks lines, so offsets map to its line numbers.
+_LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def candidate_lines(pattern: re.Pattern[str], text: str) -> list[int]:
+    """Indexes (0-based, as in `text.splitlines()`) of the lines that any match of
+    `pattern` in the whole of `text` touches, in order.
+
+    A prefilter for per-line scanners: one pass of the regex engine over the text
+    instead of one call per line. Every line on which `pattern` matches by itself
+    is included (a match spanning lines adds each of them), so scanning only these
+    lines finds what scanning every line would."""
+    spans = [(m.start(), m.end()) for m in pattern.finditer(text)]
+    if not spans:
+        return []
+    starts = [0, *(m.end() for m in _LINE_BREAK.finditer(text))]
+    lines: set[int] = set()
+    for start, end in spans:
+        first = bisect.bisect_right(starts, start) - 1
+        last = bisect.bisect_right(starts, max(start, end - 1)) - 1
+        lines.update(range(first, last + 1))
+    return sorted(lines)
 
 
 def relative_posix(path: str | Path, root: str | Path) -> str:
@@ -118,9 +154,11 @@ def dir_size_mb(path: Path) -> float:
 def iter_repo_files(
     root: str | Path, max_bytes: int | None = DEFAULT_MAX_FILE_BYTES
 ) -> Iterator[Path]:
-    """Yield regular files under `root`, pruning skipped dirs and never following symlinks."""
+    """Yield regular files under `root`, pruning skipped dirs and never following symlinks.
+    Raises `RunCancelled` at the next directory once the run is cancelled."""
     root_path = Path(root)
     for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        cancellation.check()
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             path = Path(dirpath) / name
@@ -134,9 +172,17 @@ def iter_repo_files(
             yield path
 
 
-def read_text_file(path: Path) -> str | None:
-    """Read a file as UTF-8 text, or return None if it looks binary/unreadable."""
+# The largest file any collector reads whole (lockfiles of big monorepos run to
+# tens of megabytes). A repository can't make DrRepo load a multi-gigabyte file.
+MAX_TEXT_FILE_BYTES = 64 * 1024 * 1024
+
+
+def read_text_file(path: Path, max_bytes: int = MAX_TEXT_FILE_BYTES) -> str | None:
+    """Read a file as UTF-8 text, or return None if it looks binary/unreadable, is
+    larger than `max_bytes`, or is a symlink (never followed out of the clone)."""
     try:
+        if path.is_symlink() or path.stat().st_size > max_bytes:
+            return None
         raw = path.read_bytes()
     except OSError:
         return None
@@ -196,7 +242,7 @@ _CI_PATHS = (
     "Jenkinsfile",
     "bitbucket-pipelines.yml",
     ".drone.yml",
-    "buildkite",
+    ".buildkite/",
 )
 _LOCKFILES = {
     "uv.lock",
@@ -214,9 +260,21 @@ _LOCKFILES = {
 }
 _TYPE_CONFIGS = {"mypy.ini", "tsconfig.json", "pyrightconfig.json", ".mypy.ini"}
 _README_NAMES = ("readme.md", "readme.rst", "readme.txt", "readme")
+_CHANGELOG_NAMES = ("changelog", "changes", "history", "news", "release-notes", "release_notes")
 
 
 _MAX_LISTED = 20
+
+
+def as_table(value: Any) -> dict[str, Any]:
+    """`value` if it is a table (dict), else empty: a malformed manifest is data, not a crash."""
+    return value if isinstance(value, dict) else {}
+
+
+def _names(value: Any) -> list[str]:
+    """The string keys of a table, or the strings of a list, sorted (else none)."""
+    items = value if isinstance(value, dict | list) else []
+    return sorted(str(item) for item in items if isinstance(item, str))
 
 
 def _load_toml(path: Path) -> dict[str, Any]:
@@ -239,9 +297,9 @@ def build_config(root: Path) -> dict[str, Any]:
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         data = _load_toml(pyproject)
-        project = data.get("project") or {}
-        poetry = (data.get("tool") or {}).get("poetry") or {}
-        scripts = {**(poetry.get("scripts") or {}), **(project.get("scripts") or {})}
+        project = as_table(data.get("project"))
+        poetry = as_table(as_table(data.get("tool")).get("poetry"))
+        scripts = {*_names(poetry.get("scripts")), *_names(project.get("scripts"))}
         config["python"] = {
             "name": project.get("name") or poetry.get("name"),
             "requires_python": project.get("requires-python"),
@@ -255,25 +313,27 @@ def build_config(root: Path) -> dict[str, Any]:
             pkg = {}
         if isinstance(pkg, dict):
             bin_field = pkg.get("bin")
+            name = pkg.get("name") if isinstance(pkg.get("name"), str) else None
             bins = (
-                sorted(bin_field)
+                _names(bin_field)
                 if isinstance(bin_field, dict)
-                else ([pkg.get("name")] if isinstance(bin_field, str) else [])
+                else ([name] if isinstance(bin_field, str) and name else [])
             )
             config["node"] = {
-                "name": pkg.get("name"),
+                "name": name,
                 "bin": bins[:_MAX_LISTED],
-                "scripts": sorted(pkg.get("scripts") or {})[:_MAX_LISTED],
+                "scripts": _names(as_table(pkg.get("scripts")))[:_MAX_LISTED],
                 "engines": pkg.get("engines") if isinstance(pkg.get("engines"), dict) else None,
             }
     cargo = root / "Cargo.toml"
     if cargo.is_file():
         data = _load_toml(cargo)
+        cargo_bins = data.get("bin")
         config["rust"] = {
-            "name": (data.get("package") or {}).get("name"),
-            "bins": [b.get("name") for b in data.get("bin", []) if isinstance(b, dict)][
-                :_MAX_LISTED
-            ],
+            "name": as_table(data.get("package")).get("name"),
+            "bins": [b.get("name") for b in cargo_bins if isinstance(b, dict)][:_MAX_LISTED]
+            if isinstance(cargo_bins, list)
+            else [],
         }
     go_mod = root / "go.mod"
     if go_mod.is_file():
@@ -337,7 +397,7 @@ def collect_repo_layout(clone_path: str) -> CollectorResult:
 
     for path in iter_repo_files(root, max_bytes=2_000_000):
         total_files += 1
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         parts = rel.split("/")
         name = parts[-1]
         lower = name.lower()
@@ -350,19 +410,28 @@ def collect_repo_layout(clone_path: str) -> CollectorResult:
             fs["has_ci"] = True
         if parts[0].lower() in ("docs", "doc", "documentation") and len(parts) > 1:
             fs["has_docs"] = True
+            if lower.startswith(_CHANGELOG_NAMES):  # docs/changelog.md, docs/release-notes.md
+                fs["has_changelog"] = True
         if len(parts) == 1 or parts[0] == ".github":
             if lower.startswith(("license", "licence", "copying")):
                 fs["has_license"] = True
             if lower.startswith("contributing"):
                 fs["has_contributing"] = True
-            if lower.startswith(("changelog", "changes", "history", "news")):
+            if lower.startswith(_CHANGELOG_NAMES):
                 fs["has_changelog"] = True
             if lower.startswith("security"):
                 fs["has_security_policy"] = True
             if lower.startswith("code_of_conduct"):
                 fs["has_code_of_conduct"] = True
-        if len(parts) == 1 and lower in _README_NAMES and readme_path is None:
-            readme_path = rel
+        if (
+            len(parts) == 1
+            and lower in _README_NAMES
+            and (
+                readme_path is None
+                or _README_NAMES.index(lower) < _README_NAMES.index(readme_path.lower())
+            )
+        ):
+            readme_path = rel  # README.md before README.rst, .txt, then a bare README
         if name in _LOCKFILES:
             fs["has_lockfile"] = True
         if name in _TYPE_CONFIGS:

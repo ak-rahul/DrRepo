@@ -15,11 +15,11 @@ from urllib.parse import quote
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 
-from drrepo.report.links import GITHUB_REPO_URL, help_url, permalink
-from drrepo.report.synthesis import grade
+from drrepo.report.links import help_url, permalink, repo_url
+from drrepo.report.synthesis import count_suffix, grade, llm_notice
 
 SEVERITIES = ("critical", "high", "medium", "low")
-_ADVISORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,80}$")
+_ADVISORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,80}\Z")
 
 # Default `Undefined`: optional report fields (description, ref, history) render empty.
 _env = Environment(
@@ -28,6 +28,7 @@ _env = Environment(
     trim_blocks=True,
     lstrip_blocks=True,
 )
+_env.filters["count_suffix"] = count_suffix
 
 
 def _label(name: str) -> str:
@@ -73,7 +74,7 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "repo": repo,
-        "repo_url": repo.get("url") if GITHUB_REPO_URL.match(str(repo.get("url") or "")) else None,
+        "repo_url": repo_url(repo.get("url")),
         "score": score,
         "grade": grade(score),
         "report": report,
@@ -83,12 +84,14 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
         "severities": SEVERITIES,
         "by_severity": by_severity,
         "quick_wins": report.get("quick_wins") or [],
+        "fixes": report.get("suggested_fixes") or [],
         "dependencies": dependencies,
         "vulnerable": sum(1 for d in dependencies if d.get("vulnerabilities")),
         "suppressed": report.get("suppressed") or [],
         "plan": report.get("investigation_plan") or {},
         "collectors": report.get("collector_status") or {},
         "usage": report.get("llm_usage"),
+        "llm_notice": llm_notice(report),
         "provenance": report.get("provenance") or {},
         "label": _label,
         "location": _location,

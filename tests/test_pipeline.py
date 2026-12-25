@@ -1,20 +1,22 @@
 """Full graph runs with collectors, clone, and LLM mocked: no network, no git."""
 
 import threading
+import time
 from collections import Counter
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from drrepo import cancellation
 from drrepo.agents.investigator import InvestigationResult
 from drrepo.agents.llm import LLMRuntime, TokenBudget
-from drrepo.agents.tool_server import ToolServerError
 from drrepo.config import Config
-from drrepo.errors import InvestigationError
+from drrepo.errors import InvestigationError, RunCancelled
 from drrepo.models import (
     Category,
     CategoryPlan,
     CollectorResult,
+    CollectorStatus,
     InvestigationDepth,
     InvestigationPlan,
     Issue,
@@ -23,7 +25,15 @@ from drrepo.models import (
     Severity,
     ToolCallTrace,
 )
-from drrepo.pipeline import COLLECTORS, RunContext, Workflow, _depths, _needs_defer, recon_summary
+from drrepo.pipeline import (
+    COLLECTORS,
+    CollectorSpec,
+    ReconHandoff,
+    RunContext,
+    Workflow,
+    check_order,
+    recon_summary,
+)
 from drrepo.resilience import CircuitBreaker
 from tests.conftest import failed, ok
 
@@ -131,10 +141,20 @@ def test_end_to_end_shallow(collectors):
     assert "llm_usage" in report and report["drrepo_version"]
     assert progress[0] == "Cloning octo/demo" and progress[-1] == "Analysis complete"
     collectors["cloned"].cleanup.assert_called_once()
+    assert "estimated_cost_usd" not in report["llm_usage"]  # no price set
+
+
+def test_a_price_adds_the_estimated_cost(collectors):
+    budget = TokenBudget(1000)
+    budget.record(500_000, "planner")
+    priced = Config(
+        groq_api_key="k", enable_deep_investigation=False, llm_cost_per_million_tokens=2
+    )
+    report = Workflow().run(REPO, _ctx(priced, budget=budget))
+    assert report["llm_usage"]["estimated_cost_usd"] >= 1.0
 
 
 def test_every_node_runs_exactly_once(collectors):
-    """Regression: a deferred node feeding another deferred node made every category run twice."""
     workflow = Workflow()
     with patch.object(workflow, "analyze_category", wraps=workflow.analyze_category) as analyze:
         workflow.run(REPO, _ctx(SHALLOW))
@@ -142,14 +162,55 @@ def test_every_node_runs_exactly_once(collectors):
     assert all(n == 1 for n in collectors["calls"].values())
 
 
-def test_defer_is_derived_from_topology():
-    depths = _depths(COLLECTORS)
-    assert depths["readme"] == 2 and depths["security"] == 1
-    assert not _needs_defer([depths["github_metadata"], depths["repo_layout"]])  # readme: symmetric
-    assert _needs_defer([1, 1, 2])  # planner: readme is one level deeper
+def test_a_run_reports_its_stage_timings(collectors):
+    from drrepo.report.schema import validate
+
+    report = Workflow().run(REPO, _ctx(SHALLOW))
+    timings = report["timings"]
+    assert set(timings["categories"]) == {c.value for c in Category}
+    assert set(timings["collectors"]) >= {"security", "repo_layout"}
+    assert timings["total_seconds"] >= max(timings["collectors"].values())
+    assert "clone_seconds" in timings
+    validate(report)
 
 
-def test_one_compiled_graph_serves_concurrent_runs(collectors):
+def test_collector_order_is_checked_when_the_workflow_is_built():
+    check_order(COLLECTORS)
+
+    def spec(name, *after):
+        return CollectorSpec(name, lambda _s, _c: None, after=after)
+
+    with pytest.raises(ValueError, match="unknown collectors \\['nope'\\]"):
+        Workflow(collectors=(spec("a", "nope"),))
+    with pytest.raises(ValueError, match="a cycle"):
+        Workflow(collectors=(spec("a", "b"), spec("b", "a")))
+    with pytest.raises(ValueError, match="duplicate"):
+        Workflow(collectors=(spec("a"), spec("a")))
+
+
+def test_a_collector_starts_after_its_predecessors_and_sees_their_results(collectors):
+    order: list[str] = []
+    seen: dict[str, set[str]] = {}
+
+    def spec(name, *after, delay=0.0):
+        def run(state, _ctx):
+            time.sleep(delay)
+            seen[name] = set(state["collector_results"])
+            order.append(name)
+            return CollectorResult(name, CollectorStatus.OK, {})
+
+        return CollectorSpec(name, run, after=after)
+
+    workflow = Workflow(
+        collectors=(spec("slow", delay=0.2), spec("fast"), spec("join", "slow", "fast"))
+    )
+    workflow.run(REPO, _ctx(SHALLOW))
+    assert order == ["fast", "slow", "join"]  # the first two ran at the same time
+    assert {"slow", "fast", "repo_clone"} <= seen["join"]
+    assert "slow" not in seen["fast"]
+
+
+def test_one_workflow_serves_concurrent_runs(collectors):
     workflow = Workflow()
     seen: dict[str, list[str]] = {"a": [], "b": []}
     errors: list[BaseException] = []
@@ -170,7 +231,7 @@ def test_one_compiled_graph_serves_concurrent_runs(collectors):
     assert seen["a"].count("Analysis complete") == 1 and seen["b"].count("Analysis complete") == 1
 
 
-def test_cleanup_even_when_graph_fails(collectors):
+def test_cleanup_even_when_a_stage_fails(collectors):
     workflow = Workflow()
     with (
         patch(f"{P}.synthesize_report", side_effect=RuntimeError("boom")),
@@ -467,35 +528,7 @@ def test_an_empty_deep_allowance_skips_planning(collectors):
     )
 
 
-def test_pipeline_falls_back_to_in_process_tools(collectors):
-
-    (collectors["cloned"].path / "b.py").write_text("x = 1\n" * 20, encoding="utf-8")
-    issue = Issue(
-        Severity.MEDIUM,
-        Category.CODE_QUALITY,
-        "Swallowed exception",
-        "d",
-        "r",
-        "investigator:code_quality",
-        locations=[Location("b.py", 9)],
-    )
-    result = InvestigationResult(
-        summary="s", issues=[issue], trace=[ToolCallTrace("read_file", {"path": "b.py"}, "obs")]
-    )
-    with (
-        patch(f"{P}.LeadInvestigator") as lead,
-        patch(f"{P}.investigate", return_value=result) as inv,
-        patch(f"{P}.mcp_tools", side_effect=ToolServerError("MCP tool server unavailable: boom")),
-    ):
-        lead.return_value.plan.return_value = _plan(Category.CODE_QUALITY)
-        report = Workflow().run(REPO, _ctx(budget=TokenBudget(100_000)))
-    cq = report["category_scores"]["code_quality"]
-    assert any("used in-process tools" in n for n in cq["notes"])
-    assert {t.name for t in inv.call_args.kwargs["tools"]} >= {"read_file", "find_definition"}
-    assert cq["investigation_depth"] == "deep"
-
-
-def test_pipeline_uses_mcp_tools_by_default(collectors):
+def test_investigators_get_working_tools(collectors):
 
     seen = {}
 
@@ -552,3 +585,209 @@ def test_parallel_investigations_can_be_capped():
         other.start()
         other.join()
     assert acquired == [False]  # the one slot was held
+
+
+@pytest.mark.parametrize("stop_at", ["Synthesizing report", "automated pass complete"])
+def test_a_progress_callback_can_cancel_a_run(collectors, stop_at):
+    """The terminal UI cancels by raising a BaseException from the progress callback:
+    `emit` must let it through (it swallows only Exception), from the run thread and
+    from a category thread, and the clone must still be removed."""
+    from drrepo.interfaces.tui import RunCancelled
+
+    def progress(message: str) -> None:
+        if stop_at in message:
+            raise RunCancelled
+
+    with pytest.raises(RunCancelled):
+        Workflow().run(REPO, _ctx(SHALLOW, progress=progress))
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_set_cancel_event_stops_every_thread_of_the_run(collectors):
+    """Setting `ctx.cancel` reaches the collector threads: a collector waiting in a
+    cancellable sleep wakes at once, the run raises RunCancelled, and the clone is
+    still removed."""
+    ctx = _ctx(SHALLOW)
+    ctx.cancel = threading.Event()
+
+    def stop(_state, _ctx):
+        ctx.cancel.set()
+        return ok(name="stopper")
+
+    def waits(_state, _ctx):
+        cancellation.sleep(30)  # raises RunCancelled when the event is set
+        return ok(name="waiter")
+
+    specs = (CollectorSpec("stopper", stop), CollectorSpec("waiter", waits))
+    started = time.monotonic()
+    with pytest.raises(RunCancelled):
+        Workflow(collectors=specs).run(REPO, ctx)
+    assert time.monotonic() - started < 5
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_crashing_category_is_reported_unassessed_instead_of_failing_the_run(collectors):
+    workflow = Workflow()
+    analyst = workflow.analysts[Category.SECURITY]
+    with patch.object(analyst, "assess", side_effect=RuntimeError("analyst bug")):
+        report = workflow.run(REPO, _ctx(SHALLOW))
+    security = report["category_scores"]["security"]
+    assert security["assessed"] is False
+    assert "RuntimeError" in security["notes"][0]
+    assert report["category_scores"]["code_quality"]["assessed"] is True
+
+
+def test_a_crash_after_the_investigation_keeps_the_shallow_finding(collectors):
+    result = InvestigationResult(summary="deep", issues=[])
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", return_value=result),
+        patch(f"{P}.ground_issues", side_effect=RuntimeError("grounding bug")),
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        report = Workflow().run(REPO, _ctx())
+    security = report["category_scores"]["security"]
+    assert security["investigation_depth"] == "shallow"
+    assert "internal error (RuntimeError)" in security["notes"][-1]
+
+
+def test_a_kept_clone_and_recon_are_reused_by_the_next_run(collectors):
+    handoff = ReconHandoff()
+    first = _ctx(SHALLOW)
+    first.keep_recon = handoff
+    Workflow().run(REPO, first)
+    collectors["cloned"].cleanup.assert_not_called()  # kept for the next run
+    assert handoff.clone is collectors["cloned"]
+    assert collectors["calls"]["clone_repo"] == 1
+
+    second = _ctx(SHALLOW)
+    second.reuse_recon = handoff
+    report = Workflow().run(REPO, second)
+    assert collectors["calls"]["clone_repo"] == 1  # not cloned again
+    assert collectors["calls"]["collect_static_analysis"] == 1  # nor scanned again
+    assert report["category_scores"]["code_quality"]["issues"]  # the first pass's findings
+    collectors["cloned"].cleanup.assert_called_once()  # the taker removed it
+    handoff.release()  # nothing left to remove
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_kept_clone_nobody_takes_is_released(collectors):
+    handoff = ReconHandoff()
+    ctx = _ctx(SHALLOW)
+    ctx.keep_recon = handoff
+    Workflow().run(REPO, ctx)
+    handoff.release()
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_a_failed_run_keeps_nothing(collectors):
+    handoff = ReconHandoff()
+    ctx = _ctx(SHALLOW)
+    ctx.keep_recon = handoff
+    with (
+        patch(f"{P}.synthesize_report", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError),
+    ):
+        Workflow().run(REPO, ctx)
+    assert handoff.clone is None
+    collectors["cloned"].cleanup.assert_called_once()
+
+
+def test_an_investigation_the_primary_refuses_is_retried_on_the_fallback(collectors):
+    # A daily-quota 429 mid-run: the investigation starts again on FALLBACK_PROVIDER
+    # instead of dropping to the shallow pass, and the primary's breaker trips.
+    quota = Exception("Rate limit reached on tokens per day (TPD)")
+    quota.status_code = 429  # type: ignore[attr-defined]
+    refused = InvestigationError("failed: daily quota")
+    refused.__cause__ = quota
+    result = InvestigationResult(summary="from the fallback", issues=[], trace=[])
+    budget = TokenBudget(100_000)
+    ctx = _ctx(budget=budget, breaker=CircuitBreaker(name="primary"))
+    ctx.llm.fallback = LLMRuntime(
+        client=_client(), breaker=CircuitBreaker(name="backup"), budget=budget, provider="b"
+    )
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", side_effect=[refused, result]) as inv,
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        report = Workflow().run(REPO, ctx)
+    first, second = (call.kwargs["llm"] for call in inv.call_args_list)
+    assert first.label == "investigation:security"
+    assert second.label == "fallback:investigation:security" and second.provider == "b"
+    assert ctx.llm.breaker is not None and ctx.llm.breaker.is_rejecting()
+    assert report["category_scores"]["security"]["investigation_depth"] == "deep"
+
+
+def test_an_investigation_on_the_fallback_runs_under_the_fallbacks_own_limits(collectors):
+    # OpenAI primary (large context, no parallel cap), Groq fallback (free-tier limits):
+    # the retried investigation must fit Groq's, not OpenAI's.
+    quota = Exception("Rate limit reached on tokens per day (TPD)")
+    quota.status_code = 429  # type: ignore[attr-defined]
+    refused = InvestigationError("failed: quota")
+    refused.__cause__ = quota
+    result = InvestigationResult(summary="ok", issues=[], trace=[])
+    budget = TokenBudget(100_000)
+    primary = Config(model_provider="openai", openai_api_key="o", groq_api_key="g")
+    fallback = primary.with_provider("groq")  # as fallback_config() builds it
+    assert primary.investigation_context_tokens != fallback.investigation_context_tokens
+    ctx = RunContext(
+        config=primary,
+        llm=LLMRuntime(client=_client(), breaker=CircuitBreaker(name="p"), budget=budget),
+        fallback_config=fallback,
+    )
+    ctx.llm.fallback = LLMRuntime(
+        client=_client(), budget=budget, label="fallback:other", provider="groq"
+    )
+    held: list[bool] = []
+
+    def run(**kwargs):
+        if kwargs["llm"].is_fallback:  # its own provider's slot is the one held
+            assert ctx._fallback_slots is not None
+            held.append(not ctx._fallback_slots.acquire(blocking=False))
+        if len(held) == 0:
+            raise refused
+        return result
+
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", side_effect=run) as inv,
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        Workflow().run(REPO, ctx)
+    first, second = (call.kwargs for call in inv.call_args_list)
+    assert first["context_tokens"] == primary.investigation_context_tokens
+    assert second["context_tokens"] == fallback.investigation_context_tokens
+    assert second["timeout_seconds"] == fallback.investigator_timeout_seconds
+    assert second["reserve_tokens"] == fallback.max_tokens
+    assert held == [True]  # Groq's one slot
+
+
+def test_an_investigation_failure_without_a_fallback_keeps_the_shallow_pass(collectors):
+    refused = InvestigationError("failed: boom")
+    refused.__cause__ = RuntimeError("boom")
+    with (
+        patch(f"{P}.LeadInvestigator") as lead,
+        patch(f"{P}.investigate", side_effect=refused) as inv,
+    ):
+        lead.return_value.plan.return_value = _plan(Category.SECURITY)
+        report = Workflow().run(REPO, _ctx(budget=TokenBudget(100_000)))
+    assert inv.call_count == 1
+    assert report["category_scores"]["security"]["investigation_depth"] == "shallow"
+
+
+def test_a_cancel_as_a_reused_clone_is_taken_still_removes_it(collectors):
+    handoff = ReconHandoff()
+    first = _ctx(SHALLOW)
+    first.keep_recon = handoff
+    Workflow().run(REPO, first)
+
+    def cancel_on_reuse(message):
+        if message.startswith("Reusing the clone"):
+            raise RunCancelled
+
+    second = _ctx(SHALLOW, progress=cancel_on_reuse)
+    second.reuse_recon = handoff
+    with pytest.raises(RunCancelled):
+        Workflow().run(REPO, second)
+    collectors["cloned"].cleanup.assert_called_once()  # taken, so this run removed it

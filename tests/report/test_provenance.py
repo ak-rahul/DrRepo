@@ -10,6 +10,7 @@ from drrepo.report.provenance import INSTRUCTION_FILES, build_provenance, instru
 def test_every_instruction_file_is_hashed_stably():
     hashes = instruction_hashes()
     assert set(hashes) == set(INSTRUCTION_FILES)
+    assert {"critic", "fixer"} <= set(hashes)  # every prompt that is sent
     assert all(len(h) == 12 for h in hashes.values())
     assert instruction_hashes() == hashes
 

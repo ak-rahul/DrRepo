@@ -30,7 +30,7 @@ _ESTIMATE_SAMPLES_OVERALL = 30
 _LOCK_TIMEOUT_SECONDS = 10.0
 # record_run() is a read-modify-write, so two runs finishing together would lose
 # an update. Two locks prevent that: a thread lock for runs inside one process
-# (Streamlit sessions), and a lock file next to the history for separate
+# (runs on threads), and a lock file next to the history for separate
 # processes (the UI and a CLI run sharing one reports/ directory or docker
 # volume). Writes go to a unique temp file and are renamed into
 # place atomically, so a crash mid-write can't truncate the history.
@@ -39,8 +39,13 @@ _history_lock = threading.Lock()
 
 def normalize_repo_key(key: str) -> str:
     """A repository URL in one canonical form: GitHub names are case-insensitive, so
-    `github.com/Octo/Demo` and `github.com/octo/demo/` are the same history."""
-    return key.strip().rstrip("/").removesuffix(".git").lower()
+    `github.com/Octo/Demo` and `github.com/octo/demo/` are the same history. A local
+    repository's `file://` URL keeps its case (as `watch._key` does): on a
+    case-sensitive filesystem `/src/App` and `/src/app` are different repositories."""
+    key = key.strip().rstrip("/")
+    if key[:5].lower() == "file:":
+        return key
+    return key.removesuffix(".git").lower()
 
 
 def repo_key(repository: dict[str, Any]) -> str:
@@ -98,7 +103,39 @@ def run_record(report: dict[str, Any]) -> dict[str, Any]:
             if cs.get("assessed", True)
         },
         "deep_tokens": deep_tokens(report),
+        "mode": run_mode(report),
     }
+
+
+def run_mode(report: dict[str, Any]) -> str:
+    """How the run could move scores: "deep" (agent findings), "llm" (the bounded
+    documentation judgment), or "deterministic" (no LLM call succeeded).
+
+    Read from `llm_status` (calls that succeeded), which every report has whether
+    or not budget tracking is on; `llm_usage.used_tokens` only for reports from
+    before it. Score deltas compare runs of one mode only: the same commit scores
+    differently with and without the judgment or an investigation.
+    """
+    if any(
+        cs.get("investigation_depth", "shallow") != "shallow"
+        for cs in (report.get("category_scores") or {}).values()
+    ):
+        return "deep"
+    status = report.get("llm_status")
+    calls = status.get("calls") if isinstance(status, dict) else None
+    if isinstance(calls, dict):
+        succeeded = calls.get("succeeded")
+        return "llm" if isinstance(succeeded, int) and succeeded > 0 else "deterministic"
+    used = (report.get("llm_usage") or {}).get("used_tokens")
+    return "llm" if isinstance(used, int) and used > 0 else "deterministic"
+
+
+def comparable_runs(report: dict[str, Any], runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The `runs` whose scores `report`'s can be compared with: the same mode.
+    Records from before modes were recorded are skipped: whether an LLM moved
+    their scores is unknown, and a wrong guess reads as a score drop."""
+    mode = run_mode(report)
+    return [r for r in runs if r.get("mode") == mode]
 
 
 def deep_tokens(report: dict[str, Any]) -> list[int]:

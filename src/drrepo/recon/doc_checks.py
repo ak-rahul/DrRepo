@@ -29,12 +29,18 @@ import ast
 import json
 import re
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import unquote
 
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import (
+    as_table,
+    iter_repo_files,
+    read_text_file,
+    relative_posix,
+    repo_relative,
+)
 
 NAME = "doc_checks"
 MAX_MARKDOWN_FILES = 200
@@ -236,8 +242,17 @@ def check_links(root: Path, files: list[Path]) -> tuple[int, list[dict[str, Any]
             checked += 1
             if target:
                 base = root if target.startswith("/") else md.parent
-                resolved = (base / target.lstrip("/")).resolve()
-                if resolved != root and root not in resolved.parents:
+                relative = target.lstrip("/")
+                # Checked on the text first: resolving a UNC path (`\\host\share`)
+                # or a drive path would touch it, and on Windows a UNC lookup
+                # offers that host the user's NTLM credentials.
+                outside = (
+                    "\x00" in relative
+                    or relative.replace("\\", "/").startswith("/")
+                    or bool(PureWindowsPath(relative).drive)
+                )
+                resolved = root if outside else (base / relative).resolve()
+                if outside or (resolved != root and root not in resolved.parents):
                     broken.append(
                         {
                             "file": rel_md,
@@ -285,7 +300,7 @@ def docstring_coverage(root: Path) -> dict[str, Any]:
     for path in iter_repo_files(root):
         if path.suffix != ".py":
             continue
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         if not _is_package_code(rel):
             continue
         files += 1
@@ -335,8 +350,9 @@ def _project_facts(root: Path) -> dict[str, Any]:
             data = tomllib.loads(read_text_file(pyproject) or "")
         except tomllib.TOMLDecodeError:
             data = {}
-        project = data.get("project") or {}
-        poetry = (data.get("tool") or {}).get("poetry") or {}
+        # A malformed table (`project = "x"`) is data, not a crash.
+        project = as_table(data.get("project"))
+        poetry = as_table(as_table(data.get("tool")).get("poetry"))
         for name in (project.get("name"), poetry.get("name")):
             if isinstance(name, str):
                 facts["names"].add(name.lower())

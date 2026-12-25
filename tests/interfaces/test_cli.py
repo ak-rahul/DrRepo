@@ -62,6 +62,20 @@ def fake_service(monkeypatch):
     return service
 
 
+def test_timing_line_names_the_slowest_stages():
+    from drrepo.interfaces.cli import _timing_line
+
+    timings = {
+        "total_seconds": 41.4,
+        "collectors": {"security": 29.8, "readme": 0.0},
+        "categories": {"security": 120.2, "documentation": 3.0},
+    }
+    assert _timing_line(timings) == (
+        "41s, slowest collector security 30s, slowest category security 120s"
+    )
+    assert _timing_line({"total_seconds": 2.0, "collectors": {}, "categories": {}}) == "2s"
+
+
 def test_analyze_prints_summary_and_writes_reports(fake_service, tmp_path, capsys):
     code = cli.main(
         [
@@ -117,6 +131,12 @@ def test_shallow_flag_propagates(fake_service):
     assert config.enable_deep_investigation is False and config.enable_score_history is False
 
 
+def test_quick_makes_no_llm_calls(fake_service, capsys):
+    assert cli.main(["quick", "octo/demo", "--format", "", "-q", "--log-file", ""]) == cli.EXIT_OK
+    assert fake_service.return_value.analyze.call_args.kwargs["llm"] is False
+    assert "running without an LLM" not in capsys.readouterr().err
+
+
 def test_bad_format_and_bad_url(fake_service, capsys):
     assert (
         cli.main(["analyze", "https://github.com/a/b", "--format", "pdf", "--log-file", ""])
@@ -157,20 +177,6 @@ def test_health_command(monkeypatch, capsys):
     assert "github_api" in capsys.readouterr().out
 
 
-def test_ui_builds_streamlit_command(monkeypatch):
-    calls: list[list[str]] = []
-
-    def fake_call(cmd: list[str]) -> int:
-        calls.append(cmd)
-        return 0
-
-    monkeypatch.setattr(cli.subprocess, "call", fake_call)
-    assert cli.main(["ui", "--port", "9000", "--headless"]) == 0
-    cmd = calls[0]
-    assert cmd[1:4] == ["-m", "streamlit", "run"] and cmd[4].endswith("streamlit_app.py")
-    assert "--server.port=9000" in cmd and "--server.headless=true" in cmd
-
-
 def test_doctor_offline(monkeypatch, capsys, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_load_config", lambda _e: Config(groq_api_key="k", github_token="t"))
@@ -184,21 +190,6 @@ def test_version(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--version"])
     assert capsys.readouterr().out.startswith("drrepo ")
-
-
-def test_serve_starts_the_api_and_health_api_is_an_alias(monkeypatch, tmp_path):
-    import uvicorn
-    from fastapi import FastAPI
-
-    calls = []
-    store = str(tmp_path / "h.json")
-    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(store_path=store))
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
-    assert cli.main(["serve", "--port", "8001", "--log-file", ""]) == cli.EXIT_OK
-    assert cli.main(["health-api", "--log-file", ""]) == cli.EXIT_OK
-    (app, kwargs), (_, alias_kwargs) = calls
-    assert isinstance(app, FastAPI) and kwargs["port"] == 8001
-    assert alias_kwargs["host"] == "127.0.0.1" and alias_kwargs["port"] == 8000
 
 
 def test_doctor_reports_missing_semgrep_with_install_hint(monkeypatch, capsys, tmp_path):
@@ -316,6 +307,7 @@ def test_quick_and_audit_are_the_analysis_commands(monkeypatch):
     ):
         assert cli.main([*argv, "--log-file", ""]) == cli.EXIT_OK
     assert [a.shallow for a in seen] == [True, False, True, False]
+    assert [getattr(a, "no_llm", False) for a in seen] == [True, False, False, False]
     assert {a.repo_url for a in seen} == {"https://github.com/a/b"}
     with pytest.raises(SystemExit):
         cli.main(["quick", "https://github.com/a/b", "--shallow"])  # quick is always shallow
@@ -345,6 +337,20 @@ def test_a_failed_clone_never_passes_the_score_gate(fake_service, capsys, gate):
         assert "could not be cloned (clone timed out)" in capsys.readouterr().err
     else:
         assert code == cli.EXIT_OK  # without a gate, the degraded report is still printed
+
+
+@pytest.mark.parametrize("command", [[], ["baseline", "--output", "b.toml"]])
+def test_a_run_that_assessed_nothing_is_an_error(fake_service, capsys, tmp_path, command):
+    from drrepo.errors import CloneFailedError
+
+    fake_service.return_value.analyze.side_effect = CloneFailedError(
+        "octo/demo could not be analyzed: Repository not found"
+    )
+    argv = [*command[:1], "https://github.com/octo/demo", *command[1:]]
+    if command:
+        argv[-1] = str(tmp_path / "b.toml")
+    assert cli.main([*argv, "--log-file", ""]) == cli.EXIT_ERROR
+    assert "error: octo/demo could not be analyzed" in capsys.readouterr().err
 
 
 def test_diff_with_a_failed_clone_is_an_error(fake_service, capsys):
@@ -427,27 +433,16 @@ def test_config_shows_each_setting_and_its_source(monkeypatch, tmp_path, capsys)
     for name in ("LOG_LEVEL", "GROQ_API_KEY", "MODEL_PROVIDER"):
         monkeypatch.setenv(name, "x")  # so teardown also removes what the .env file sets
         monkeypatch.delenv(name)
-    monkeypatch.setenv("API_WORKERS", "3")
+    monkeypatch.setenv("CLONE_TIMEOUT_SECONDS", "77")
     assert cli.main(["config", "--json", "--env-file", str(env)]) == 0
     rows = {r["setting"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows["LOG_LEVEL"] == {"setting": "LOG_LEVEL", "value": "DEBUG", "source": str(env)}
-    assert rows["API_WORKERS"]["source"] == "environment" and rows["API_WORKERS"]["value"] == 3
+    assert rows["CLONE_TIMEOUT_SECONDS"]["source"] == "environment"
+    assert rows["CLONE_TIMEOUT_SECONDS"]["value"] == 77
     assert rows["GROQ_API_KEY"]["value"] == "***"
     assert "gsk_secret" not in json.dumps(rows)
-    assert rows["CLONE_TIMEOUT_SECONDS"]["source"] == "defaults.toml"
+    assert rows["MAX_TOOL_CALLS_PER_INVESTIGATOR"]["source"] == "defaults.toml"
     assert rows["GH_TOKEN/GITHUB_TOKEN"]["source"] in ("not set", "environment")
-
-
-def test_ui_passes_the_env_file_to_the_app(monkeypatch):
-    calls = []
-    monkeypatch.setattr(cli.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
-    assert cli.main(["ui", "--env-file", "prod.env"]) == 0
-    assert calls[0][-3:] == ["--", "--env-file", "prod.env"]
-
-    from drrepo.interfaces.streamlit_app import env_file
-
-    assert env_file(["--env-file", "prod.env"]) == "prod.env"
-    assert env_file([]) == ".env"
 
 
 def test_help_lists_exit_codes_and_hides_the_deprecated_alias(capsys):
@@ -455,16 +450,7 @@ def test_help_lists_exit_codes_and_hides_the_deprecated_alias(capsys):
         cli.main(["--help"])
     out = capsys.readouterr().out
     assert "exit codes:" in out and "--fail-on" in out
-    assert "health-api" not in out
-
-
-def test_deprecated_alias_warns(monkeypatch, tmp_path, capsys):
-    import uvicorn
-
-    monkeypatch.setattr(cli, "_load_config", lambda _e: Config(store_path=str(tmp_path / "h.json")))
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: None)
-    assert cli.main(["health-api", "--log-file", ""]) == cli.EXIT_OK
-    assert "`health-api` is deprecated; use `serve`" in capsys.readouterr().err
+    assert "serve" not in out
 
 
 @pytest.fixture
@@ -501,9 +487,128 @@ def test_org_writes_reports_and_fails_on_a_partial_failure(org_batch, tmp_path, 
     assert org_batch["config"].suppressions_file == str(rules)
 
 
+def test_org_refuses_an_owner_that_would_escape_the_output_folder(tmp_path, capsys):
+    code = cli.main(["org", "../evil", "--output-dir", str(tmp_path / "out")])
+    assert code == cli.EXIT_USAGE
+    assert "not a GitHub user or organization" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists() and not (tmp_path / "evil_leaderboard.md").exists()
+
+
 def test_org_rejects_a_bad_suppressions_file(org_batch, tmp_path, capsys):
     rules = tmp_path / "rules.toml"
     rules.write_text("[[suppress]]\nrule = 1\n", encoding="utf-8")
     argv = ["org", "octo", "-o", str(tmp_path), "--suppressions", str(rules), "--log-file", ""]
     assert cli.main(argv) == cli.EXIT_USAGE
     assert "config" not in org_batch
+
+
+class _Tty:
+    def __init__(self, tty: bool) -> None:
+        self._tty = tty
+        self.written = ""
+
+    def isatty(self) -> bool:
+        return self._tty
+
+    def write(self, text: str) -> int:
+        self.written += text
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_bare_drrepo_opens_the_terminal_ui_only_in_a_terminal(monkeypatch):
+    from drrepo.interfaces import tui
+
+    opened = []
+    monkeypatch.setattr(
+        tui,
+        "run",
+        lambda config, theme=None, env_file=".env", sources=None: opened.append(theme) or 0,
+    )
+    monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_load_config_and_sources", lambda _env: (Config(), {}))
+    monkeypatch.setattr(cli.sys, "stdin", _Tty(True))
+    out = _Tty(True)
+    monkeypatch.setattr(cli.sys, "stdout", out)
+    assert cli.main([]) == 0
+    assert cli.main(["tui", "--theme", "amber"]) == 0
+    assert opened == [None, "amber"]
+    # A "starting" line shows while Textual loads, blanked before the UI opens.
+    blank = cli.TUI_STARTING + "\r" + " " * len(cli.TUI_STARTING) + "\r"
+    assert out.written == blank * 2
+
+    monkeypatch.setattr(cli.sys, "stdout", _Tty(False))  # piped, or CI: no UI
+    with pytest.raises(SystemExit) as exc:
+        cli.main([])
+    assert exc.value.code == cli.EXIT_USAGE
+
+
+def test_tui_logs_to_the_file_only(monkeypatch):
+    from drrepo.interfaces import tui
+
+    seen = {}
+    monkeypatch.setattr(tui, "run", lambda config, theme=None, env_file=".env", sources=None: 0)
+    monkeypatch.setattr(cli, "_load_config_and_sources", lambda _env: (Config(), {}))
+    monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: seen.update(k))
+    assert cli.main(["tui", "--log-file", ""]) == 0
+    assert seen["console"] is False and seen["log_file"] is None
+
+
+def test_provider_and_model_flags_apply_to_this_command_only(monkeypatch, tmp_path):
+    import argparse
+
+    monkeypatch.setattr(
+        Config, "from_env_with_sources", classmethod(lambda cls, env_file=None: (Config(), {}))
+    )
+    base = {"env_file": str(tmp_path / ".env")}
+    assert cli._load_config(argparse.Namespace(**base)) == Config()
+    switched = cli._load_config(argparse.Namespace(**base, provider="anthropic", model="m"))
+    assert switched.model_provider == "anthropic" and switched.model_for() == "m"
+    model_only = cli._load_config(argparse.Namespace(**base, provider=None, model="other"))
+    assert model_only.model_provider == "groq" and model_only.model_for() == "other"
+    assert not list(tmp_path.iterdir())  # nothing saved
+    parsed = cli.build_parser().parse_args(["audit", "o/r", "--provider", "openrouter"])
+    assert parsed.provider == "openrouter" and parsed.model is None
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["audit", "o/r", "--provider", "mistral"])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["history", "o/r", "--limit", "0"],  # runs[-0:] would be every run
+        ["audit", "o/r", "--top", "-1"],
+        ["org", "octo", "--workers", "0"],
+        ["baseline", "o/r", "--expires-days", "-5"],
+        ["audit", "o/r", "--scan-history", "x"],
+    ],
+)
+def test_counts_out_of_range_are_usage_errors(argv):
+    with pytest.raises(SystemExit) as raised:
+        cli.build_parser().parse_args(argv)
+    assert raised.value.code == 2
+
+
+def test_tui_sources_name_the_env_file_not_the_environment(monkeypatch, tmp_path):
+    """One read: a second `from_env` would see the loaded files as real env vars."""
+    import argparse
+
+    from drrepo.interfaces import tui
+
+    env = tmp_path / ".env"
+    (tmp_path / ".env.local").write_text("GROQ_API_KEY=gsk_from_file\n")
+    # Registered first, so the value load_dotenv copies in is undone at teardown.
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.delenv("GROQ_API_KEY")
+    seen = {}
+    monkeypatch.setattr(
+        tui,
+        "run",
+        lambda config, theme=None, env_file=".env", sources=None: seen.update(sources) or 0,
+    )
+    monkeypatch.setattr(cli, "configure_logging", lambda *a, **k: None)
+    args = argparse.Namespace(env_file=str(env), theme=None, log_file="", provider=None, model=None)
+    assert cli.cmd_tui(args) == 0
+    assert seen["groq_api_key"].endswith(".env.local")

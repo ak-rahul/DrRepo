@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -56,8 +57,38 @@ def _block_http(monkeypatch: pytest.MonkeyPatch, attempts: list[str]) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _dependency_cache_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """An `AnalysisService` keeps dependency lookups in `reports/`: a unit test must
+    neither read the developer's cache nor write one into the checkout."""
+    import drrepo.service
+
+    # Created only when a test saves one (save() makes the folder).
+    path = tmp_path_factory.getbasetemp() / f"dependency-cache-{uuid.uuid4().hex}" / "cache.json"
+    monkeypatch.setattr(drrepo.service, "dependency_cache_path", lambda _config: path)
+
+
+@pytest.fixture(autouse=True)
+def _user_env_file_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """The per-user folders hold the developer's real keys, reports and logs:
+    a unit test must never read or write them."""
+    import drrepo.config
+    import drrepo.paths
+
+    home = tmp_path_factory.getbasetemp() / f"user-home-{uuid.uuid4().hex}"
+    path = home / "config" / ".env"
+    monkeypatch.setattr(drrepo.config, "user_env_file", lambda: path)
+    # Reports, history and logs outside a project folder: never the real per-user ones.
+    monkeypatch.setattr(drrepo.paths, "user_config_dir", lambda: home / "config")
+    monkeypatch.setattr(drrepo.paths, "user_data_dir", lambda: home / "data")
+    monkeypatch.setattr(drrepo.paths, "user_log_dir", lambda: home / "logs")
+    monkeypatch.setattr(drrepo.paths, "user_reports_dir", lambda: home / "documents")
+    # Nothing a test does may start the real file manager.
+    monkeypatch.setattr(drrepo.paths, "open_folder", lambda path: False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_drrepo_logger():
-    """Tests that call configure_logging() (CLI, Streamlit) must not leak handlers."""
+    """Tests that call configure_logging() (CLI, terminal UI) must not leak handlers."""
     from drrepo.log import logger
 
     before = list(logger.handlers)

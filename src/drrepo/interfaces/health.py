@@ -1,14 +1,9 @@
-"""Connectivity checks (LLM provider, GitHub, OSV.dev) and the health endpoints.
+"""Connectivity checks (LLM provider, GitHub, OSV.dev) for `drrepo health`,
+`drrepo doctor`.
 
 No check spends LLM tokens: provider health is probed via the `/models` listing
 endpoint, which validates the key without running a completion. Checks take an
 explicit `Config` and an injectable `httpx.Client`, so tests use fakes.
-
-The health `router` (part of `drrepo serve`, see `interfaces/api.py`) never
-runs an analysis: it exposes liveness, readiness (config valid), and these
-checks, without authentication. Endpoints are
-plain `def` so FastAPI runs the blocking checks in its threadpool instead of
-stalling the event loop. Config loads on first request, not at import.
 """
 
 from __future__ import annotations
@@ -17,14 +12,12 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from functools import lru_cache
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
 
 from drrepo.config import Config
+from drrepo.errors import ConfigurationError
 from drrepo.version import __version__
 
 _TIMEOUT = 5.0
@@ -32,7 +25,10 @@ _PROVIDER_MODELS_URL = {
     "groq": "https://api.groq.com/openai/v1/models",
     "openai": "https://api.openai.com/v1/models",
     "anthropic": "https://api.anthropic.com/v1/models",
+    "openrouter": "https://openrouter.ai/api/v1/models",
 }
+# OpenRouter lists models without a key, so the key is checked here first (no tokens).
+_OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 
 def _list_models(config: Config, client: httpx.Client) -> tuple[int, set[str]]:
@@ -48,7 +44,15 @@ def _list_models(config: Config, client: httpx.Client) -> tuple[int, set[str]]:
         headers = {"x-api-key": config.api_key(), "anthropic-version": "2023-06-01"}
     else:
         headers = {"Authorization": f"Bearer {config.api_key()}"}
-    resp = client.get(_PROVIDER_MODELS_URL[config.model_provider], headers=headers)
+    if config.model_provider == "openrouter":
+        key = client.get(_OPENROUTER_KEY_URL, headers=headers)
+        if key.status_code != 200:
+            return key.status_code, set()
+    url = _PROVIDER_MODELS_URL[config.model_provider]
+    if config.model_provider == "openai" and config.openai_base_url:
+        # An OpenAI-compatible endpoint's key belongs to that host: never send it to OpenAI.
+        url = f"{config.openai_base_url.rstrip('/')}/models"
+    resp = client.get(url, headers=headers)
     if resp.status_code != 200:
         return resp.status_code, set()
     return 200, {m.get("id") for m in resp.json().get("data", [])}
@@ -80,9 +84,9 @@ def _timed(name: str, probe: Callable[[], ComponentHealth]) -> ComponentHealth:
     return result
 
 
-def check_llm(config: Config, client: httpx.Client) -> ComponentHealth:
+def check_llm(config: Config, client: httpx.Client, name: str = "") -> ComponentHealth:
     """Reachability of the provider, and that it offers every model configured per role."""
-    name = f"llm_{config.model_provider}"
+    name = name or f"llm_{config.model_provider}"
 
     def probe() -> ComponentHealth:
         missing_key = config.validate_for_llm()
@@ -141,22 +145,52 @@ def check_osv(client: httpx.Client) -> ComponentHealth:
     return _timed("osv_api", probe)
 
 
+def check_key(config: Config, target: str) -> tuple[bool, str]:
+    """(usable, one-line status) for one `drrepo keys` target's key in `config`:
+    "github" or a provider name. Spends no tokens."""
+    if target not in ("github", config.model_provider):
+        # As if MODEL_PROVIDER named it: the old provider's models mean nothing to it.
+        try:
+            config = config.with_provider(target)
+        except ConfigurationError as e:
+            return False, f"not checked ({e})"
+    with new_client() as http:
+        result = check_github(config, http) if target == "github" else check_llm(config, http)
+    return result.healthy, result.status + (f" ({result.detail})" if result.detail else "")
+
+
+def new_client() -> httpx.Client:
+    """The HTTP client the checks use when none is given."""
+    return httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": "drrepo-health"})
+
+
 def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, Any]:
-    """Run every check; `status` is "healthy" only if all components are up."""
+    """Run every check; `status` is "healthy" only if all components are up, and
+    "unhealthy" only if one is down (a missing key is "degraded")."""
     own_client = client is None
-    http = client or httpx.Client(timeout=_TIMEOUT, headers={"User-Agent": "drrepo-health"})
+    http = client or new_client()
+    fallback_config = config.fallback_config()
+    fallback = None
     try:
         components = [check_llm(config, http), check_github(config, http), check_osv(http)]
+        if fallback_config is not None:
+            name = f"llm_fallback_{fallback_config.model_provider}"
+            fallback = check_llm(fallback_config, http, name=name)
     finally:
         if own_client:
             http.close()
 
     if all(c.status == "up" for c in components):
         overall = "healthy"
-    elif all(c.healthy for c in components):
-        overall = "degraded"
+    elif all(c.healthy or c.status == "not_configured" for c in components):
+        overall = "degraded"  # no key: runs still work, deterministic only
     else:
         overall = "unhealthy"
+    if fallback is not None:
+        # A failing fallback weakens the setup but never fails it on its own.
+        if overall == "healthy" and fallback.status != "up":
+            overall = "degraded"
+        components.append(fallback)
     return {
         "status": overall,
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -166,49 +200,3 @@ def check_all(config: Config, client: httpx.Client | None = None) -> dict[str, A
             c.name: {k: v for k, v in asdict(c).items() if k != "name"} for c in components
         },
     }
-
-
-# ------------------------------------------------------------- FastAPI ---
-
-# Mounted by the REST API (`interfaces/api.py`, served by `drrepo serve`).
-router = APIRouter(tags=["health"])
-
-
-@lru_cache(maxsize=1)
-def get_config() -> Config:
-    """Loaded on first request (not at import), so importing the router has no side effects."""
-    return Config.from_env()
-
-
-def _config(request: Request) -> Config:
-    """The app's own config (`app.state.config`, set by `create_app`, which may carry
-    `--env-file` values and overrides), else the environment's."""
-    config = getattr(request.app.state, "config", None)
-    return config if isinstance(config, Config) else get_config()
-
-
-@router.get("/health/live", response_class=PlainTextResponse)
-def live() -> str:
-    return "alive"
-
-
-@router.get("/health/ready")
-def ready(request: Request) -> JSONResponse:
-    try:
-        missing = _config(request).validate_for_llm()
-    except Exception as e:  # invalid configuration is "not ready", not a 500
-        return JSONResponse({"ready": False, "error": str(e)}, status_code=503)
-    if missing:
-        return JSONResponse({"ready": False, "missing": missing}, status_code=503)
-    return JSONResponse({"ready": True})
-
-
-@router.get("/health")
-def health(request: Request) -> JSONResponse:
-    try:
-        status = check_all(_config(request))
-    except Exception as e:
-        return JSONResponse(
-            {"status": "unhealthy", "error": f"{type(e).__name__}: {e}"}, status_code=503
-        )
-    return JSONResponse(status, status_code=200 if status["status"] != "unhealthy" else 503)

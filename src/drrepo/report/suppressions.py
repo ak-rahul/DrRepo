@@ -278,5 +278,11 @@ def append_suppression(
 
 
 def _toml_str(value: str) -> str:
+    """A TOML basic string. Control characters, which TOML forbids there and a
+    hostile file path could carry, are escaped instead of breaking the file."""
     escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    escaped = "".join(
+        f"\\u{ord(c):04x}" if (ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F else c
+        for c in escaped
+    )
     return f'"{escaped}"'

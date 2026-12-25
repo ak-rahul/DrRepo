@@ -127,6 +127,15 @@ def test_find_references_are_whole_words_without_definitions(repo):
     assert _tools(repo)["find_references"].invoke({"name": "x", "glob": "../*"}).startswith("ERROR")
 
 
+def test_find_references_cannot_confirm_a_secret_segment(repo):
+    segment = "Q7wErT9yUi"
+    (repo / "conf.py").write_text(
+        f'TOKEN = "xoxb-1234567890-{segment}-Zx8Cv6Bn4M"\n', encoding="utf-8"
+    )
+    out = _tools(repo)["find_references"].invoke({"name": segment})
+    assert out.startswith("No references")
+
+
 def test_outline_and_sandbox(repo):
     tools = _tools(repo)
     out = tools["outline"].invoke({"path": "app/auth.py"}).splitlines()

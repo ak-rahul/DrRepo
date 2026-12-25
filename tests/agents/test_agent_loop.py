@@ -179,6 +179,27 @@ class PlainTextChatModel(ScriptedChatModel):
         return super()._generate(messages, stop, run_manager)
 
 
+def test_a_tool_that_raises_is_an_error_result_not_a_failed_investigation(tmp_path):
+    from langchain_core.tools import StructuredTool
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        raise OSError("disk on fire")
+
+    result = investigate(
+        category=Category.SECURITY,
+        system_prompt="Investigate security.",
+        tools=[StructuredTool.from_function(read_file)],
+        llm=LLMRuntime(client=ScriptedChatModel()),
+        recon_data={},
+        known_issues=[],
+        max_tool_calls=4,
+    )
+    [step] = result.trace
+    assert step.observation == "ERROR: tool read_file failed (OSError)"
+    assert result.summary.startswith("Read app.py")  # the agent still submitted
+
+
 def test_a_reply_without_a_tool_call_is_corrected_and_resampled(tmp_path):
     root = _clone(tmp_path)
     result = investigate(

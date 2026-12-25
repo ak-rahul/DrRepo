@@ -15,13 +15,23 @@ would make every attempt pay full backoff against an already-open circuit.
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from drrepo.config import Config
-from drrepo.errors import BudgetExhaustedError, ConfigurationError
-from drrepo.resilience import CircuitBreaker, is_retryable_llm_error, retry_with_backoff
+from drrepo.config import OPENROUTER_BASE_URL, Config
+from drrepo.errors import BudgetExhaustedError, CircuitOpenError, ConfigurationError
+from drrepo.log import logger
+from drrepo.resilience import (
+    CircuitBreaker,
+    is_account_error,
+    is_daily_quota_error,
+    is_retryable_llm_error,
+    retry_with_backoff,
+)
 
 # -------------------------------------------------------------- budget ---
 # Token counts are approximate: real usage is read from provider metadata when
@@ -59,6 +69,137 @@ def extract_actual_tokens(response: Any) -> int | None:
     return None
 
 
+_STATUS_REASONS = {
+    400: "the provider rejected the request",
+    401: "the provider rejected the API key",
+    402: "the provider account is out of credits",
+    403: "the provider refused access",
+    404: "the provider doesn't offer this model",
+    413: "the request is larger than the provider's per-request limit",
+    429: "rate limited by the provider",
+}
+
+
+def describe_llm_error(error: BaseException) -> str:
+    """A short, shareable reason for a failed LLM call. Reports end up in pull requests,
+    so the provider's raw message (account and organization ids) stays in the log."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        reason = _STATUS_REASONS.get(status, "the provider failed")
+        if is_daily_quota_error(error):
+            reason = "the provider's daily quota is used up"
+        return f"{type(error).__name__} (HTTP {status}): {reason}"
+    return f"{type(error).__name__}: {str(error)[:200]}"
+
+
+PROVIDER_NAMES = {
+    "groq": "Groq",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "openrouter": "OpenRouter",
+    "ollama": "Ollama",
+}
+_PROBLEM_REASONS = {
+    401: "rejected the API key (invalid, expired or revoked)",
+    402: "says the account is out of credits",
+    403: "refused access with this key",
+    404: "doesn't offer the configured model",
+    413: "refused a request as too large",
+    429: "rate limited the run",
+}
+
+
+def describe_llm_problem(error: BaseException, provider: str = "") -> str:
+    """Why an LLM call failed, in words for the person running DrRepo: the provider
+    and the kind of problem, never the provider's raw message (account and
+    organization ids stay in the log, as for `describe_llm_error`)."""
+    who = PROVIDER_NAMES.get(provider, provider) or "the LLM provider"
+    if isinstance(error, CircuitOpenError):
+        return f"{who} failed repeatedly, so DrRepo stopped calling it for this run"
+    if isinstance(error, BudgetExhaustedError):
+        return "the run's LLM token budget is spent"
+    if is_daily_quota_error(error):
+        return f"{who}'s daily quota is used up"
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        if status in _PROBLEM_REASONS:
+            return f"{who} {_PROBLEM_REASONS[status]}"
+        if status >= 500:
+            return f"{who} had a server error (HTTP {status})"
+        return f"{who} rejected a request (HTTP {status})"
+    name = type(error).__name__
+    if "timeout" in name.lower():
+        return f"{who} did not answer in time"
+    if "connect" in name.lower():
+        return f"could not reach {who} (network problem or service down)"
+    if isinstance(error, ValueError):
+        return f"{who}'s model gave a reply DrRepo could not read"
+    return f"a call to {who} failed ({name})"
+
+
+class LLMOutcomes:
+    """How a run's LLM calls went: how many succeeded, how many failed, and why.
+    Shared by every runtime of one run (roles, fallback). Safe across threads.
+
+    A failure the fallback provider takes over is a switch, not a failure: the step
+    still gets an LLM. `listener(message)` is told each new problem once, as it
+    happens (the progress line saying what the run does instead). Called outside
+    the lock; it must not raise."""
+
+    MAX_REASONS = 5
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.succeeded = 0
+        self.failed = 0
+        self.reasons: list[str] = []
+        self.listener: Callable[[str], None] | None = None
+
+    def success(self) -> None:
+        with self._lock:
+            self.succeeded += 1
+
+    def failure(self, error: BaseException, provider: str = "") -> None:
+        if isinstance(error, CircuitOpenError) and self.reasons:
+            # The breaker opened on the failures already named: no new reason.
+            with self._lock:
+                self.failed += 1
+            return
+        reason = describe_llm_problem(error, provider)
+        self._note(
+            reason,
+            f"{reason}. Steps that needed the LLM use the deterministic results instead.",
+            failed=True,
+        )
+
+    def switch(self, error: BaseException, provider: str, to: str) -> None:
+        to_name = PROVIDER_NAMES.get(to, to) or "the fallback provider"
+        reason = f"{describe_llm_problem(error, provider)}; switched to {to_name}"
+        self._note(reason, f"{reason} (FALLBACK_PROVIDER).", failed=False)
+
+    def _note(self, reason: str, message: str, *, failed: bool) -> None:
+        with self._lock:
+            if failed:
+                self.failed += 1
+            new = reason not in self.reasons and len(self.reasons) < self.MAX_REASONS
+            if new:
+                self.reasons.append(reason)
+        if new and self.listener is not None:
+            self.listener(message)
+
+
+def log_llm_failure(what: str, error: BaseException, *, level: int = logging.WARNING) -> None:
+    """Log a failed LLM call: the short reason at `level`, the provider's raw message
+    at INFO. The CLI console shows WARNING and up, and is often a CI log, so account
+    and organization ids in raw provider errors reach only the log file."""
+    logger.log(level, f"{what}: {describe_llm_error(error)}")
+    logger.info(f"{what}: raw provider error: {error!r}")
+
+
 class TokenBudget:
     """Accumulates token usage for one workflow run. Safe to share across threads.
 
@@ -75,6 +216,9 @@ class TokenBudget:
         self._used = 0
         self._by_label: dict[str, int] = {}
         self._lock = threading.Lock()
+        # Told (used, max_tokens) after every record: the terminal UI's live meter.
+        # Called on the recording thread, outside the lock; it must not raise.
+        self.listener: Callable[[int, int], None] | None = None
 
     def remaining(self) -> int:
         with self._lock:
@@ -101,17 +245,21 @@ class TokenBudget:
         with self._lock:
             self._used += tokens
             self._by_label[label] = self._by_label.get(label, 0) + tokens
+            used = self._used
+        if self.listener is not None:
+            try:
+                self.listener(used, self.max_tokens)
+            except Exception as e:  # a display hook must never fail an LLM call
+                logger.debug(f"token listener failed: {type(e).__name__}: {e}")
 
     def used_by(self, label: str) -> int:
         with self._lock:
             return self._by_label.get(label, 0)
 
-    def reset(self) -> None:
-        """Zero the running total. Runs never share a budget (`AnalysisService`
-        builds a fresh one per run), so this is only for reusing an instance."""
+    def used_by_prefix(self, prefix: str) -> int:
+        """Tokens recorded under every label starting with `prefix`."""
         with self._lock:
-            self._used = 0
-            self._by_label.clear()
+            return sum(n for label, n in self._by_label.items() if label.startswith(prefix))
 
     def usage(self) -> dict[str, Any]:
         with self._lock:
@@ -133,9 +281,22 @@ def _optional_import(module: str, extra: str) -> Any:
         return importlib.import_module(module)
     except ImportError as e:
         raise ConfigurationError(
-            f"MODEL_PROVIDER needs the optional '{extra}' extra: uv sync --extra {extra} "
+            f"The {extra} provider needs the optional '{extra}' extra: uv sync --extra {extra} "
+            f"in the checkout, `uv run poe install` again for the global drrepo "
             f"(or pip install 'drrepo[{extra}]')"
         ) from e
+
+
+# OpenAI's o-series reasoning models (o1, o3-mini, o4-mini, ...) reject any
+# temperature but the default. langchain-openai already drops one for gpt-5.
+_OPENAI_REASONING_MODEL = re.compile(r"(?:openai/)?o\d", re.IGNORECASE)
+
+
+def _openai_sampling(config: Config, model: str) -> dict[str, Any]:
+    """`temperature` for an OpenAI-compatible model, unless it rejects one."""
+    if _OPENAI_REASONING_MODEL.match(model):
+        return {}
+    return {"temperature": config.temperature}
 
 
 def build_chat_model(config: Config, model: str | None = None) -> Any:
@@ -163,7 +324,7 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
 
         return ChatOpenAI(
             model=model,
-            temperature=config.temperature,
+            **_openai_sampling(config, model),
             max_completion_tokens=config.max_tokens,
             timeout=config.llm_request_timeout_seconds,
             max_retries=0,
@@ -171,11 +332,25 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
             # Any OpenAI-compatible endpoint; None is api.openai.com.
             base_url=config.openai_base_url or None,
         )
+    if config.model_provider == "openrouter":
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=model,
+            **_openai_sampling(config, model),
+            max_completion_tokens=config.max_tokens,
+            timeout=config.llm_request_timeout_seconds,
+            max_retries=0,
+            api_key=SecretStr(config.openrouter_api_key),
+            base_url=OPENROUTER_BASE_URL,
+        )
     if config.model_provider == "anthropic":
         anthropic = _optional_import("langchain_anthropic", "anthropic")
+        # No `temperature`: current Claude models (Sonnet 5.5, Haiku 5.5, Opus 5.5 and
+        # later) reject any value but the default, so every call would fail
+        # (langchain-anthropic already refuses one for Sonnet 5.5 before sending).
         return anthropic.ChatAnthropic(
             model=model,
-            temperature=config.temperature,
             max_tokens=config.max_tokens,
             timeout=config.llm_request_timeout_seconds,
             max_retries=0,
@@ -195,8 +370,10 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
 
 
 # Every LLM call's retry policy (the breaker sits outside it, see LLMRuntime.guarded).
+# A rate limit's retry-after is honored up to max_delay: on Groq's free tier a
+# per-minute window takes up to a minute to drain.
 _llm_retry = retry_with_backoff(
-    max_retries=2, initial_delay=2.0, max_delay=20.0, should_retry=is_retryable_llm_error
+    max_retries=2, initial_delay=2.0, max_delay=60.0, should_retry=is_retryable_llm_error
 )
 
 
@@ -205,9 +382,19 @@ def _invoke_with_retry(runnable: Any, messages: Any) -> Any:
     return runnable.invoke(messages)
 
 
+FALLBACK_LABEL = "fallback:"
+
+
 @dataclass
 class LLMRuntime:
-    """The chat model plus the run's shared breaker and budget (either may be None)."""
+    """The chat model plus the run's shared breaker and budget (either may be None).
+
+    `fallback` is a second provider's runtime (FALLBACK_PROVIDER). It shares the
+    budget, has its own breaker, and records under `fallback:<label>`. A call goes
+    to it when this runtime has no client, its breaker is open, or the provider
+    refused the account (`is_account_error`: daily quota, no credits, bad key),
+    which also trips this breaker so later calls skip the primary at once.
+    """
 
     client: Any  # None means "no LLM configured": callers skip LLM work entirely
     breaker: CircuitBreaker | None = None
@@ -221,10 +408,67 @@ class LLMRuntime:
     max_tokens: int = 0
     # with_structured_output's `method` ("" = the provider's default).
     structured_method: str = ""
+    fallback: LLMRuntime | None = None
+    # The provider `client` talks to ("" = the configured MODEL_PROVIDER).
+    provider: str = ""
+    # The run's record of which calls worked (shared with roles and the fallback).
+    outcomes: LLMOutcomes | None = None
+    # The fallback runtime only: the most tokens fallback calls may record in this
+    # run, what its provider's own LLM_DAILY_TOKEN_LIMIT leaves (None: no limit).
+    # Always enforced, enforced budget or not: past it the provider refuses calls.
+    daily_cap: int | None = None
 
     @property
     def available(self) -> bool:
-        return self.client is not None
+        return self.client is not None or (self.fallback is not None and self.fallback.available)
+
+    @property
+    def is_fallback(self) -> bool:
+        """Whether this is the FALLBACK_PROVIDER's runtime (its usage is labelled so)."""
+        return self.label.startswith(FALLBACK_LABEL)
+
+    def _primary_usable(self) -> bool:
+        return self.client is not None and not (
+            self.breaker is not None and self.breaker.is_rejecting()
+        )
+
+    def active(self) -> LLMRuntime:
+        """The runtime the next call should use: this one, or its fallback when this
+        provider can't serve it. For callers that drive the client themselves (the
+        tool-calling investigator)."""
+        if self._primary_usable() or self.fallback is None or not self.fallback.available:
+            return self
+        return self.fallback.active()
+
+    def _can_fall_back(self, error: BaseException) -> bool:
+        """Whether `_falls_back` would move a call that failed with `error` to the
+        fallback provider (no side effects)."""
+        return (
+            self.fallback is not None
+            and self.fallback.available
+            and (is_account_error(error) or isinstance(error, CircuitOpenError))
+        )
+
+    def _falls_back(self, error: Exception) -> bool:
+        if self.fallback is None or not self.fallback.available:
+            return False
+        if is_account_error(error):
+            if self.breaker is not None:
+                self.breaker.trip()
+            log_llm_failure(f"{self.label}: switching to the fallback provider", error)
+            return True
+        return isinstance(error, CircuitOpenError)
+
+    def fallback_for(self, error: BaseException | None) -> LLMRuntime | None:
+        """The runtime to retry on after `error` ended a call this runtime drove
+        itself (the investigator's agent loop), or None to give up.
+
+        As for `complete`: an account refusal (which also trips this breaker) or
+        an open breaker moves to the fallback provider; anything else does not.
+        """
+        if self.fallback is None or not isinstance(error, Exception):
+            return None
+        return self.fallback.active() if self._falls_back(error) else None
 
     def for_role(self, role: str, label: str | None = None) -> LLMRuntime:
         """The runtime for one role, recording usage under `label` (default: the role).
@@ -233,14 +477,35 @@ class LLMRuntime:
         models can't hide an outage or double the spend. Without a base client (no
         LLM, or the daily limit is spent) no role gets one either.
         """
+        label = label or role
+        fallback = None
+        if self.fallback is not None:
+            fallback = self.fallback.for_role(role, label=FALLBACK_LABEL + label)
         return LLMRuntime(
             client=None if self.client is None else self.role_clients.get(role, self.client),
             breaker=self.breaker,
             budget=self.budget,
-            label=label or role,
+            label=label,
             max_tokens=self.max_tokens,
             structured_method=self.structured_method,
+            fallback=fallback,
+            provider=self.provider,
+            outcomes=self.outcomes,
+            daily_cap=self.daily_cap,
         )
+
+    def note_success(self) -> None:
+        if self.outcomes is not None:
+            self.outcomes.success()
+
+    def note_failure(self, error: BaseException) -> None:
+        """Record a failed call: a switch when the fallback provider takes it over."""
+        if self.outcomes is None:
+            return
+        if self.fallback is not None and self._can_fall_back(error):
+            self.outcomes.switch(error, self.provider, self.fallback.provider)
+        else:
+            self.outcomes.failure(error, self.provider)
 
     def guarded(self, func: Any, *args: Any, **kwargs: Any) -> Any:
         """Run `func` under the circuit breaker (if any)."""
@@ -252,12 +517,30 @@ class LLMRuntime:
         """What one call with this prompt may cost: the prompt plus a full reply."""
         return estimate_tokens(prompt_text) + self.max_tokens
 
+    def over_daily_cap(self, tokens: int) -> bool:
+        """Whether a call of `tokens` would take the fallback past `daily_cap`."""
+        if self.daily_cap is None or self.budget is None:
+            return False
+        return self.budget.used_by_prefix(FALLBACK_LABEL) + tokens > self.daily_cap
+
+    def can_afford(self, tokens: int) -> bool:
+        """Whether a call of `tokens` may start on this runtime (see `check_budget`)."""
+        if self.over_daily_cap(tokens):
+            return False
+        return self.budget is None or self.budget.can_afford(tokens)
+
     def check_budget(self, tokens: int) -> None:
         """Refuse a call the run's budget can't cover (only when the budget is enforced).
 
         Raises:
             BudgetExhaustedError: before any provider request, so the breaker never sees it.
         """
+        if self.over_daily_cap(tokens):
+            raise BudgetExhaustedError(
+                f"{PROVIDER_NAMES.get(self.provider, self.provider) or 'the fallback provider'}'s "
+                f"daily token limit leaves this run {self.daily_cap} tokens, "
+                f"this call needs about {tokens}"
+            )
         if self.budget is not None and not self.budget.can_afford(tokens):
             raise BudgetExhaustedError(
                 f"the run's token budget is spent ({self.budget.remaining()} of "
@@ -268,8 +551,51 @@ class LLMRuntime:
         """One system+user chat completion; returns the text content.
 
         Raises whatever the provider raised (after retries), `CircuitOpenError` if
-        the breaker is open, or `BudgetExhaustedError` if the budget can't cover it.
+        the breaker is open, or `BudgetExhaustedError` if the budget can't cover it
+        (after trying the fallback provider, when there is one and it applies).
         """
+        if not self._primary_usable() and self.fallback is not None and self.fallback.available:
+            return self.fallback.complete(system_prompt, user_prompt)
+        try:
+            return self._complete(system_prompt, user_prompt)
+        except Exception as e:
+            if self.fallback is None or not self._falls_back(e):
+                raise
+            return self.fallback.complete(system_prompt, user_prompt)
+
+    def structured(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
+        """A structured-output call returning an instance of the pydantic `schema`.
+
+        Raises like `complete`, or the parser's error when the reply doesn't fit `schema`.
+        """
+        if not self._primary_usable() and self.fallback is not None and self.fallback.available:
+            return self.fallback.structured(schema, system_prompt, user_prompt)
+        try:
+            return self._structured(schema, system_prompt, user_prompt)
+        except Exception as e:
+            if self.fallback is None or not self._falls_back(e):
+                raise
+            return self.fallback.structured(schema, system_prompt, user_prompt)
+
+    def _complete(self, system_prompt: str, user_prompt: str) -> str:
+        try:
+            content = self._complete_call(system_prompt, user_prompt)
+        except Exception as e:
+            self.note_failure(e)
+            raise
+        self.note_success()
+        return content
+
+    def _structured(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
+        try:
+            parsed = self._structured_call(schema, system_prompt, user_prompt)
+        except Exception as e:
+            self.note_failure(e)
+            raise
+        self.note_success()
+        return parsed
+
+    def _complete_call(self, system_prompt: str, user_prompt: str) -> str:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         self.check_budget(self.call_estimate(system_prompt + user_prompt))
@@ -279,11 +605,7 @@ class LLMRuntime:
         self.record_usage(response, system_prompt + user_prompt + content)
         return content.strip()
 
-    def structured(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
-        """A structured-output call returning an instance of the pydantic `schema`.
-
-        Raises like `complete`, or the parser's error when the reply doesn't fit `schema`.
-        """
+    def _structured_call(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         self.check_budget(self.call_estimate(system_prompt + user_prompt))

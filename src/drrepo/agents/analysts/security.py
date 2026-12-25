@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from drrepo import rules
 from drrepo.agents.analysts.base import (
     Analyst,
     Assessment,
@@ -61,25 +62,9 @@ def dedupe_cross_tool(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-_INJECTION_TITLES = {
-    "hidden-unicode": "Hidden Unicode characters in source",
-    "llm-directive": "Text addressed to AI reviewers",
-    "inline-suppression": "Inline scanner suppressions",
-}
-_INJECTION_FIXES = {
-    "hidden-unicode": (
-        "Remove bidirectional control and Unicode tag characters from code and docs; they make "
-        "text read differently from what a compiler or a language model sees (CVE-2021-42574)."
-    ),
-    "llm-directive": (
-        "Check why this text addresses an AI reviewer. If it isn't a test or documentation of "
-        "prompt injection, remove it: it tries to steer automated reviews."
-    ),
-    "inline-suppression": (
-        "Review each suppressed finding: keep a suppression only with a comment that says why "
-        "the code is safe."
-    ),
-}
+# Titles and fixes per injection rule: `rules.toml` [security.injection].
+_INJECTION_TITLES = {rule: title for rule, (title, _) in rules.load().injection.items()}
+_INJECTION_FIXES = {rule: fix for rule, (_, fix) in rules.load().injection.items()}
 
 
 def _title(finding: dict[str, Any], count: int) -> str:

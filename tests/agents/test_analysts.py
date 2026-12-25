@@ -230,7 +230,35 @@ class TestCodeQuality:
         assert "also at src/b.go:5" in duplication.description
         # Small or rare duplication is not worth an issue.
         assert complexity_issues(self._metrics(ratio=0.2, duplicated=20)) == []
+
+    def test_complexity_counts_every_very_complex_function_not_only_the_samples(self):
+        metrics = self._metrics(ccns=(45, 31, 20))
+        metrics["complex_count"], metrics["very_complex_count"] = 100, 60
+        issues = {i.rule_id: i for i in complexity_issues(metrics)}
+        assert issues["very-high-complexity"].occurrences == 60
+        assert issues["high-complexity"].occurrences == 40
         assert complexity_issues(self._metrics(ratio=0.01, duplicated=900)) == []
+
+    def test_renamed_copies_are_a_low_issue_when_common_enough(self):
+        metrics = self._metrics()
+        block = {
+            "file": "src/b.go",
+            "line": 3,
+            "end_line": 12,
+            "also_in": {"file": "src/a.go", "line": 7},
+        }
+        metrics["duplication"] = {
+            "lines": 2000,
+            "duplicated_lines": 0,
+            "ratio": 0.0,
+            "blocks": [],
+            "renamed": {"duplicated_lines": 300, "blocks": [block]},
+        }
+        (issue,) = [i for i in complexity_issues(metrics) if i.rule_id == "renamed-duplicate"]
+        assert issue.severity == Severity.LOW and issue.title.startswith("15%")
+        assert "src/b.go:3-12 like src/a.go:7" in issue.description and issue.file == "src/b.go"
+        metrics["duplication"]["renamed"]["duplicated_lines"] = 60  # 3%: too rare
+        assert not [i for i in complexity_issues(metrics) if i.rule_id == "renamed-duplicate"]
 
     def test_complexity_scores_a_repository_without_python(self):
         recon = {
@@ -382,6 +410,47 @@ class TestDependencies:
         )
         assert result.score == 100 and result.assessed
 
+    def test_unreadable_dependency_files_are_never_a_clean_bill(self):
+        only_unreadable = DependencyAnalyst().assess(
+            {
+                "dependency_audit": ok(
+                    {
+                        "packages_checked": 0,
+                        "manifests": ["package.json"],
+                        "unsupported": ["yarn.lock"],
+                    }
+                )
+            }
+        )
+        assert not only_unreadable.assessed and "yarn.lock" in only_unreadable.summary
+        partly = DependencyAnalyst().assess(
+            {
+                "dependency_audit": ok(
+                    {"packages_checked": 3, "manifests": ["uv.lock"], "unsupported": ["pom.xml"]}
+                )
+            }
+        )
+        assert partly.assessed and partly.notes == [
+            "Not audited: pom.xml (a format DrRepo can't read)."
+        ]
+        # Unpinned packages are still a finding beside a file DrRepo can't read.
+        unpinned = DependencyAnalyst().assess(
+            {
+                "dependency_audit": ok(
+                    {
+                        "packages_checked": 0,
+                        "manifests": ["requirements.txt"],
+                        "unpinned": ["requests"],
+                        "unsupported": ["go.mod"],
+                    }
+                )
+            }
+        )
+        assert unpinned.assessed and unpinned.notes == [
+            "Not audited: go.mod (a format DrRepo can't read)."
+        ]
+        assert [i.rule_id for i in unpinned.issues] == ["unpinned-dependencies"]
+
     def test_audit_failure_unassessed(self):
         result = DependencyAnalyst().assess({"dependency_audit": failed("OSV down")})
         assert result.assessed is False and "OSV down" in result.summary
@@ -444,6 +513,33 @@ class TestDependencies:
         assert stale.description.index("old-a") < stale.description.index("old-b")
         assert maintenance_issues([entry("fresh")]) == []
 
+    def test_archived_source_repositories_share_one_medium_issue(self):
+        def entry(name, archived, days=2000, deprecated=False):
+            return {
+                "package": name,
+                "ecosystem": "Go",
+                "version": "1",
+                "deprecated": deprecated,
+                "days_since_release": days,
+                "source_repo": f"o/{name}",
+                "archived": archived,
+            }
+
+        issues = maintenance_issues(
+            [
+                entry("errors", True),
+                entry("tools", True, deprecated=True),  # already reported as deprecated
+                entry("live", False),
+                entry("unknown", None),
+            ]
+        )
+        by_rule = {i.rule_id: i for i in issues}
+        archived = by_rule["archived-package"]
+        assert archived.severity == Severity.MEDIUM and archived.occurrences == 1
+        assert "errors (o/errors)" in archived.description and "tools" not in archived.description
+        # An archived package isn't also counted as merely stale.
+        assert by_rule["stale-package"].title.startswith("2 runtime dependencies")
+
     def test_policy_travels_in_the_collector_data(self):
         audit = {
             "packages_checked": 1,
@@ -503,6 +599,15 @@ class TestMaintainability:
             "no-security-policy",
         } <= rules
 
+    def test_github_releases_count_as_a_changelog(self, github_data):
+        github_data.update(stars=1000, latest_release_at="2026-11-01T00:00:00+00:00")
+        recon = {
+            "github_metadata": ok(github_data),
+            "repo_layout": ok({"file_structure": {"has_changelog": False}}),
+        }
+        rules = {i.rule_id for i in MaintainabilityAnalyst().assess(recon).issues}
+        assert "no-changelog" not in rules and "no-contributing" in rules
+
     def test_falls_back_to_github_structure(self, github_data):
         result = MaintainabilityAnalyst().assess(
             {"github_metadata": ok(github_data), "repo_layout": skipped()}
@@ -511,6 +616,18 @@ class TestMaintainability:
 
     def test_unassessed_without_any_source(self):
         assert MaintainabilityAnalyst().assess({}).assessed is False
+
+    def test_notes_the_checks_github_metadata_would_have_run(self):
+        from drrepo.models import CollectorResult, CollectorStatus
+
+        recon = {
+            "repo_layout": ok({"file_structure": {"has_tests": True, "has_ci": True}}),
+            "github_metadata": CollectorResult(
+                "github_metadata", CollectorStatus.ERROR, detail="rate limit exceeded"
+            ),
+        }
+        [note] = MaintainabilityAnalyst().assess(recon).notes
+        assert "rate limit exceeded" in note and "archive status" in note
 
     def test_days_since(self):
         from datetime import UTC, datetime
@@ -531,7 +648,7 @@ class TestRunShallow:
                 }
             )
         }
-        finding = CodeQualityAnalyst().run_shallow(recon, llm)
+        finding = _shallow(CodeQualityAnalyst(), recon, llm)
         assert finding.summary == "A concise LLM narrative."
 
     def test_llm_failure_falls_back_with_note(self):
@@ -547,13 +664,15 @@ class TestRunShallow:
                 }
             )
         }
-        finding = CodeQualityAnalyst().run_shallow(recon, broken)
+        finding = _shallow(CodeQualityAnalyst(), recon, broken)
         assert finding.summary.startswith("ruff reported 1 findings")
         assert "CircuitOpenError" in finding.notes[0]
 
     def test_no_llm_configured(self):
-        finding = SecurityAnalyst().run_shallow(
-            {"security": ok({"findings": [], "tool_status": {}})}, LLMRuntime(client=None)
+        finding = _shallow(
+            SecurityAnalyst(),
+            {"security": ok({"findings": [], "tool_status": {}})},
+            LLMRuntime(client=None),
         )
         assert finding.score == 100
 
@@ -589,3 +708,8 @@ def test_agent_issues_lower_a_score_by_at_most_the_bound():
     many, bounded = analyst.rescore(assessment, [agent] * 12)
     assert bounded and many == 90.0 - MAX_AGENT_PENALTY
     assert analyst.rescore(assessment, []) == (90.0, False)
+
+
+def _shallow(analyst, recon, llm):
+    """The shallow path the pipeline runs: `assess`, then `narrate`."""
+    return analyst.narrate(analyst.assess(recon), llm)

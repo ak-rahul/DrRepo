@@ -6,13 +6,13 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
 
 ```jsonc
 {
-  "schema_version": "1.2",
+  "schema_version": "1.5",
   "repository": {"name", "full_name", "url", "description", "language", "stars", "forks", "license",
                  "commit_sha",   // full SHA of the exact commit analyzed (null if the clone failed)
                  "ref"},         // requested branch/tag/SHA, else the default branch
   "overall_score": 73.7,                 // 0-100, weighted over assessed categories only
   "generated_at": "2026-11-27T12:35:46+00:00",
-  "drrepo_version": "4.0.0",
+  "drrepo_version": "5.0.0",
   "issue_counts": {"critical": 0, "high": 2, "medium": 5, "low": 14},
   "category_scores": {
     "security": {
@@ -30,6 +30,8 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "issues": [Issue, …],                  // all categories, most severe first (suppressed ones excluded)
   "suppressed": [{"issue": Issue, "suppression": {"rule", "path", "reason", "expires", "origin"}}],
   "quick_wins": ["…"],                   // up to 5 distinct low/medium recommendations
+  "suggested_fixes": [{"title", "severity", "category", "source", "rule_id", "file", "line",
+                       "explanation", "patch"}],  // since 1.4: with ENABLE_SUGGESTED_FIXES; never applied
   "dependencies": [{"ecosystem": "PyPI", "name": "jinja2", "version": "3.1.2",
                     "scope": "runtime",    // "runtime" | "dev"
                     "license": "BSD-3-Clause",          // deps.dev; null if unknown or not looked up
@@ -38,15 +40,23 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "collector_status": {"security": {"status": "ok", "detail": null}},
   "provenance": {                        // what produced this report
     "instructions": {"planner": "dbadf608dfea", "security": "…", …},  // hash of each prompt as sent
-    "llm": {"provider": "groq", "model": "…"},                        // null when no LLM was used
+    "llm": {"provider": "groq", "model": "…",                         // null when no LLM was used
+            "fallback": {"provider": "openrouter", "model": "…"}},    // since 1.4: FALLBACK_PROVIDER
     "tools": {"git": "2.47.0", "ruff": "0.17.6", "semgrep": null, …}  // null = not installed
   },
   "llm_usage": {"used_tokens", "max_tokens", "remaining_tokens",       // when budget tracking is on
                 "by_label": {"planner": 900, "critic": 1200, "investigation:security": 9800, …},
                 "deep_estimate": {"tokens": 11000, "source": "history"},   // or "config"
+                "estimated_cost_usd": 0.0123,  // since 1.4: with LLM_COST_PER_MILLION_TOKENS
                 "daily": {"limit", "used_before_run", "note"}},  // since 1.2: with LLM_DAILY_TOKEN_LIMIT
+  "llm_status": {"mode": "partial",      // since 1.5: llm | partial | deterministic | off
+                 "reasons": ["Groq rejected the API key (invalid, expired or revoked)"],
+                 "calls": {"succeeded": 4, "failed": 2},
+                 "requested": true},     // only with mode "off" by --no-llm or quick
   "score_history": {"previous_timestamp", "previous_commit_sha", "overall_score_delta",
-                    "category_score_deltas"}  // when a previous run exists
+                    "category_score_deltas"},  // when a previous run exists
+  "timings": {"total_seconds": 41.4, "clone_seconds": 9.9, "planner_seconds": 1.8,  // since 1.3
+              "collectors": {"security": 29.8, …}, "categories": {"security": 120.2, …}}
 }
 ```
 
@@ -59,10 +69,14 @@ Every exporter and interface consumes one dict shape, `Report.to_dict()`. Its co
   "description": "…", "recommendation": "…",
   "source": "bandit",          // collector/tool: ruff, bandit, semgrep, secret_scan, osv.dev,
                                // license-audit, license-policy, dependency-maintenance, dependency_audit, lizard,
-                               // duplication, secret_history, readme_analyzer, doc_checks, repo_hygiene, injection_scan,
+                               // duplication, secret_history, readme_analyzer, doc_checks, claims, repo_hygiene, injection_scan,
                                // investigator:<category>. Agent titles may start with
                                // "[unverified]" (grounding) or "[disputed]" (critic)
-  "rule_id": "B602",           // tool-specific check id (null for some deterministic checks)
+  "rule_id": "B602",           // tool-specific check id (null for some deterministic checks);
+                               // duplication: duplicated-code, renamed-duplicate;
+                               // dependency-maintenance: deprecated-package, archived-package, stale-package
+                               // claims: claim-license, claim-python-version, claim-ci-badge,
+                               // claim-coverage-badge, claim-zero-dependencies, claim-maintained
   "file": "app/run.py", "line": 12,       // first location (repo-relative)
   "locations": [{"file", "line"}],        // up to 100
   "occurrences": 3,
@@ -100,7 +114,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 ```jsonc
 {
-  "diff_schema_version": "1.0", "report_schema_version": "1.2",
+  "diff_schema_version": "1.0", "report_schema_version": "1.5",
   "repository": {"name", "full_name", "url"},
   "base": {"ref": "main", "commit_sha": "…", "overall_score": 81.0},
   "head": {"ref": "…", "commit_sha": "…", "overall_score": 76.5},
@@ -120,7 +134,7 @@ After a deep investigation, the investigator's *new* issues are applied on top o
 
 ## HTML
 
-`--format html` writes `<name>.html`: one self-contained page (inline CSS, no scripts, light and dark themes, printable) with the score, categories with their summaries and notes, issues grouped by severity, suppressions, dependencies, the investigation plan and tool traces, collector status, provenance and token use. It needs no server and works offline. Repository text is HTML-escaped by the template engine, and a Content-Security-Policy in the page blocks scripts and remote loads, so a planted `<script>` or tracking image stays inert. The only links built from report data are the repository's GitHub URL, permalinks to cited lines, rule documentation and `osv.dev` advisory pages, each validated first (see Links above). The web UI and the REST API (`/analyses/{id}/report?format=html`) offer the same file.
+`--format html` writes `<name>.html`: one self-contained page (inline CSS, no scripts, light and dark themes, printable) with the score, categories with their summaries and notes, issues grouped by severity, suppressions, dependencies, the investigation plan and tool traces, collector status, provenance and token use. It needs no server and works offline. Repository text is HTML-escaped by the template engine, and a Content-Security-Policy in the page blocks scripts and remote loads, so a planted `<script>` or tracking image stays inert. The only links built from report data are the repository's GitHub URL, permalinks to cited lines, rule documentation and `osv.dev` advisory pages, each validated first (see Links above). The terminal UI's `/export html` (or `e`) writes the same file.
 
 ## CycloneDX 1.6 SBOM
 

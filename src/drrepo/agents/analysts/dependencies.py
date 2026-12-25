@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from drrepo import rules
 from drrepo.agents.analysts.base import (
     Analyst,
     Assessment,
@@ -25,32 +26,9 @@ STALE_RELEASE_DAYS = 730
 
 # SPDX ids grouped by how they interact with a permissively licensed project.
 # A heuristic, not legal advice -- see `license_issues`.
-PERMISSIVE_LICENSES = {
-    "MIT",
-    "MIT-0",
-    "APACHE-2.0",
-    "BSD-2-CLAUSE",
-    "BSD-3-CLAUSE",
-    "ISC",
-    "PYTHON-2.0",
-    "PSF-2.0",
-    "UNLICENSE",
-    "0BSD",
-    "CC0-1.0",
-    "ZLIB",
-    "BSL-1.0",
-}
-STRONG_COPYLEFT_LICENSES = {
-    "GPL-2.0",
-    "GPL-2.0-ONLY",
-    "GPL-2.0-OR-LATER",
-    "GPL-3.0",
-    "GPL-3.0-ONLY",
-    "GPL-3.0-OR-LATER",
-    "AGPL-3.0",
-    "AGPL-3.0-ONLY",
-    "AGPL-3.0-OR-LATER",
-}
+# License families: `rules.toml` [licenses].
+PERMISSIVE_LICENSES = rules.load().permissive_licenses
+STRONG_COPYLEFT_LICENSES = rules.load().strong_copyleft_licenses
 
 
 def license_category(spdx_id: str | None) -> str:
@@ -220,7 +198,8 @@ def license_issues(licenses: list[dict[str, Any]], repo_license_spdx: str | None
 
 
 def maintenance_issues(entries: list[dict[str, Any]]) -> list[Issue]:
-    """Deprecated runtime packages (one issue each) and long-unreleased ones (one issue).
+    """Deprecated runtime packages (one issue each), packages whose source repository
+    is archived (one issue), and long-unreleased ones (one issue).
 
     "No release in two years" is a signal, not proof: small, finished libraries
     can be stable for years. So stale packages share one low-severity issue.
@@ -252,11 +231,41 @@ def maintenance_issues(entries: list[dict[str, Any]]) -> list[Issue]:
                 rule_id="deprecated-package",
             )
         )
+    archived = sorted(
+        (e for e in entries if e.get("archived") is True and not e.get("deprecated")),
+        key=lambda e: str(e["package"]),
+    )
+    if archived:
+        listed = ", ".join(f"{e['package']} ({e['source_repo']})" for e in archived[:8])
+        issues.append(
+            Issue(
+                severity=Severity.MEDIUM,
+                category=Category.DEPENDENCIES,
+                title=(
+                    f"{len(archived)} runtime "
+                    + ("dependency's" if len(archived) == 1 else "dependencies'")
+                    + " source repository is archived"
+                ),
+                description=(
+                    f"Archived on GitHub (read-only, so no fixes will land): {listed}"
+                    + ("..." if len(archived) > 8 else "")
+                    + "."
+                ),
+                recommendation=(
+                    "Replace each package with a maintained alternative or fork, starting "
+                    "with the ones the code imports most."
+                ),
+                source="dependency-maintenance",
+                rule_id="archived-package",
+                occurrences=len(archived),
+            )
+        )
     stale = sorted(
         (
             e
             for e in entries
             if not e.get("deprecated")
+            and e.get("archived") is not True
             and isinstance(e.get("days_since_release"), int)
             and e["days_since_release"] > STALE_RELEASE_DAYS
         ),
@@ -307,17 +316,22 @@ class DependencyAnalyst(Analyst):
         checked = int(deps.get("packages_checked", 0))
         unpinned: list[str] = deps.get("unpinned", [])
         manifests: list[str] = deps.get("manifests", [])
+        unsupported: list[str] = deps.get("unsupported", [])
         repo_license = (collector_data(recon, "github_metadata") or {}).get("license_spdx_id")
         has_lockfile = (
             (collector_data(recon, "repo_layout") or {}).get("file_structure") or {}
         ).get("has_lockfile")
 
+        not_read = (
+            f"{', '.join(unsupported[:5])}{' and more' if len(unsupported) > 5 else ''}"
+            " (a format DrRepo can't read)"
+        )
+        if not checked and not unpinned and unsupported:
+            # A score here would read "no vulnerable dependencies" for ones never read.
+            # Unpinned packages are still a finding: the category stays assessed for them.
+            return self.unassessed(f"Dependencies were not audited: {not_read}.")
         if not manifests:
-            return Assessment(
-                issues=[],
-                score=100.0,
-                summary="No supported dependency manifests (Python/npm) were found.",
-            )
+            return Assessment(issues=[], score=100.0, summary="No dependency manifests were found.")
 
         vuln_issues = vulnerability_issues(deps.get("vulnerabilities", []))
         licenses = deps.get("licenses", [])
@@ -344,7 +358,7 @@ class DependencyAnalyst(Analyst):
                         f"{'...' if len(unpinned) > 8 else ''}), so installs aren't reproducible and "
                         "these packages could not be checked for known vulnerabilities."
                     ),
-                    recommendation="Commit a lockfile (uv.lock, poetry.lock, package-lock.json) or pin exact versions.",
+                    recommendation="Commit a lockfile (uv.lock, poetry.lock, package-lock.json, Cargo.lock) or pin exact versions.",
                     source="dependency_audit",
                     rule_id="unpinned-dependencies",
                 )
@@ -374,4 +388,5 @@ class DependencyAnalyst(Analyst):
             score=decay_score(issue_penalty(issues), _SCALE),
             summary=summary,
             narrative_facts=facts,
+            notes=[f"Not audited: {not_read}."] if unsupported else [],
         )

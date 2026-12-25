@@ -10,7 +10,7 @@ uv run pre-commit install
 
 uv is the only supported package manager. Change dependencies with `uv add <pkg>` or `uv add --dev <pkg>` and commit `uv.lock`; CI runs `uv sync --locked`.
 
-Never add semgrep back as a project dependency. It hard-pins `mcp`, `opentelemetry` and `wcmatch` to versions with known CVEs, and those pins would hold back the MCP SDK that DrRepo's investigator tool server uses. It is installed as an isolated uv tool instead (locally, in CI's integration job, and in the Docker image), and `recon/scanners.find_executable` finds it on `PATH`.
+Never add semgrep back as a project dependency. It hard-pins `mcp`, `opentelemetry` and `wcmatch` to versions with known CVEs, which would then be installed with DrRepo. It is installed as an isolated uv tool instead (locally, in CI's integration job, and in the Docker image), and `recon/scanners.find_executable` finds it on `PATH`.
 
 ## Commands
 
@@ -39,7 +39,7 @@ mypy runs in `strict` mode over `src/` and `examples/`. Supported Python version
 - Pipeline tests patch the collector functions as module attributes (`drrepo.pipeline.collect_security`, ...) and pass their own `RunContext`.
 - The investigator is tested by mocking `create_agent` with real `AIMessage`/`ToolMessage` objects (`GenericFakeChatModel` has no `bind_tools`). `tests/agents/test_agent_loop.py` additionally runs the *real* `create_agent` loop, real tools on a temporary clone, and the real planner, using `ScriptedChatModel`, a `BaseChatModel` that calls `read_file` and then submits `InvestigationOutput`. Extend it when changing the investigator or planner. The live provider check is in `tests/integration/test_live.py`.
 - A plain `Mock()` auto-vivifies `usage_metadata`. Keep the `isinstance(..., dict)` guards in `extract_actual_tokens`.
-- The Streamlit UI is smoke-tested with `streamlit.testing.v1.AppTest`.
+- The terminal UI is driven headless with Textual's `App.run_test()` pilot and a fake service (`tests/interfaces/test_tui.py`, run under `asyncio.run`, so no async plugin). Themes and command parsing are pure functions in `tui_data.py`; the pixel renderer and its scenes (start screen, heart, beam, score) are in `tui_px.py`, the cell canvas and the braille EKG in `tui_fx.py`, all with plain tests. A scene is a function of time in seconds and is seeded, so any frame can be drawn on its own; colours come from indexed ramps, glow goes into a separate light buffer. Animated widgets subclass `FxWidget`: `draw()` returns a canvas that becomes the strips of Textual's line API, `refresh()` repaints without a layout pass (never `Static.update` per frame), and they draw their final frame when `animation_level` is `none`. A tick repaints only the changed span of each row (`FxWidget._advance`) and frames follow the clock, so a slow terminal drops frames instead of playing in slow motion. The budget is bytes sent to the terminal more than Python time: conhost, ConPTY and VS Code's terminal choke on full-screen truecolor frames. So light is added in `LIGHT_STEP` steps and pulses come in a few brightness steps, which leaves cells unchanged between frames. Keep a frame under about 10 ms, bake what doesn't move (`tui_px._still`), and benchmark with a 220-column terminal. Anything a report contains is rendered as `rich.text.Text`: Textual parses a `str` in a `DataTable` cell, an `OptionList` option or `notify()` as markup.
 - `tests/test_examples.py` imports every script in `examples/` and tests its logic. Examples are linted and type-checked like `src/`.
 
 ## Evaluation
@@ -65,17 +65,32 @@ When to use it:
 - **Updating the baseline:** after an intentional scoring change, run `--update-baseline` and commit the new baseline with the change that caused it.
 - **CI:** the integration job runs the shallow eval on every push and same-repository PR, and writes the table to the job summary. The baseline is recorded without semgrep, so CI runs the eval with `ENABLE_SEMGREP=false`.
 
+**What to watch.** A change to the scoring, the prompts or the tools should move at least one of these, and none the wrong way:
+- **Reproducibility:** the same commit audited with `drrepo quick` gives an identical report (target 100%; `quick` makes no LLM call).
+- **Agent precision:** the share of agent findings labeled true positive, per instruction hash (aim above 80%).
+- **Grounding drop rate:** the share of agent findings grounding removed or capped; it should fall as prompts improve.
+- **Critic agreement:** how often a critic downgrade or dispute matches a labeled false positive.
+- **Recall** of the known issues in `evals/repos.toml`.
+- **Cost:** tokens and wall time per analysis.
+
 ## Extending
 
-**A collector.** Write `collect_<name>(...) -> CollectorResult` in `recon/`, documenting the `data` schema in its docstring and returning `skipped`/`error` with a `detail` rather than raising. Add a `CollectorSpec` to `pipeline.COLLECTORS` (set `needs_clone`, and `after` if it consumes another collector's output). The graph wiring and `defer` are derived automatically. Read its output in an analyst with `collector_data(recon, "<name>")`. [examples/custom_collector.py](../examples/custom_collector.py) is a complete, tested walk-through.
+**A collector.** Write `collect_<name>(...) -> CollectorResult` in `recon/`, documenting the `data` schema in its docstring and returning `skipped`/`error` with a `detail` rather than raising. Add a `CollectorSpec` to `pipeline.COLLECTORS` (set `needs_clone`, and `after` if it consumes another collector's output). It starts as soon as its `after` collectors finish; `Workflow()` rejects unknown names and cycles. Read its output in an analyst with `collector_data(recon, "<name>")`. [examples/custom_collector.py](../examples/custom_collector.py) is a complete, tested walk-through.
 
 **An agent's behaviour.** Edit its markdown in `src/drrepo/agents/instructions/` (format and guidelines in [agents.md](agents.md#the-instruction-files)); no Python change is needed. Rules for every category go in `shared.md`.
+
+**A reference table.** License families, README sections, rubric criteria wording, ruff severity prefixes, injection titles and fixes, and the license names and texts the claims check recognizes live in `src/drrepo/rules.toml`, read through `rules.load()`. Edit the TOML; a new table also needs its shape in `rules._SCHEMA` and a field on `Rules`. These are not settings: per-run or per-user values belong in `defaults.toml` and `Config`.
 
 **A check in a category.** Add it to that analyst's `assess()`. Give each issue a stable `source` and `rule_id`: SARIF rule ids are `source/rule_id`, so a new source must not collide with an existing one.
 
 **An investigator tool.** Add a `make_<x>_tools(...)` factory to `agents/tools.py`, register its family in `TOOL_FAMILIES`/`build_tools`, and list the family in the relevant analysts' `tool_families`. Treat every argument as hostile, and cap the output.
 
 **An interface.** Call `AnalysisService`, never `Workflow` directly. The service owns the shared breaker, cache and client, builds a per-run `RunContext`, and records history.
+
+**The docs' pictures.** Everything in `docs/images/` is generated, so edit the script rather than the SVG:
+
+- `uv run python scripts/docs_diagrams.py` writes the README's hero, the four animated plates and the themes strip. Each plate is one function in that script, written in a light version (ink on ECG chart paper) and a dark one (phosphor, the terminal UI's default theme). The hero's pixel logo and heart are the terminal UI's own masks from `tui_px`, and the themes strip reads `tui_data.THEMES`, so they follow the code. Motion is CSS keyframes only, and it stops under `prefers-reduced-motion`. Every element's static attributes are its finished state, so a still render reads correctly. Keep the plates in step with the code they describe.
+- `uv run python scripts/tui_screenshots.py [--report reports/eval/click.json]` writes the terminal UI screenshots. It drives the real UI headless with a service that replays a stored report, so no network or key is involved. Rerun it after changing what a screen looks like.
 
 ## Releasing
 

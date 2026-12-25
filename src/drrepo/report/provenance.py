@@ -29,7 +29,9 @@ from drrepo.recon.scanners import find_executable
 
 TOOLS = ("git", "ruff", "bandit", "semgrep", "zizmor", "hadolint")
 _VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)*")
-INSTRUCTION_FILES = ("planner", "shared", *(c.value for c in Category))
+# Every instructions file a run can send: the planner, shared rules, each category,
+# and the critic and fixer (agents/prompts.py).
+INSTRUCTION_FILES = ("planner", "shared", *(c.value for c in Category), "critic", "fixer")
 
 
 def tool_version(tool: str, config: Config | None = None) -> str | None:
@@ -87,14 +89,17 @@ def instruction_hashes() -> dict[str, str]:
 
 
 def build_provenance(config: Config, llm_used: bool) -> dict[str, Any]:
-    return {
-        "instructions": dict(instruction_hashes()),
-        "llm": {
+    llm: dict[str, Any] | None = None
+    if llm_used:
+        llm = {
             "provider": config.model_provider,
             "model": config.model_for(),
             "roles": config.models_by_role(),
         }
-        if llm_used
-        else None,
+        if (fallback := config.fallback_config()) is not None:
+            llm["fallback"] = {"provider": fallback.model_provider, "model": fallback.model_for()}
+    return {
+        "instructions": dict(instruction_hashes()),
+        "llm": llm,
         "tools": {tool: tool_version(tool, config) for tool in TOOLS},
     }

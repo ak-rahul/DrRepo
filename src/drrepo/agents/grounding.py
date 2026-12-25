@@ -31,6 +31,7 @@ from pathlib import Path
 from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
 from drrepo.models import Issue, Severity, ToolCallTrace
 from drrepo.recon.files import read_text_file
+from drrepo.recon.secrets import redact_secrets
 from drrepo.untrusted import sanitize, unfence
 
 UNVERIFIED_MARK = "[unverified]"
@@ -169,7 +170,13 @@ def ground_issues(
 
         quoted = (evidence or {}).get(index)
         cap = Severity.LOW
-        if quoted and not _evidence_present(text, quoted, issue.line):
+        # The agent saw the file through `fence`, with secrets redacted, so it may
+        # quote the redacted form.
+        if (
+            quoted
+            and not _evidence_present(text, quoted, issue.line)
+            and not _evidence_present(redact_secrets(text), quoted, issue.line)
+        ):
             reason = f"the quoted evidence was not found in {rel}"
         elif rel not in seen.files:
             reason = f"the investigator never opened or searched {rel}"

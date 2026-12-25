@@ -1,14 +1,12 @@
-"""Where runs, reports and API jobs are kept: a `ReportStore`.
+"""Where runs and reports are kept: a `ReportStore`.
 
 Two implementations behind one protocol, chosen by `STORE_BACKEND`:
 
-- `JsonFileStore` (`json`, the default): today's `reports/history.json`, scores
-  only, 20 runs per repository, for a single host, plus the latest full report
-  of the 20 most recently analyzed repositories in `reports/latest/`. API jobs
-  live in memory and are lost on restart.
+- `JsonFileStore` (`json`, the default): `reports/history.json`, scores only,
+  20 runs per repository, plus the latest full report of the 20 most recently
+  analyzed repositories in `reports/latest/`.
 - `SQLiteStore` (`sqlite`): one database file with every run's scores *and* full
-  report (200 runs per repository), plus the API's jobs, so queued work survives
-  a restart and several processes can share it. SQLite serializes writers
+  report (200 runs per repository), which several processes can share. SQLite serializes writers
   itself (WAL mode, a busy timeout), and every call opens its own connection, so
   one store is safe across threads.
 
@@ -25,15 +23,17 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
+from drrepo import paths
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import RepoRef
 from drrepo.report.history import (
     DEFAULT_HISTORY_PATH,
+    comparable_runs,
     compute_deltas,
     load_history,
     normalize_repo_key,
@@ -50,7 +50,7 @@ _SCHEMA_VERSION = 1
 
 
 class ReportStore(Protocol):
-    """Score history, full reports (where kept) and API jobs."""
+    """Score history and full reports (where kept)."""
 
     def runs(self, repo: str | None = None) -> list[dict[str, Any]]:
         """Run records, oldest first: all of them, or one repository's (`repo_key`)."""
@@ -65,38 +65,16 @@ class ReportStore(Protocol):
         """Repositories whose latest report this store keeps, newest first:
         `{"repository": "owner/name", "overall_score", "generated_at"}`."""
 
-    def save_job(self, job: dict[str, Any]) -> None:
-        """Insert or replace an API job (`job["id"]` is the key)."""
 
-    def job(self, job_id: str) -> dict[str, Any] | None: ...
-
-    def claim_job(
-        self, job_id: str, *, from_status: str, to_status: str, started_at: str
-    ) -> dict[str, Any] | None:
-        """Atomically move a job from `from_status` to `to_status`; the updated job,
-        or None if it wasn't in `from_status` (another worker or process has it)."""
-
-    def jobs(
-        self, *, statuses: Iterable[str] | None = None, limit: int = 50
-    ) -> list[dict[str, Any]]:
-        """Jobs, newest first, optionally only those in `statuses`."""
-
-
-# The in-memory job list of the JSON store is bounded: the newest finished jobs
-# keep their full report, older ones only their summary, and the oldest go.
-JSON_STORE_JOB_REPORTS = 20
-JSON_STORE_MAX_JOBS = 500
 # Latest full report per repository, for the most recently analyzed ones.
 JSON_STORE_LATEST_REPORTS = 20
 
 
 class JsonFileStore:
-    """Scores in a JSON file (`history.py`), jobs in memory (bounded)."""
+    """Scores in a JSON file (`history.py`), the latest reports as files."""
 
     def __init__(self, path: Path = DEFAULT_HISTORY_PATH) -> None:
         self.path = Path(path)
-        self._jobs: dict[str, dict[str, Any]] = {}
-        self._lock = threading.Lock()
 
     def __repr__(self) -> str:
         return f"JsonFileStore({str(self.path)!r})"
@@ -147,67 +125,16 @@ class JsonFileStore:
                 break
         return found
 
-    def save_job(self, job: dict[str, Any]) -> None:
-        with self._lock:
-            self._jobs[job["id"]] = dict(job)
-            self._trim_jobs()
 
-    def _trim_jobs(self) -> None:
-        finished = sorted(
-            (j for j in self._jobs.values() if j.get("finished_at")),
-            key=lambda j: str(j["finished_at"]),
-        )
-        excess = len(self._jobs) - JSON_STORE_MAX_JOBS
-        for old in finished[: max(0, excess)]:
-            del self._jobs[old["id"]]
-        with_report = [j for j in finished if j["id"] in self._jobs and j.get("report")]
-        for old in with_report[: max(0, len(with_report) - JSON_STORE_JOB_REPORTS)]:
-            old["report"] = None
-
-    def job(self, job_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            found = self._jobs.get(job_id)
-            return dict(found) if found else None
-
-    def claim_job(
-        self, job_id: str, *, from_status: str, to_status: str, started_at: str
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            found = self._jobs.get(job_id)
-            if found is None or found["status"] != from_status:
-                return None
-            found.update(status=to_status, started_at=started_at)
-            return dict(found)
-
-    def jobs(
-        self, *, statuses: Iterable[str] | None = None, limit: int = 50
-    ) -> list[dict[str, Any]]:
-        wanted = set(statuses) if statuses is not None else None
-        with self._lock:
-            found = [
-                dict(j) for j in self._jobs.values() if wanted is None or j["status"] in wanted
-            ]
-        return sorted(found, key=lambda j: j["created_at"], reverse=True)[:limit]
-
-
-_JOB_FIELDS = (
-    "id",
-    "status",
-    "request",
-    "client",
-    "created_at",
-    "started_at",
-    "finished_at",
-    "progress",
-    "error",
-    "summary",
-    "report",
-)
-_JSON_JOB_FIELDS = frozenset({"request", "summary", "report"})
+# Every query compares a stored repo_key as `normalize_repo_key` does: hosted URLs
+# case-insensitively, a local repository's `file:` URL exactly. The expression is
+# written out in each query (literal SQL, no string building), and it must stay
+# identical to the index's for the index to serve it:
+#   (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END)
 
 
 class SQLiteStore:
-    """Runs, full reports and jobs in one SQLite database."""
+    """Runs and full reports in one SQLite database."""
 
     def __init__(
         self, path: Path = DEFAULT_SQLITE_PATH, max_runs_per_repo: int = SQLITE_MAX_RUNS_PER_REPO
@@ -229,24 +156,13 @@ class SQLiteStore:
                     record TEXT NOT NULL,
                     report TEXT
                 );
-                -- Every lookup matches lower(repo_key): only an index on that
-                -- expression serves it (the old plain one never did).
+                -- Every lookup matches the key expression: only an index on that exact
+                -- expression serves it (the older ones never do).
                 DROP INDEX IF EXISTS runs_by_repo;
-                CREATE INDEX IF NOT EXISTS runs_by_repo_key ON runs (lower(repo_key), id);
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    request TEXT NOT NULL,
-                    client TEXT,
-                    created_at TEXT NOT NULL,
-                    started_at TEXT,
-                    finished_at TEXT,
-                    progress TEXT,
-                    error TEXT,
-                    summary TEXT,
-                    report TEXT
+                DROP INDEX IF EXISTS runs_by_repo_key;
+                CREATE INDEX IF NOT EXISTS runs_by_key ON runs (
+                    (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END), id
                 );
-                CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_at);
                 """
             )
             db.execute(
@@ -273,7 +189,8 @@ class SQLiteStore:
                 rows = db.execute("SELECT id, record FROM runs ORDER BY id").fetchall()
             else:
                 rows = db.execute(
-                    "SELECT id, record FROM runs WHERE lower(repo_key) = ? ORDER BY id",
+                    "SELECT id, record FROM runs WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                    " ORDER BY id",
                     (normalize_repo_key(repo),),
                 ).fetchall()
         return [{**json.loads(row["record"]), "run_id": row["id"]} for row in rows]
@@ -294,15 +211,18 @@ class SQLiteStore:
                 ),
             )
             db.execute(
-                "DELETE FROM runs WHERE lower(repo_key) = ? AND id NOT IN ("
-                " SELECT id FROM runs WHERE lower(repo_key) = ? ORDER BY id DESC LIMIT ?)",
+                "DELETE FROM runs WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                " AND id NOT IN (SELECT id FROM runs"
+                " WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                " ORDER BY id DESC LIMIT ?)",
                 (entry["repo_key"], entry["repo_key"], self.max_runs_per_repo),
             )
 
     def latest_report(self, repo: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT report FROM runs WHERE lower(repo_key) = ? AND report IS NOT NULL"
+                "SELECT report FROM runs WHERE (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END) = ?"
+                " AND report IS NOT NULL"
                 " ORDER BY id DESC LIMIT 1",
                 (normalize_repo_key(repo),),
             ).fetchone()
@@ -312,7 +232,8 @@ class SQLiteStore:
         with self._connect() as db:
             rows = db.execute(
                 "SELECT record FROM runs WHERE id IN ("
-                " SELECT max(id) FROM runs WHERE report IS NOT NULL GROUP BY lower(repo_key))"
+                " SELECT max(id) FROM runs WHERE report IS NOT NULL GROUP BY"
+                " (CASE WHEN lower(substr(repo_key, 1, 5)) = 'file:' THEN repo_key ELSE lower(repo_key) END))"
                 " ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -332,63 +253,20 @@ class SQLiteStore:
             )
         return found
 
-    def save_job(self, job: dict[str, Any]) -> None:
-        values = [
-            json.dumps(job.get(f), default=str) if f in _JSON_JOB_FIELDS else job.get(f)
-            for f in _JOB_FIELDS
-        ]
-        with self._connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO jobs (id, status, request, client, created_at, started_at,"
-                " finished_at, progress, error, summary, report)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values,
-            )
 
-    def job(self, job_id: str) -> dict[str, Any] | None:
-        with self._connect() as db:
-            row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        return _job_from_row(row) if row else None
-
-    def claim_job(
-        self, job_id: str, *, from_status: str, to_status: str, started_at: str
-    ) -> dict[str, Any] | None:
-        with self._connect() as db:
-            claimed = db.execute(
-                "UPDATE jobs SET status = ?, started_at = ? WHERE id = ? AND status = ?",
-                (to_status, started_at, job_id, from_status),
-            ).rowcount
-        return self.job(job_id) if claimed == 1 else None
-
-    def jobs(
-        self, *, statuses: Iterable[str] | None = None, limit: int = 50
-    ) -> list[dict[str, Any]]:
-        with self._connect() as db:
-            if statuses is None:
-                rows = db.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM jobs WHERE status IN (SELECT value FROM json_each(?))"
-                    " ORDER BY created_at DESC LIMIT ?",
-                    (json.dumps(list(statuses)), limit),
-                ).fetchall()
-        return [_job_from_row(row) for row in rows]
-
-
-def _job_from_row(row: sqlite3.Row) -> dict[str, Any]:
-    return {
-        f: (json.loads(row[f]) if f in _JSON_JOB_FIELDS and row[f] is not None else row[f])
-        for f in _JOB_FIELDS
-    }
+def store_path(config: Config) -> Path:
+    """STORE_PATH, or the backend's file in the data folder (`drrepo.paths.state_dir`)."""
+    if config.store_path:
+        return Path(config.store_path)
+    default = DEFAULT_SQLITE_PATH if config.store_backend == "sqlite" else DEFAULT_HISTORY_PATH
+    return paths.state_dir(config.data_dir) / default.name
 
 
 def open_store(config: Config) -> ReportStore:
     """The store `STORE_BACKEND` / `STORE_PATH` name (JSON history by default)."""
     if config.store_backend == "sqlite":
-        return SQLiteStore(Path(config.store_path) if config.store_path else DEFAULT_SQLITE_PATH)
-    return JsonFileStore(Path(config.store_path) if config.store_path else DEFAULT_HISTORY_PATH)
+        return SQLiteStore(store_path(config))
+    return JsonFileStore(store_path(config))
 
 
 def _mtime(path: Path) -> float:
@@ -431,6 +309,9 @@ def attach_history(report: dict[str, Any], store: ReportStore) -> dict[str, Any]
     except (OSError, sqlite3.Error) as e:
         logger.warning(f"Score history not read ({type(e).__name__}: {e})")
         previous = []
+    # Only a run of the same mode: an LLM-judged score against a deterministic one
+    # moves for reasons the code didn't (`run_mode`).
+    previous = comparable_runs(report, previous)
     deltas = compute_deltas(report, previous[-1]) if previous else None
     if deltas is not None:
         report["score_history"] = deltas

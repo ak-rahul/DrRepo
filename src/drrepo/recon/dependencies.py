@@ -1,22 +1,27 @@
 """Dependency vulnerability + license audit via OSV.dev and deps.dev.
 
 Reads manifests/lockfiles already in the clone (see `manifests.py`), never
-installs anything. Three lookups, each bounded and cached:
+installs anything. Five lookups, each bounded and cached:
 1. OSV `querybatch` -> vulnerability ids per exact package version;
 2. OSV `vulns/{id}` -> summary, severity, fixed versions (capped);
 3. deps.dev version -> declared license and upstream deprecation (no batch
    endpoint, capped; one request serves both);
-4. deps.dev package -> the newest release date, for "no release in years".
+4. deps.dev package -> the newest release date, for "no release in years";
+5. GitHub GraphQL -> whether each runtime package's source repository (from
+   deps.dev's SOURCE_REPO link) is archived: one batched query, only with a
+   GitHub token (deps.dev has no archived flag).
 
 `data` schema (status OK):
     packages_checked: int, dev_packages: int, unpinned: [name], manifests: [path],
+    unsupported: [path]   (dependency files of formats DrRepo can't read),
     packages: [{ecosystem, name, version, scope: "runtime" | "dev"}],
     license_policy: {deny: [spdx], allow: [spdx]}   (from config; empty = built-in heuristic)
     vulnerabilities: [{package, ecosystem, version, dev, vuln_id, summary, severity,
                        aliases, fixed_versions, imported_in}],
     licenses: [{package, ecosystem, version, license}]
     maintenance: [{package, ecosystem, version, deprecated, deprecated_reason,
-                   last_release, days_since_release, latest_version}]   (runtime only)
+                   last_release, days_since_release, latest_version,
+                   source_repo: "owner/name" | None, archived: bool | None}]   (runtime only)
 
 `days_since_release` is computed at collection time, so the analyst stays a
 pure function of this data.
@@ -30,10 +35,14 @@ it informs triage and never changes a severity.
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import re
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,6 +50,7 @@ from urllib.parse import quote
 
 import httpx
 
+from drrepo import cancellation
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
@@ -54,18 +64,53 @@ OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{id}"
 DEPS_DEV_URL = "https://api.deps.dev/v3/systems/{system}/packages/{name}/versions/{version}"
 DEPS_DEV_PACKAGE_URL = "https://api.deps.dev/v3/systems/{system}/packages/{name}"
-_DEPS_DEV_SYSTEM = {"PyPI": "pypi", "npm": "npm"}
+_DEPS_DEV_SYSTEM = {"PyPI": "pypi", "npm": "npm", "Go": "go", "crates.io": "cargo"}
 
 MAX_PACKAGES = 500
 _OSV_BATCH_SIZE = 500  # API limit is 1000 queries per request
 MAX_VULN_DETAIL_LOOKUPS = 40
 MAX_LICENSE_LOOKUPS = 30
 MAX_MAINTENANCE_LOOKUPS = 30
+GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
+# Repositories one GraphQL request asks about (each is one aliased field).
+_ARCHIVED_BATCH_SIZE = 50
+# A GitHub repository as deps.dev names it: github.com/owner/name.
+_GITHUB_PROJECT = re.compile(
+    r"^github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})\Z"
+)
 
 
 # --------------------------------------------------------------- cache ---
 
 _MISSING = object()
+CACHE_FILE_VERSION = 2  # 2: version answers carry source_repo; archived answers
+MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
+
+
+def _is_str_tuple(key: Any, size: int) -> bool:
+    return isinstance(key, tuple) and len(key) == size and all(isinstance(k, str) for k in key)
+
+
+def _optional_dict(value: Any) -> bool:
+    return value is None or isinstance(value, dict)
+
+
+# What each kind may hold, checked when a cache file is read: the file sits in
+# `reports/` and is only as trusted as that folder, so a malformed entry is
+# dropped rather than handed to the code that reads answers.
+_KINDS: dict[str, tuple[Any, Any]] = {
+    "osv": (
+        lambda k: _is_str_tuple(k, 3),
+        lambda v: isinstance(v, list) and all(isinstance(i, str) for i in v),
+    ),
+    "vuln": (lambda k: isinstance(k, str), lambda v: isinstance(v, dict)),
+    "version": (lambda k: _is_str_tuple(k, 3), _optional_dict),
+    "package": (lambda k: _is_str_tuple(k, 2), _optional_dict),
+    "archived": (
+        lambda k: isinstance(k, str) and _GITHUB_PROJECT.match(f"github.com/{k}") is not None,
+        lambda v: isinstance(v, bool),
+    ),
+}
 
 
 class _Entries:
@@ -86,14 +131,42 @@ class _Entries:
             return _MISSING
         return value
 
-    def set(self, key: Any, value: Any) -> None:
-        self._data[key] = (time.monotonic(), value)
+    def set(self, key: Any, value: Any, stored: float | None = None) -> None:
+        self._data[key] = (time.monotonic() if stored is None else stored, value)
         self._data.move_to_end(key)
         while self._cap is not None and len(self._data) > self._cap:
             self._data.popitem(last=False)
 
     def __len__(self) -> int:
         return len(self._data)
+
+    def dump(self) -> list[list[Any]]:
+        """Unexpired entries, oldest first, as `[key, wall-clock time stored, value]`."""
+        now, wall = time.monotonic(), time.time()
+        return [
+            [list(key) if isinstance(key, tuple) else key, wall - (now - stored), value]
+            for key, (stored, value) in self._data.items()
+            if self._ttl is None or now - stored <= self._ttl
+        ]
+
+    def restore(self, rows: Any, key_ok: Any, value_ok: Any) -> int:
+        """Add `dump()` rows that are well formed and unexpired; returns how many."""
+        if not isinstance(rows, list):
+            return 0
+        now, wall, added = time.monotonic(), time.time(), 0
+        for row in rows:
+            if not (isinstance(row, list) and len(row) == 3):
+                continue
+            raw, when, value = row
+            key = tuple(raw) if isinstance(raw, list) else raw
+            if not (isinstance(when, int | float) and key_ok(key) and value_ok(value)):
+                continue
+            age = wall - when
+            if age < 0 or (self._ttl is not None and age > self._ttl):
+                continue  # expired, or stamped in the future
+            self.set(key, value, stored=now - age)
+            added += 1
+        return added
 
 
 class DependencyLookupCache:
@@ -113,7 +186,65 @@ class DependencyLookupCache:
         # deps.dev answers; None records "not covered" (a 404) so it isn't repeated.
         self._version = _Entries(ttl_seconds, max_entries)
         self._package = _Entries(ttl_seconds, max_entries)
+        # GitHub: whether "owner/name" is archived.
+        self._archived = _Entries(ttl_seconds, max_entries)
         self._lock = threading.Lock()
+        self._writes = 0  # answers stored since the cache was created or last saved
+
+    def _kinds(self) -> dict[str, _Entries]:
+        return {
+            "osv": self._osv,
+            "vuln": self._vuln,
+            "version": self._version,
+            "package": self._package,
+            "archived": self._archived,
+        }
+
+    @property
+    def changed(self) -> bool:
+        """Whether an answer was stored since the cache was created or last saved."""
+        with self._lock:
+            return self._writes > 0
+
+    def save(self, path: Path) -> None:
+        """Write the unexpired answers to `path` atomically (a temp file renamed
+        into place), so separate CLI runs within the TTL share lookups."""
+        with self._lock:
+            document = {
+                "format": CACHE_FILE_VERSION,
+                **{kind: entries.dump() for kind, entries in self._kinds().items()},
+            }
+            self._writes = 0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(document, f, separators=(",", ":"), allow_nan=False)
+            Path(tmp).replace(path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                Path(tmp).unlink()
+            raise
+
+    def load(self, path: Path) -> int:
+        """Add the answers `save` wrote to `path`; returns how many were kept.
+
+        A missing, oversized, unreadable or malformed file adds nothing, and
+        malformed or expired entries are skipped: a cache must never fail a run.
+        """
+        try:
+            if path.is_symlink() or path.stat().st_size > MAX_CACHE_FILE_BYTES:
+                return 0
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(document, dict) or document.get("format") != CACHE_FILE_VERSION:
+            return 0
+        with self._lock:
+            return sum(
+                entries.restore(document.get(kind), *_KINDS[kind])
+                for kind, entries in self._kinds().items()
+            )
 
     def get_osv(self, key: Package) -> list[str] | None:
         """Cached vulnerability ids for `key`, or None on a miss."""
@@ -124,6 +255,7 @@ class DependencyLookupCache:
     def set_osv(self, key: Package, vuln_ids: list[str]) -> None:
         with self._lock:
             self._osv.set(key, list(vuln_ids))
+            self._writes += 1
 
     def get_vuln(self, vuln_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -133,6 +265,7 @@ class DependencyLookupCache:
     def set_vuln(self, vuln_id: str, record: dict[str, Any]) -> None:
         with self._lock:
             self._vuln.set(vuln_id, record)
+            self._writes += 1
 
     def get_version_meta(self, key: Package) -> tuple[bool, dict[str, Any] | None]:
         """`(was_cached, metadata)`; a cached None (not covered) is distinct from a miss."""
@@ -143,6 +276,7 @@ class DependencyLookupCache:
     def set_version_meta(self, key: Package, meta: dict[str, Any] | None) -> None:
         with self._lock:
             self._version.set(key, meta)
+            self._writes += 1
 
     def get_package_meta(self, key: tuple[str, str]) -> tuple[bool, dict[str, Any] | None]:
         with self._lock:
@@ -152,6 +286,18 @@ class DependencyLookupCache:
     def set_package_meta(self, key: tuple[str, str], meta: dict[str, Any] | None) -> None:
         with self._lock:
             self._package.set(key, meta)
+            self._writes += 1
+
+    def get_archived(self, repo: str) -> bool | None:
+        """Whether GitHub repository `repo` ("owner/name") is archived, or None on a miss."""
+        with self._lock:
+            value = self._archived.get(repo)
+            return None if value is _MISSING else bool(value)
+
+    def set_archived(self, repo: str, archived: bool) -> None:
+        with self._lock:
+            self._archived.set(repo, archived)
+            self._writes += 1
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -160,6 +306,7 @@ class DependencyLookupCache:
                 "vuln_entries": len(self._vuln),
                 "version_entries": len(self._version),
                 "package_entries": len(self._package),
+                "archived_entries": len(self._archived),
             }
 
 
@@ -182,6 +329,7 @@ def query_osv_ids(
     for start in range(0, len(to_query), _OSV_BATCH_SIZE):
         chunk = to_query[start : start + _OSV_BATCH_SIZE]
         queries = [{"package": {"name": n, "ecosystem": e}, "version": v} for e, n, v in chunk]
+        cancellation.check()  # a cancelled run stops between lookups
         resp = client.post(OSV_BATCH_URL, json={"queries": queries})
         resp.raise_for_status()
         results = resp.json().get("results", [])
@@ -218,6 +366,8 @@ def _fixed_versions(record: dict[str, Any], ecosystem: str, name: str) -> list[s
         if (normalize_pypi_name(pkg_name) if ecosystem == "PyPI" else pkg_name) != norm:
             continue
         for rng in affected.get("ranges", []) or []:
+            if rng.get("type") == "GIT":  # a commit hash, not a release to upgrade to
+                continue
             fixed.extend(ev["fixed"] for ev in rng.get("events", []) if "fixed" in ev)
     return list(dict.fromkeys(fixed))
 
@@ -229,6 +379,7 @@ def fetch_vuln_record(
     if cached is not None:
         return cached
     try:
+        cancellation.check()  # a cancelled run stops between lookups
         resp = client.get(OSV_VULN_URL.format(id=quote(vuln_id, safe="")))
         if resp.status_code != 200:
             return None
@@ -251,8 +402,9 @@ def build_vulnerabilities(
     detail_budget = MAX_VULN_DETAIL_LOOKUPS
     for (ecosystem, name, version), ids in ids_by_package.items():
         for vuln_id in ids:
-            record = None
-            if detail_budget > 0:
+            # A cached record is free: only network lookups spend the budget.
+            record = cache.get_vuln(vuln_id) if cache else None
+            if record is None and detail_budget > 0:
                 record = fetch_vuln_record(client, vuln_id, cache)
                 detail_budget -= 1
             vulns.append(
@@ -275,6 +427,7 @@ def _deps_dev_get(client: httpx.Client, url: str, what: str) -> tuple[dict[str, 
     """`(body, definite)`: definite is False for a failure worth retrying later
     (network error, rate limit, 5xx), so the cache doesn't keep it."""
     try:
+        cancellation.check()  # a cancelled run stops between lookups
         resp = client.get(url)
         if resp.status_code == 200:
             body = resp.json()
@@ -288,11 +441,83 @@ def _deps_dev_get(client: httpx.Client, url: str, what: str) -> tuple[dict[str, 
     return None, False
 
 
+def source_repository(body: dict[str, Any]) -> str | None:
+    """The GitHub repository ("owner/name") deps.dev links a version to, if any."""
+    for project in body.get("relatedProjects") or []:
+        if not isinstance(project, dict) or project.get("relationType") != "SOURCE_REPO":
+            continue
+        key = str((project.get("projectKey") or {}).get("id") or "").removesuffix(".git")
+        if match := _GITHUB_PROJECT.match(key):
+            return f"{match.group(1)}/{match.group(2)}"
+    return None
+
+
+def query_archived(
+    repos: list[str],
+    token: str,
+    *,
+    timeout: float,
+    cache: DependencyLookupCache | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, bool]:
+    """Whether each GitHub repository ("owner/name") is archived, from batched
+    GraphQL queries (50 repositories a request). Needs a token: without one, or
+    when a request fails, the unanswered repositories are left out (unknown, not
+    "not archived"). A repository GitHub doesn't know is left out too."""
+    answers: dict[str, bool] = {}
+    missing = []
+    for repo in dict.fromkeys(repos):
+        cached = cache.get_archived(repo) if cache else None
+        if cached is None:
+            missing.append(repo)
+        else:
+            answers[repo] = cached
+    if not missing or not token:
+        return answers
+    owned = client is None
+    client = client or httpx.Client(timeout=timeout, headers={"User-Agent": "drrepo"})
+    try:
+        for start in range(0, len(missing), _ARCHIVED_BATCH_SIZE):
+            batch = missing[start : start + _ARCHIVED_BATCH_SIZE]
+            # Names come from _GITHUB_PROJECT (no quotes or backslashes), and are
+            # sent as JSON strings inside the query all the same.
+            fields = " ".join(
+                f"r{i}: repository(owner: {json.dumps(r.split('/')[0])}, "
+                f"name: {json.dumps(r.split('/')[1])}) {{ isArchived }}"
+                for i, r in enumerate(batch)
+            )
+            cancellation.check()
+            try:
+                resp = client.post(
+                    GITHUB_GRAPHQL_URL,
+                    json={"query": f"query {{ {fields} }}"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                body = resp.json() if resp.status_code == 200 else None
+            except (httpx.HTTPError, ValueError) as e:
+                logger.warning(f"GitHub archived-repository lookup failed: {e}")
+                break
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, dict):
+                logger.warning(f"GitHub archived-repository lookup failed: HTTP {resp.status_code}")
+                break
+            for i, repo in enumerate(batch):
+                entry = data.get(f"r{i}")
+                if isinstance(entry, dict) and isinstance(entry.get("isArchived"), bool):
+                    answers[repo] = entry["isArchived"]
+                    if cache:
+                        cache.set_archived(repo, entry["isArchived"])
+    finally:
+        if owned:
+            client.close()
+    return answers
+
+
 def version_metadata(
     client: httpx.Client, pkg: Package, cache: DependencyLookupCache | None = None
 ) -> dict[str, Any] | None:
-    """deps.dev facts about one exact version: `{license, deprecated, deprecated_reason}`,
-    or None when deps.dev doesn't cover the ecosystem or the lookup failed."""
+    """deps.dev facts about one exact version: `{license, deprecated, deprecated_reason,
+    source_repo}`, or None when deps.dev doesn't cover the ecosystem or the lookup failed."""
     ecosystem, name, version = pkg
     hit, meta = cache.get_version_meta(pkg) if cache else (False, None)
     if hit:
@@ -313,6 +538,7 @@ def version_metadata(
             "license": licenses[0] if licenses else None,
             "deprecated": bool(body.get("isDeprecated")),
             "deprecated_reason": one_line(body.get("deprecatedReason"), 300),
+            "source_repo": source_repository(body),
         }
     if cache and definite:
         cache.set_version_meta(pkg, meta)
@@ -381,8 +607,11 @@ def query_maintenance(
     packages: list[Package],
     cache: DependencyLookupCache | None = None,
     now: datetime | None = None,
+    archived: Callable[[list[str]], dict[str, bool]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Upstream deprecation and the newest release per package (deps.dev ecosystems only)."""
+    """Upstream deprecation, the newest release and (with `archived`, given the
+    source repositories) whether the source repository is archived, per package
+    (deps.dev ecosystems only)."""
     now = now or datetime.now(UTC)
     results: list[dict[str, Any]] = []
     covered = [p for p in packages if p[0] in _DEPS_DEV_SYSTEM][:MAX_MAINTENANCE_LOOKUPS]
@@ -402,8 +631,16 @@ def query_maintenance(
                 "last_release": last_release,
                 "days_since_release": _days_since(last_release, now),
                 "latest_version": (package_meta or {}).get("latest_version"),
+                "source_repo": (version_meta or {}).get("source_repo"),
+                "archived": None,
             }
         )
+    repos = [str(r["source_repo"]) for r in results if r["source_repo"]]
+    if archived is not None and repos:
+        answers = archived(repos)
+        for r in results:
+            if r["source_repo"] in answers:
+                r["archived"] = answers[r["source_repo"]]
     return results
 
 
@@ -421,8 +658,13 @@ _PYPI_IMPORT_ALIASES = {
     "protobuf": ("google.protobuf",),
     "msgpack-python": ("msgpack",),
 }
-_PY_SUFFIXES = {".py", ".pyi"}
-_JS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+# Source files each ecosystem's imports are looked for in.
+_IMPORT_SUFFIXES = {
+    "PyPI": {".py", ".pyi"},
+    "npm": {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"},
+    "Go": {".go"},
+    "crates.io": {".rs"},
+}
 _MAX_IMPORT_SCAN_FILES = 5000
 
 
@@ -438,6 +680,11 @@ def _import_pattern(ecosystem: str, name: str) -> re.Pattern[str] | None:
     if ecosystem == "npm":
         quoted = re.escape(name)
         return re.compile(rf"""(?:require\(|from\s+|import\s*\(?)\s*['"]{quoted}(?:/[^'"]*)?['"]""")
+    if ecosystem == "Go":  # an import path is the module or one of its packages
+        return re.compile(rf"""["`]{re.escape(name)}(?:/[^"`]*)?["`]""")
+    if ecosystem == "crates.io":  # `use serde_json::...`, `serde_json::to_string(...)`
+        crate = re.escape(name.replace("-", "_"))
+        return re.compile(rf"(?<![\w:]){crate}::|\bextern\s+crate\s+{crate}\b")
     return None
 
 
@@ -452,10 +699,7 @@ def import_evidence(root: Path, packages: list[tuple[str, str]]) -> dict[tuple[s
             break
         suffix = path.suffix.lower()
         relevant = [
-            (pkg, p)
-            for pkg, p in patterns.items()
-            if (pkg[0] == "PyPI" and suffix in _PY_SUFFIXES)
-            or (pkg[0] == "npm" and suffix in _JS_SUFFIXES)
+            (pkg, p) for pkg, p in patterns.items() if suffix in _IMPORT_SUFFIXES.get(pkg[0], ())
         ]
         if not relevant:
             continue
@@ -486,7 +730,8 @@ def collect_dependency_audit(
             name=NAME, status=CollectorStatus.SKIPPED, detail="No local clone available"
         )
 
-    deps, manifests = discover(root)
+    found = discover(root)
+    deps, manifests = found.deps, found.manifests
     # Runtime packages first, so caps (OSV batch, license lookups) drop dev tooling first.
     packages = sorted(deps.packages, key=lambda p: p in deps.dev)[:MAX_PACKAGES]
     runtime = [p for p in packages if p not in deps.dev]
@@ -495,6 +740,7 @@ def collect_dependency_audit(
         "dev_packages": len(packages) - len(runtime),
         "unpinned": deps.unpinned,
         "manifests": manifests,
+        "unsupported": found.unsupported,
         "license_policy": {"deny": list(config.license_deny), "allow": list(config.license_allow)},
         "packages": [
             {
@@ -553,7 +799,18 @@ def collect_dependency_audit(
         if config.enable_maintenance_audit:
             try:
                 # Shares the license pass's version lookups through the cache.
-                maintenance = query_maintenance(client, runtime, lookup_cache)
+                maintenance = query_maintenance(
+                    client,
+                    runtime,
+                    lookup_cache,
+                    archived=lambda repos: query_archived(
+                        repos,
+                        config.github_token,
+                        timeout=config.collector_timeout_seconds,
+                        cache=lookup_cache,
+                        client=http_client,
+                    ),
+                )
             except Exception as e:
                 logger.warning(f"deps.dev maintenance audit failed: {e}")
                 degraded.append(f"maintenance audit failed ({type(e).__name__})")

@@ -20,6 +20,7 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any, TypeVar
 
+from drrepo import cancellation
 from drrepo.errors import BudgetExhaustedError, CircuitOpenError
 from drrepo.log import logger
 
@@ -45,6 +46,12 @@ class CircuitBreaker:
                Success closes the circuit, failure re-opens it, and callers that
                arrive while the probe is in flight are rejected -- so a dead
                provider is never hit by a burst of parallel probes.
+
+    An error in `neutral` means the provider answered but the reply didn't parse
+    (the LLM breaker passes `ValueError`, which covers pydantic's ValidationError
+    and LangChain's OutputParserException): it neither counts as a failure nor
+    closes the circuit. A BaseException (a cancelled run, KeyboardInterrupt) never
+    counts.
     """
 
     def __init__(
@@ -53,6 +60,7 @@ class CircuitBreaker:
         timeout: float = 60,
         expected_exception: type[BaseException] = Exception,
         name: str = "circuit",
+        neutral: tuple[type[BaseException], ...] = (),
     ):
         if failure_threshold < 1:
             raise ValueError("failure_threshold must be >= 1")
@@ -60,6 +68,7 @@ class CircuitBreaker:
         self.timeout = timeout
         self.expected_exception = expected_exception
         self.name = name
+        self.neutral = neutral
 
         self.failure_count = 0
         self.last_failure_time: float | None = None
@@ -77,13 +86,12 @@ class CircuitBreaker:
         is_probe = self._admit()
         try:
             result = func(*args, **kwargs)
-        except self.expected_exception:
-            self._on_failure(is_probe)
-            raise
-        except BaseException:
-            # Not a counted failure (e.g. KeyboardInterrupt), but a probe slot
-            # must never leak or the breaker would reject forever.
-            if is_probe:
+        except BaseException as error:
+            if isinstance(error, self.expected_exception) and not isinstance(error, self.neutral):
+                self._on_failure(is_probe)
+            elif is_probe:
+                # Not a counted failure, but a probe slot must never leak or the
+                # breaker would reject forever.
                 with self._lock:
                     self._probe_in_flight = False
             raise
@@ -132,12 +140,24 @@ class CircuitBreaker:
                     logger.error(f"CircuitBreaker '{self.name}': opening circuit")
                 self.state = CircuitState.OPEN
 
-    def reset(self) -> None:
+    def is_rejecting(self) -> bool:
+        """Whether a call now would be rejected without reaching the provider."""
         with self._lock:
-            self.failure_count = 0
-            self.last_failure_time = None
-            self.state = CircuitState.CLOSED
-            self._probe_in_flight = False
+            if self.state == CircuitState.OPEN:
+                elapsed = time.monotonic() - (self.last_failure_time or 0.0)
+                return elapsed < self.timeout
+            return self.state == CircuitState.HALF_OPEN and self._probe_in_flight
+
+    def trip(self) -> None:
+        """Open the circuit now: the provider said it can't serve calls for a while
+        (a daily quota, no credits, a rejected key), so counting to the threshold
+        would only spend more failed calls."""
+        with self._lock:
+            if self.state != CircuitState.OPEN:
+                logger.error(f"CircuitBreaker '{self.name}': opening circuit")
+            self.failure_count = max(self.failure_count, self.failure_threshold)
+            self.last_failure_time = time.monotonic()
+            self.state = CircuitState.OPEN
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
@@ -163,9 +183,13 @@ def retry_with_backoff(
 ) -> Callable[[F], F]:
     """Retry the decorated function with exponential backoff.
 
-    Up to `max_retries + 1` calls; delays are `initial_delay * backoff_factor**n`
-    capped at `max_delay`. `should_retry(e) -> False` re-raises immediately, for
-    errors that can't succeed on a second try (bad credentials, 404s).
+    Up to `max_retries + 1` calls; delays are `initial_delay * backoff_factor**n`,
+    or the error's `retry-after` hint when it has one, capped at `max_delay`.
+    `should_retry(e) -> False` re-raises immediately, for errors that can't succeed
+    on a second try (bad credentials, 404s).
+
+    Failures are logged by type and HTTP status only, with the raw error at INFO:
+    a provider's message can carry an account id, and WARNING reaches the console.
     """
 
     def decorator(func: F) -> F:
@@ -179,14 +203,20 @@ def retry_with_backoff(
                     if not retryable or attempt >= max_retries:
                         if retryable:
                             logger.error(
-                                f"{func.__name__} failed after {max_retries + 1} attempts: {e}"
+                                f"{func.__name__} failed after {max_retries + 1} attempts: "
+                                f"{error_brief(e)}"
                             )
+                            logger.info(f"{func.__name__}: raw error: {e!r}")
                         raise
-                    wait = min(initial_delay * (backoff_factor**attempt), max_delay)
+                    hinted = retry_after_seconds(e)
+                    backoff = initial_delay * (backoff_factor**attempt)
+                    wait = min(hinted if hinted is not None else backoff, max_delay)
                     logger.warning(
-                        f"{func.__name__} attempt {attempt + 1}/{max_retries + 1} failed: {e}. Retrying in {wait:.1f}s"
+                        f"{func.__name__} attempt {attempt + 1}/{max_retries + 1} failed: "
+                        f"{error_brief(e)}. Retrying in {wait:.1f}s"
                     )
-                    time.sleep(wait)
+                    logger.info(f"{func.__name__}: raw error: {e!r}")
+                    cancellation.sleep(wait)  # a cancelled run stops waiting at once
                 else:
                     if attempt > 0:
                         logger.info(f"{func.__name__} succeeded on attempt {attempt + 1}")
@@ -198,17 +228,39 @@ def retry_with_backoff(
     return decorator
 
 
-_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
+def retry_after_seconds(error: BaseException) -> float | None:
+    """The provider's `retry-after` hint on a rate-limit error, in seconds, if it gave one."""
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("retry-after")
+        return max(0.0, float(value)) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def error_brief(error: BaseException) -> str:
+    """`error`'s type and HTTP status, without its message (safe for the console)."""
+    status = _http_status(error)
+    return type(error).__name__ + (f" (HTTP {status})" if isinstance(status, int) else "")
+
+
+# 402: out of credits (OpenRouter); no retry within a run tops the account up.
+_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404, 413, 422})
 # A 400 that blames the model's own output, not the request: the provider
-# rejected a malformed tool call the model generated (Groq: "tool_use_failed").
+# rejected a malformed tool call the model generated (Groq: "tool_use_failed"),
+# or reasoning text where a tool call should be (Groq: "output_parse_failed").
 # Sampling again usually succeeds.
 _MODEL_OUTPUT_ERRORS = (
     "tool_use_failed",
+    "output_parse_failed",
     "tool call validation failed",
     "failed to call a function",
 )
 # A 429 for a daily quota won't clear within a run: retrying only burns time.
-_DAILY_QUOTA_ERRORS = ("tokens per day", "requests per day", "(tpd)", "(rpd)")
+# Groq: "tokens per day (TPD)"; OpenRouter: "Rate limit exceeded: free-models-per-day".
+_DAILY_QUOTA_ERRORS = ("tokens per day", "requests per day", "(tpd)", "(rpd)", "per-day")
 
 
 def _http_status(error: BaseException) -> object:
@@ -216,6 +268,26 @@ def _http_status(error: BaseException) -> object:
     if status is None:
         status = getattr(getattr(error, "response", None), "status_code", None)
     return status
+
+
+def is_daily_quota_error(error: BaseException) -> bool:
+    """True for a 429 that names a daily quota, which won't reset within a run."""
+    message = str(error).lower()
+    return _http_status(error) == 429 and any(m in message for m in _DAILY_QUOTA_ERRORS)
+
+
+# Statuses that mean the account can't be served this run, whatever is retried.
+_ACCOUNT_HTTP_STATUSES = frozenset({401, 402, 403})
+
+
+def is_account_error(error: BaseException) -> bool:
+    """True when the provider refuses the account rather than the request: a
+    rejected key, no credits, no access, or a daily quota. Another provider may
+    still serve the call (see `LLMRuntime.fallback`)."""
+    status = _http_status(error)
+    return is_daily_quota_error(error) or (
+        isinstance(status, int) and status in _ACCOUNT_HTTP_STATUSES
+    )
 
 
 def is_model_output_error(error: BaseException) -> bool:
@@ -228,8 +300,8 @@ def is_model_output_error(error: BaseException) -> bool:
 def is_retryable_llm_error(error: BaseException) -> bool:
     """False for LLM errors that fail identically on every retry.
 
-    An open circuit and HTTP 400/401/403/404/413/422 (bad request, auth, too
-    large) are permanent for the run; retrying only burns backoff. Rate limits
+    An open circuit and HTTP 400/401/402/403/404/413/422 (bad request, auth,
+    out of credits, too large) are permanent for the run; retrying only burns backoff. Rate limits
     (429, except a daily quota), 5xx, and a 400 caused by a malformed tool call
     the model generated are retried. Duck-typed on `status_code` so it works for the Groq and
     OpenAI SDKs without importing either.
@@ -238,8 +310,7 @@ def is_retryable_llm_error(error: BaseException) -> bool:
         return False
     if is_model_output_error(error):
         return True
-    status = _http_status(error)
-    message = str(error).lower()
-    if status == 429 and any(m in message for m in _DAILY_QUOTA_ERRORS):
+    if is_daily_quota_error(error):
         return False
+    status = _http_status(error)
     return not (isinstance(status, int) and status in _PERMANENT_HTTP_STATUSES)

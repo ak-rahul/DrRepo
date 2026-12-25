@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -81,6 +82,11 @@ def tool_command(name: str, config: Config) -> str | None:
     """What to launch for scanner `name`: its host path, or, in container mode,
     just the name (the image has it on PATH; the host needn't)."""
     return name if config.scanner_isolation == "container" else find_executable(name)
+
+
+def _devnull(config: Config) -> str:
+    """An always-empty file: the host's, or the scanner image's in container mode."""
+    return "/dev/null" if config.scanner_isolation == "container" else os.devnull
 
 
 def _run(
@@ -160,11 +166,24 @@ def run_ruff(
     return ScanResult("ruff", True, findings)
 
 
+# Bandit tests that say nothing about the code's safety: B101 (assert, the norm in
+# tests), B404 (the file imports subprocess) and B603 (a subprocess call without a
+# shell, which is the safe form). They fired on nearly every repository that runs a
+# command and, being many, outweighed real findings.
+BANDIT_SKIPS = "B101,B404,B603"
+
+
 def run_bandit(
     root: Path, target: Path | None = None, timeout: int = 120, config: Config | None = None
 ) -> ScanResult:
     target_arg = _target_arg(root, target or root)
-    args = ["-f", "json", "-q", "--skip", "B101", "-x", _BANDIT_EXCLUDES]
+    config = config or Config()
+    # `--ini` with an empty file: bandit would otherwise load any `.bandit` file in
+    # the tree, and one setting `tests: B105` (or two of them, an error) blinds it.
+    args = ["-f", "json", "-q", "--ini", _devnull(config), "--skip", BANDIT_SKIPS]
+    args += ["-x", _BANDIT_EXCLUDES]
+    if not config.trust_repo_suppressions:
+        args.append("--ignore-nosec")  # inline `# nosec` is the repository's own suppression
     args += ["-r", target_arg] if (target or root).is_dir() else [target_arg]
     stdout, err = _run("bandit", args, root, timeout, config)
     if err:
@@ -217,6 +236,12 @@ def run_semgrep(
             "--quiet",
             "--metrics=off",
             "--disable-version-check",
+            # The repository's .gitignore files don't choose the targets either:
+            # semgrep then neither calls git nor reads them (its docs: tracked
+            # files are scanned anyway, but nothing here should depend on that).
+            "--no-git-ignore",
+            # Inline `# nosemgrep` comments are the repository's own suppressions.
+            *([] if config is not None and config.trust_repo_suppressions else ["--disable-nosem"]),
             f"--timeout={max(5, timeout // 4)}",
             target_arg,
         ],

@@ -67,6 +67,19 @@ class TestFileTools:
         assert tools["find_files"].invoke({"glob": "docs/*"}) == "docs/guide.md"
         assert tools["find_files"].invoke({"glob": "../*"}).startswith("ERROR")
 
+    def test_globstar_matches_no_directory_too(self, make_repo):
+        """`**/` matches zero or more directories, as in shell globstar: the glob
+        models use most must find root-level files too."""
+        root = make_repo({"pyproject.toml": "", "src/a.py": "", "src/pkg/b.py": "x = 1"})
+        tools = {t.name: t for t in make_file_tools(str(root))}
+        assert tools["find_files"].invoke({"glob": "**/*.toml"}) == "pyproject.toml"
+        assert tools["find_files"].invoke({"glob": "src/**/*.py"}).splitlines() == [
+            "src/a.py",
+            "src/pkg/b.py",
+        ]
+        out = tools["search_code"].invoke({"pattern": "x = 1", "glob": "**/b.py"})
+        assert out.startswith("src/pkg/b.py:1:")
+
     def test_search_code_skips_vendored_and_filters(self, tools):
         out = tools["search_code"].invoke({"pattern": r"os\.system"})
         assert out == "src/app.py:4: os.system('ls')"
@@ -207,6 +220,20 @@ class TestGitHistoryTool:
         tool.invoke({"path": "src/auth.py"})
         repo.get_commits.assert_called_once_with(sha="c" * 40, path="src/auth.py")
 
+    def test_a_rejected_token_falls_back_to_anonymous(self, monkeypatch):
+        from github import GithubException
+
+        repo = MagicMock()
+        repo.get_commits.return_value = []
+        rejected = MagicMock(get_repo=MagicMock(side_effect=GithubException(401, {}, None)))
+        anonymous = MagicMock(get_repo=MagicMock(return_value=repo))
+        monkeypatch.setattr(
+            tools_module, "make_github_client", lambda t: rejected if t else anonymous
+        )
+        [tool] = tools_module.make_git_history_tools("octo/demo", Config(github_token="stale"))
+        assert tool.invoke({"path": "src/auth.py"}) == "No commit history found for 'src/auth.py'"
+        anonymous.get_repo.assert_called_once_with("octo/demo")
+
 
 class TestRegistry:
     def test_families_and_availability(self, repo):
@@ -225,3 +252,78 @@ class TestRegistry:
         ) == ["query_osv"]
         with pytest.raises(ValueError):
             build_tools(("shell",), clone_root=None, config=Config())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "\\\\attacker\\share\\x",  # UNC: resolving it would contact the host (NTLM leak)
+        "//attacker/share/x",
+        "\\\\?\\C:\\Windows",
+        "C:/Windows/win.ini",
+        "C:relative",
+        "/etc/passwd",
+        "src/../README.md",
+        "file.txt:stream",
+    ],
+)
+def test_unsafe_paths_are_refused_before_any_filesystem_call(tmp_path, monkeypatch, path):
+    from pathlib import Path as RealPath
+
+    from drrepo.agents.tools import PathEscapesSandboxError, resolve_safe_path
+
+    resolved: list[str] = []
+    original = RealPath.resolve
+
+    def spy(self, *args, **kwargs):
+        resolved.append(str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RealPath, "resolve", spy)
+    with pytest.raises(PathEscapesSandboxError):
+        resolve_safe_path(tmp_path, path)
+    assert resolved == [str(tmp_path)]  # only the root itself was resolved
+
+
+def test_long_globs_are_refused():
+    from drrepo.agents.tools import MAX_GLOB_LENGTH, PathEscapesSandboxError, _safe_glob
+
+    with pytest.raises(PathEscapesSandboxError):
+        _safe_glob("*" * (MAX_GLOB_LENGTH + 1))
+
+
+def test_secrets_are_redacted_before_a_tool_cuts_its_output(tmp_path, monkeypatch):
+    # A key across read_file's cut point must not leave its first characters behind.
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    monkeypatch.setattr(tools_module, "MAX_READ_CHARS", 30)
+    (tmp_path / "a.py").write_text(f'TOKEN = "{key}"\n', encoding="utf-8")
+    tools = {t.name: t for t in make_file_tools(str(tmp_path))}
+    out = tools["read_file"].invoke({"path": "a.py"})
+    assert "ghp_" not in out and key[:12] not in out
+    # search_code cuts each hit at 200 characters.
+    (tmp_path / "b.py").write_text("x = 1;" * 30 + f' t = "{key}"\n', encoding="utf-8")
+    hit = tools["search_code"].invoke({"pattern": "x = 1"})
+    assert "ghp_" not in hit
+
+
+def test_read_file_and_search_see_a_key_header_from_inside_the_key(tmp_path):
+    import base64
+
+    body = base64.b64encode(bytes(range(256)) * 3).decode()
+    lines = [body[i : i + 64] for i in range(0, len(body), 64)]
+    dash, label = "-" * 5, "RSA " + "PRIVATE KEY"  # split: the pre-commit key hook
+    text = "\n".join([f"{dash}BEGIN {label}{dash}", *lines, f"{dash}END {label}{dash}"])
+    (tmp_path / "server.key").write_text(text + "\n", encoding="utf-8")
+    tools = {t.name: t for t in make_file_tools(str(tmp_path))}
+    part = tools["read_file"].invoke({"path": "server.key", "start_line": 3, "end_line": 3})
+    assert lines[1] not in part and part.startswith("    3| ")
+    assert tools["search_code"].invoke({"pattern": lines[1][:8]}) == "No matches found"
+
+
+def test_search_code_cannot_guess_a_secret_one_character_at_a_time(tmp_path):
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    (tmp_path / "a.py").write_text(f'TOKEN = "{key}"\n', encoding="utf-8")
+    search = {t.name: t for t in make_file_tools(str(tmp_path))}["search_code"]
+    assert search.invoke({"pattern": key[:6]}) == "No matches found"
+    assert search.invoke({"pattern": "ghp_"}) == "No matches found"
+    assert "a.py:1" in search.invoke({"pattern": "TOKEN"})  # the line itself still matches

@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# DrRepo image: Streamlit UI by default; the same image runs the CLI by
-# overriding the command (see docker-compose.yml).
+# DrRepo image: the CLI. With a terminal attached (`docker run -it`) bare
+# `drrepo` opens the terminal UI; `drrepo audit <url>` runs one audit (see
+# docker-compose.yml).
 
 # ---- build stage: resolve and install dependencies with uv -------------------
 FROM ghcr.io/astral-sh/uv:python3.12-trixie-slim AS builder
@@ -47,16 +48,13 @@ WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /opt/uv-tools /opt/uv-tools
 RUN install -d -o 1000 -g 1000 /app/reports /app/logs
+# Reports and logs stay in /app (the compose volumes), not a per-user folder.
+ENV DATA_DIR=/app
 
 ENV PATH="/app/.venv/bin:/opt/uv-tools/bin:$PATH"     PYTHONUNBUFFERED=1     PYTHONDONTWRITEBYTECODE=1
 
 USER 1000:1000
 
-# 8501 Streamlit UI
-EXPOSE 8501
-
-# Python instead of curl: one less package (and CVE surface) in the image.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=5)"]
-
-# Credentials are supplied at runtime (--env-file / compose env_file); none are baked in.
-CMD ["drrepo", "ui", "--host", "0.0.0.0", "--port", "8501", "--headless"]
+# No server, so no port and no health check. Credentials are supplied at
+# runtime (--env-file / compose env_file); none are baked in.
+CMD ["drrepo"]

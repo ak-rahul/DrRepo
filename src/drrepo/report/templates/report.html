@@ -28,6 +28,8 @@ h1 { font-size: 26px; margin: 0 0 4px; }
 h2 { font-size: 19px; margin: 36px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 h3 { font-size: 15px; margin: 0 0 6px; }
 .muted { color: var(--muted); }
+.notice { margin: 16px 0 0; padding: 10px 14px; border-left: 3px solid var(--line); background: var(--panel); }
+.notice.warn { border-left-color: var(--high); }
 .mono, code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 13px; }
 pre { background: var(--code); padding: 10px 12px; border-radius: 6px; overflow-x: auto;
   white-space: pre-wrap; word-break: break-word; margin: 6px 0; }
@@ -90,6 +92,10 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
   </div>
 </div>
 
+{% if llm_notice %}
+<p class="notice text{% if llm_notice[1] %} warn{% endif %}">{% if llm_notice[1] %}<strong>Warning:</strong> {% endif %}{{ llm_notice[0] }}</p>
+{% endif %}
+
 <div class="counts">
   {% for sev in severities %}
   <span><span class="sev sev-{{ sev }}">{{ sev }}</span> {{ counts.get(sev, 0) }}</span>
@@ -130,6 +136,19 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
 <ul class="plain">{% for win in quick_wins %}<li class="text">{{ win }}</li>{% endfor %}</ul>
 {% endif %}
 
+{% if fixes %}
+<h2>Suggested fixes ({{ fixes|length }})</h2>
+<p class="text">Proposed by a model and checked to match the cited file. Review before applying.</p>
+{% for fix in fixes %}
+<details class="panel">
+  <summary><span class="sev sev-{{ fix.severity }}">{{ fix.severity }}</span> {{ fix.title }}
+    {% set link = permalink(fix.file, fix.line) %}<span class="mono">{% if link %}<a href="{{ link }}">{{ fix.file }}:{{ fix.line }}</a>{% else %}{{ fix.file }}:{{ fix.line }}{% endif %}</span></summary>
+  <p class="text">{{ fix.explanation }}</p>
+  <pre>{{ fix.patch }}</pre>
+</details>
+{% endfor %}
+{% endif %}
+
 <h2>Issues ({{ report.issues|length }})</h2>
 {% for sev in severities %}
 {% set group = by_severity[sev] %}
@@ -139,7 +158,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
   <div class="body">
   {% for issue in group %}
     <div class="issue">
-      <h3 class="text">{{ issue.title }}{% if issue.occurrences > 1 %} <span class="badge">×{{ issue.occurrences }}</span>{% endif %}</h3>
+      <h3 class="text">{{ issue.title }}{% if issue | count_suffix %} <span class="badge">×{{ issue.occurrences }}</span>{% endif %}</h3>
       <div class="meta">
         {{ label(issue.category) }} · {{ issue.source }}{% if issue.rule_id %} · {{ issue.rule_id }}{% endif %}
         {% if location(issue) %} · {% set link = permalink(issue.file, issue.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{{ location(issue) }}</a>{% else %}<span class="mono">{{ location(issue) }}</span>{% endif %}{% endif %}
@@ -149,7 +168,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
       <div class="text"><strong>Fix:</strong> {{ issue.recommendation }}</div>
       {% if issue.locations|length > 1 %}
       <div class="meta">Also at:
-        {% for loc in issue.locations[1:10] %}{% set link = permalink(loc.file, loc.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{% else %}<span class="mono">{% endif %}{{ loc.file }}{% if loc.line %}:{{ loc.line }}{% endif %}{% if link %}</a>{% else %}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+        {% for loc in issue.locations[1:10] %}{% set link = permalink(loc.file, loc.line) %}{% if link %}<a class="mono" href="{{ link }}" rel="noopener noreferrer">{% else %}<span class="mono">{% endif %}{{ loc.file }}{% if loc.line %}:{{ loc.line }}{% endif %}{% if link %}</a>{% else %}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}{% set more = [issue.occurrences or 1, issue.locations|length]|max - [issue.locations|length, 10]|min %}{% if more > 0 %}, and {{ more }} more{% endif %}
       </div>
       {% endif %}
     </div>

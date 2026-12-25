@@ -14,12 +14,13 @@ rejects the call as "not in request.tools".
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from drrepo.agents import prompts
-from drrepo.agents.llm import LLMRuntime
+from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.log import logger
 from drrepo.models import Category, CategoryPlan, InvestigationDepth, InvestigationPlan
 from drrepo.untrusted import fence, one_line
@@ -68,15 +69,21 @@ class LeadInvestigator:
         if max_units <= 0:
             return InvestigationPlan.all_shallow("token budget allows no investigations this run")
 
+        # Compact JSON, as for investigations: indentation costs about a quarter more.
+        signals = json.dumps(recon_summary, separators=(",", ":"), default=str)
         prompt = (
-            f"Recon signals:\n{fence('SIGNALS', json.dumps(recon_summary, indent=2, default=str))}\n\n"
+            f"Recon signals:\n{fence('SIGNALS', signals)}\n\n"
             + (f"User context: {user_context.strip()}\n\n" if user_context.strip() else "")
             + f"Budget: {max_units} units (deep costs 2, lite costs 1, shallow is free)."
         )
         try:
             result = self._llm.structured(InvestigationPlanOutput, prompts.planner_prompt(), prompt)
         except Exception as e:
-            logger.error(f"Lead Investigator planning failed, defaulting to all-shallow: {e}")
+            log_llm_failure(
+                "Lead Investigator planning failed, defaulting to all-shallow",
+                e,
+                level=logging.ERROR,
+            )
             return InvestigationPlan.all_shallow(
                 f"planner unavailable ({type(e).__name__}); defaulted to shallow"
             )

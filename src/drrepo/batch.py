@@ -16,6 +16,7 @@ leaderboard shows each repository's change since the previous run.
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
     from drrepo.service import AnalysisService
 
 GITHUB_API = "https://api.github.com"
+# A GitHub user or organization login: it goes into an API path (with the token)
+# and into output file names, so nothing else is let through.
+GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 MAX_REPOSITORIES = 200
 _PAGE_SIZE = 100
 
@@ -50,7 +54,8 @@ class BatchResult:
 
     @property
     def score(self) -> float | None:
-        return float(self.report["overall_score"]) if self.report else None
+        score = (self.report or {}).get("overall_score")  # None: no category assessed
+        return float(score) if score is not None else None
 
 
 def _pages(
@@ -78,6 +83,10 @@ def _pages(
                 f"GitHub API {response.status_code} listing {owner}'s repositories{hint}"
             )
         batch = response.json()
+        if not isinstance(batch, list):
+            raise RepositoryListError(
+                f"unexpected GitHub API answer listing {owner}'s repositories"
+            )
         repos += batch
         if len(batch) < _PAGE_SIZE:
             break
@@ -95,6 +104,8 @@ def list_repositories(
     http_client: httpx.Client | None = None,
 ) -> list[str]:
     """Public repository URLs of an organization (or, failing that, a user), newest push first."""
+    if not GITHUB_OWNER_RE.match(owner):
+        raise RepositoryListError(f"not a GitHub user or organization name: {owner!r}")
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "drrepo"}
     if config.github_token:
         headers["Authorization"] = f"Bearer {config.github_token}"
@@ -129,14 +140,16 @@ def run_batch(
     workers: int = 2,
     deep: bool = False,
     progress: Callable[[str], None] | None = None,
+    llm: bool = True,
 ) -> list[BatchResult]:
-    """Analyze every URL, `workers` at a time. Results keep the input order."""
+    """Analyze every URL, `workers` at a time. Results keep the input order.
+    `llm=False` makes every run deterministic (no LLM call at all)."""
 
     def one(url: str) -> BatchResult:
         if progress:
             progress(f"Analyzing {url}")
         try:
-            report = service.analyze(url, deep=deep)
+            report = service.analyze(url, deep=deep, llm=llm)
         except Exception as e:  # one repository never fails the batch
             logger.warning(f"Batch: {url} failed: {type(e).__name__}: {e}")
             return BatchResult(url, error=f"{type(e).__name__}: {e}")
@@ -175,7 +188,22 @@ def leaderboard(results: list[BatchResult]) -> list[dict[str, Any]]:
 
 
 def _cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
+    """Repository or error text for one table cell: sanitized, nothing live."""
+    from drrepo.report.exporters import _inert
+
+    return _inert(text)
+
+
+def _repo_link(name: str, url: str) -> str:
+    """`name` linked to its GitHub page, or plain when `url` isn't one."""
+    from drrepo.report.links import GITHUB_REPO_URL
+
+    return f"[{_cell(name)}]({url})" if GITHUB_REPO_URL.match(url) else _cell(name)
+
+
+def _failure(error: str | None) -> str:
+    """The score cell of a repository without a score."""
+    return f"failed: {_cell(error[:120])}" if error else "no category assessed"
 
 
 def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
@@ -194,8 +222,8 @@ def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
     for rank, row in enumerate(rows, 1):
         if row["score"] is None:
             lines.append(
-                f"| {rank} | {_cell(row['repository'])} | failed: {_cell(str(row['error']))[:120]} |"
-                + " |" * (len(header) - 3)
+                f"| {rank} | {_cell(row['repository'])} "
+                f"| {_failure(row['error'])} |" + " |" * (len(header) - 3)
             )
             continue
         delta = f"{row['delta']:+.1f}" if isinstance(row["delta"], (int, float)) else ""
@@ -206,7 +234,8 @@ def leaderboard_markdown(owner: str, rows: list[dict[str, Any]]) -> str:
             for c in categories
         ]
         lines.append(
-            f"| {rank} | [{_cell(row['repository'])}]({row['url']}) | {row['score']:.1f} ({row['grade']}) "
+            f"| {rank} | {_repo_link(row['repository'], str(row['url']))} "
+            f"| {row['score']:.1f} ({row['grade']}) "
             f"| {delta} | {row['critical']} | {row['high']} | " + " | ".join(scores) + " |"
         )
     return "\n".join(lines) + "\n"

@@ -1,7 +1,7 @@
 """A short-lived cache of clones by commit, so repeat runs and diff mode don't clone twice.
 
-Off by default (`CLONE_CACHE_TTL_SECONDS=0`); worth it for long-running servers
-(`drrepo serve`, the web UI) and for `drrepo diff --deep`, which analyzes the
+Off by default (`CLONE_CACHE_TTL_SECONDS=0`); worth it for repeat
+audits in one terminal UI session and for `drrepo diff --deep`, which analyzes the
 head commit twice. A clone is keyed by repository, commit SHA and depth (a
 history scan fetches more commits). Before cloning, `resolve_commit` asks the
 remote which commit a ref names (`git ls-remote`, nothing downloaded); a hit is
@@ -29,7 +29,7 @@ from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.recon.files import dir_size_mb, remove_tree
 
-_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}\Z")
 _lock = threading.Lock()
 
 

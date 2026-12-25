@@ -2,9 +2,11 @@
 LLM rubric when available.
 
 The score is the README quality metric, minus a bounded penalty (at most
-`DOC_CHECK_MAX_PENALTY` points) for what `recon/doc_checks.py` found: broken
-links and anchors, documented commands that don't exist, and low docstring
-coverage of public Python APIs.
+`DOC_CHECK_MAX_PENALTY` points) for what `recon/doc_checks.py` found (broken
+links and anchors, documented commands that don't exist, low docstring coverage
+of public Python APIs) and for claims `recon/claims.py` found the repository
+contradicts (license, Python version, CI and coverage badges, "zero
+dependencies", "actively maintained").
 """
 
 from __future__ import annotations
@@ -20,8 +22,7 @@ from drrepo.agents.analysts.base import (
     collector_data,
     issue_penalty,
 )
-from drrepo.agents.llm import LLMRuntime
-from drrepo.log import logger
+from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.models import Category, Issue, Location, Severity
 
 _CRITICAL_SECTIONS = {"Installation", "Usage"}
@@ -92,10 +93,38 @@ def doc_check_issues(checks: dict[str, Any] | None, readme_file: str) -> list[Is
     return issues
 
 
+# What to do about each kind of claim that doesn't hold (`recon/claims.py` checks).
+_CLAIM_FIXES = {
+    "license": "Make the README, the package metadata and the LICENSE file name the same license.",
+    "python-version": "State the Python versions the package metadata (requires-python) allows.",
+    "ci-badge": "Point the badge at a workflow that exists, or remove it.",
+    "coverage-badge": "Add tests, or remove the coverage badge.",
+    "zero-dependencies": "Remove the claim, or say which dependencies the package needs.",
+    "maintained": "Say in the README that the project is no longer actively maintained.",
+}
+
+
+def claim_issues(claims: dict[str, Any] | None) -> list[Issue]:
+    """One issue per claim the repository contradicts (the `claims` collector)."""
+    return [
+        Issue(
+            severity=Severity.LOW if m.get("severity") == "low" else Severity.MEDIUM,
+            category=Category.DOCUMENTATION,
+            title=f"Claim doesn't hold: {m['claim']}"[:160],
+            description=f"{m['claim'][:1].upper()}{m['claim'][1:]}, but {m['actual']}.",
+            recommendation=_CLAIM_FIXES.get(m["check"], "Correct the claim."),
+            source="claims",
+            rule_id=f"claim-{m['check']}",
+            locations=[Location(m["file"], m["line"])],
+        )
+        for m in (claims or {}).get("mismatches", [])
+    ]
+
+
 class DocumentationAnalyst(Analyst):
     category = Category.DOCUMENTATION
     tool_families = ("files",)
-    recon_inputs = ("readme", "doc_checks", "github_metadata", "repo_layout")
+    recon_inputs = ("readme", "doc_checks", "claims", "github_metadata", "repo_layout")
     rescore_scale = 60.0
 
     def score_issues(self, recon: Recon, issues: list[Issue]) -> float | None:
@@ -178,7 +207,8 @@ class DocumentationAnalyst(Analyst):
                 )
 
         checks = collector_data(recon, "doc_checks")
-        check_issues = doc_check_issues(checks, readme_file)
+        claims = collector_data(recon, "claims")
+        check_issues = doc_check_issues(checks, readme_file) + claim_issues(claims)
         issues += check_issues
         metric = float(readme.get("quality_score", 0.0))
         penalty = min(DOC_CHECK_MAX_PENALTY, issue_penalty(check_issues))
@@ -196,6 +226,8 @@ class DocumentationAnalyst(Analyst):
             f"Doc checks: {len((checks or {}).get('broken_links', []))} broken links, "
             f"{len((checks or {}).get('missing_commands', []))} documented commands that don't exist, "
             f"docstring coverage {((checks or {}).get('docstrings') or {}).get('coverage')}\n"
+            f"Claims checked: {(claims or {}).get('claims_checked', 'unavailable')}, "
+            f"contradicted: {[m['claim'] for m in (claims or {}).get('mismatches', [])]}\n"
             f"Has docs/ directory: {structure.get('has_docs', 'unknown')}\n"
             f"README excerpt:\n{excerpt}"
         )
@@ -235,7 +267,7 @@ class DocumentationAnalyst(Analyst):
                 clone_root,
             )
         except Exception as e:
-            logger.warning(f"documentation rubric failed ({e}); using README metrics only")
+            log_llm_failure("documentation rubric failed, using README metrics only", e)
             return dataclasses.replace(
                 assessment,
                 notes=[

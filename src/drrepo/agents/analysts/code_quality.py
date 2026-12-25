@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from drrepo import rules
 from drrepo.agents.analysts.base import (
     Analyst,
     Assessment,
@@ -17,17 +18,16 @@ from drrepo.agents.analysts.base import (
     sort_issues,
 )
 from drrepo.models import Category, Issue, Location, Severity
+from drrepo.recon.complexity import VERY_HIGH_CCN
 
 # Real bugs (undefined names, syntax errors, broken comparisons) vs. likely bugs
 # (bugbear) vs. hygiene (unused imports/variables, style).
-_HIGH_PREFIXES = ("E9", "F63", "F7", "F82", "PLE", "syntax-error")
-_MEDIUM_PREFIXES = ("B", "F50", "F52", "F60")
+# ruff rule prefixes scored high and medium: `rules.toml` [code_quality].
+_HIGH_PREFIXES = rules.load().ruff_high_prefixes
+_MEDIUM_PREFIXES = rules.load().ruff_medium_prefixes
 # Penalty per 1k lines of Python that maps to ~37/100.
 _PENALTY_PER_KLOC_SCALE = 30.0
 _ABSOLUTE_SCALE = 80.0
-# Complexity bands: above the collector's threshold (15) is hard to test,
-# above this one is hard to change safely.
-VERY_HIGH_CCN = 30
 DUPLICATION_LOW = 0.05
 DUPLICATION_MEDIUM = 0.15
 MIN_DUPLICATED_LINES = 50
@@ -61,27 +61,30 @@ def complexity_issues(data: dict[str, Any]) -> list[Issue]:
     ccn_floor = int(thresholds.get("ccn", 15))
     nloc_floor = int(thresholds.get("nloc", 100))
     complex_functions: list[dict[str, Any]] = data.get("complex_functions") or []
+    very_floor = int(thresholds.get("very_ccn", VERY_HIGH_CCN))
     total_complex = int(data.get("complex_count", len(complex_functions)))
-    very = [f for f in complex_functions if f["ccn"] > VERY_HIGH_CCN]
-    # Samples are the worst 30, so a count beyond them can only be in the lower band.
-    high = [f for f in complex_functions if f["ccn"] <= VERY_HIGH_CCN]
-    high_count = total_complex - len(very)
+    very = [f for f in complex_functions if f["ccn"] > very_floor]
+    high = [f for f in complex_functions if f["ccn"] <= very_floor]
+    # The samples are only the worst 30: the collector counts the band itself.
+    very_count = int(data.get("very_complex_count", len(very)))
+    high_count = total_complex - very_count
 
     issues = []
     for functions, count, severity, rule, floor in (
-        (very, len(very), Severity.MEDIUM, "very-high-complexity", VERY_HIGH_CCN),
+        (very, very_count, Severity.MEDIUM, "very-high-complexity", very_floor),
         (high, high_count, Severity.LOW, "high-complexity", ccn_floor),
     ):
         if count <= 0:
             continue
+        worst = f" Worst: {_function_list(functions, 'ccn')}." if functions else ""
         issues.append(
             Issue(
                 severity=severity,
                 category=Category.CODE_QUALITY,
                 title=f"{count} function{'s' if count != 1 else ''} above cyclomatic complexity {floor}",
                 description=(
-                    f"Functions with many independent paths are hard to test and to change "
-                    f"safely. Worst: {_function_list(functions, 'ccn')}."
+                    "Functions with many independent paths are hard to test and to change "
+                    f"safely.{worst}"
                 ),
                 recommendation="Split these functions into smaller ones, starting with the most complex.",
                 source="lizard",
@@ -134,6 +137,36 @@ def complexity_issues(data: dict[str, Any]) -> list[Issue]:
                 source="duplication",
                 rule_id="duplicated-code",
                 locations=[Location(b["file"], b["line"]) for b in blocks[:_SAMPLES]],
+            )
+        )
+
+    # Copies with renamed identifiers: never above low, since a shared shape is
+    # weaker evidence than identical text.
+    renamed = duplication.get("renamed") or {}
+    renamed_lines = int(renamed.get("duplicated_lines") or 0)
+    total = int(duplication.get("lines") or 0)
+    if total and renamed_lines >= MIN_DUPLICATED_LINES and renamed_lines / total >= DUPLICATION_LOW:
+        renamed_blocks: list[dict[str, Any]] = renamed.get("blocks") or []
+        examples = "; ".join(
+            f"{b['file']}:{b['line']}-{b['end_line']} like {b['also_in']['file']}:{b['also_in']['line']}"
+            for b in renamed_blocks[:_SAMPLES]
+        )
+        issues.append(
+            Issue(
+                severity=Severity.LOW,
+                category=Category.CODE_QUALITY,
+                title=(
+                    f"{renamed_lines / total:.0%} of code lines repeat other code with renamed "
+                    f"identifiers ({renamed_lines:,} lines)"
+                ),
+                description=(
+                    f"Blocks of {thresholds.get('window', 8)} or more code lines with the same "
+                    f"structure as code elsewhere, differing only in names and literals. Largest: {examples}."
+                ),
+                recommendation="Turn each repeated shape into one function that takes the differing names or values as parameters.",
+                source="duplication",
+                rule_id="renamed-duplicate",
+                locations=[Location(b["file"], b["line"]) for b in renamed_blocks[:_SAMPLES]],
             )
         )
     return issues

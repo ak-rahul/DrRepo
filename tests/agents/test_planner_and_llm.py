@@ -181,17 +181,6 @@ class TestBudget:
         assert budget.affordable_count(300) == 2
         assert budget.affordable_count(0) == 0
 
-    def test_reset(self):
-        budget = TokenBudget(100)
-        budget.record(100)
-        budget.reset()
-        assert budget.usage() == {
-            "used_tokens": 0,
-            "max_tokens": 100,
-            "remaining_tokens": 100,
-            "by_label": {},
-        }
-
     def test_thread_safe_record(self):
         budget = TokenBudget(10**9)
         threads = [

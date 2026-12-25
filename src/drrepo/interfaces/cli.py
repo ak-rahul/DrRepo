@@ -3,16 +3,21 @@
     drrepo audit <url> [--ref R] [--format json,md,sarif] [--fail-under N] [--fail-on S] ...
     drrepo quick <url>                        fast deterministic audit (no LLM)
     drrepo diff  <url> <base> [head]          new, worse and fixed issues between commits
-    drrepo ui          [--port 8501]          Streamlit web UI
+    drrepo             (no arguments, in a terminal)   the terminal UI; also `drrepo tui`
     drrepo org   <owner> [--limit 20]         audit an organization's repositories, write a leaderboard
     drrepo health      [--json]               connectivity of LLM provider, GitHub, OSV.dev
     drrepo doctor                             full local diagnostics
+    drrepo open        [reports|data|logs]    show a DrRepo folder in the file manager
     drrepo eval        [--deep] [--update-baseline]   run the evaluation set vs. its baseline
     drrepo label       [reports/eval]          label agent findings for eval precision
     drrepo baseline    <url> [-o .drrepo.toml]         accept current findings as suppressions
-    drrepo serve       [--port 8000]          local API: analysis jobs, history, health
     drrepo history     <repo>                 recorded scores of a repository
     drrepo config                             every setting, its value and where it came from
+    drrepo keys set <key ...|all> [--default] save API keys to .env.local (hidden input)
+    drrepo keys list | unset <key ...|all>    which keys are set and where; remove them
+    drrepo keys import <file> [--move]        copy keys from another env file
+    drrepo watch add|remove|list <repo>       repositories to re-audit
+    drrepo watch run [--max-drop 5]           re-audit them; exit 3 when a score dropped
 
 `drrepo <url>` is shorthand for `drrepo audit <url>`; `analyze` is an alias of `audit`.
 A repository is a URL or `owner/repo`.
@@ -34,48 +39,79 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from drrepo.config import Config
+from drrepo import paths
+from drrepo.config import SUPPORTED_PROVIDERS, Config, resolve_env_file
 from drrepo.errors import CloneFailedError, ConfigurationError
-from drrepo.log import configure_logging, logger
+from drrepo.log import configure_logging, logger, register_secrets
 from drrepo.report.exporters import FORMATS
 from drrepo.report.suppressions import SuppressionError
-from drrepo.untrusted import one_line
+from drrepo.report.synthesis import count_suffix, llm_notice
+from drrepo.untrusted import one_line, sanitize
 from drrepo.version import __version__
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_FAIL_UNDER = 0, 1, 2, 3
 EXIT_CODES = """exit codes:
   0  success
-  1  runtime error (also: the repository could not be cloned for a gate;
+  1  runtime error (also: nothing could be assessed, as for a private or
+     misspelled repository; the repository could not be cloned for a gate;
      `org`: some repositories failed)
   2  usage or configuration error
   3  a gate failed: --fail-under or --fail-on (audit, quick), --fail-on-new,
      --max-score-drop or --fail-under (diff), a regression (eval)"""
 SEVERITY_LEVELS = ("critical", "high", "medium", "low")
-# Still accepted, no longer listed: `serve` replaced it.
-DEPRECATED_ALIASES = {"health-api": "serve"}
 SUBCOMMANDS = {
     "audit",
     "analyze",
     "quick",
     "diff",
-    "ui",
+    "tui",
     "health",
     "doctor",
-    "serve",
     "eval",
     "baseline",
     "org",
     "label",
     "history",
     "config",
+    "keys",
+    "watch",
+    "open",
 }
 
 
-def _load_config(env_file: str | None) -> Config:
-    return Config.from_env(env_file=env_file or None)
+def _load_config(args: argparse.Namespace) -> Config:
+    """The configuration for this command: env files and variables, then
+    `--provider`/`--model`, which pick the LLM for this command only (nothing is saved)."""
+    return _load_config_and_sources(args)[0]
+
+
+def _load_config_and_sources(args: argparse.Namespace) -> tuple[Config, dict[str, str]]:
+    """`_load_config`, plus which layer set each setting. Read once: loading the env
+    files copies them into `os.environ`, so a second read would call them all
+    "environment"."""
+    config, sources = Config.from_env_with_sources(args.env_file or None)
+    provider = getattr(args, "provider", None)
+    model = getattr(args, "model", None)
+    if provider:
+        config = config.with_provider(provider, model or "")
+    elif model:
+        config = config.with_provider(config.model_provider, model)
+    # Before any log line: key checks (`doctor`, `keys`) log without a service.
+    register_secrets(config.secret_values())
+    return config, sources
 
 
 # ---------------------------------------------------------------- output ---
+
+
+def _timing_line(timings: dict[str, Any]) -> str:
+    """Total time, then the slowest collector and category (they run in parallel)."""
+    parts = [f"{timings.get('total_seconds', 0):.0f}s"]
+    for label, group in (("slowest collector", "collectors"), ("slowest category", "categories")):
+        if stages := timings.get(group):
+            name, seconds = max(stages.items(), key=lambda kv: kv[1])
+            parts.append(f"{label} {one_line(name)} {seconds:.0f}s")
+    return ", ".join(parts)
 
 
 def print_summary(report: dict[str, Any], top: int = 10) -> None:
@@ -101,6 +137,21 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
         print(f" Trend:    {delta:+.1f} since {since}")
     counts = report.get("issue_counts", {})
     print(" Issues:   " + ", ".join(f"{n} {sev}" for sev, n in counts.items()))
+    if timings := report.get("timings"):
+        print(f" Took:     {_timing_line(timings)}")
+    if fixes := report.get("suggested_fixes"):
+        print(f" Fixes:    {len(fixes)} suggested patch(es): see the Markdown or HTML report")
+    if (usage := report.get("llm_usage")) and usage.get("used_tokens"):
+        line = f"{usage['used_tokens']:,} of {usage.get('max_tokens', 0):,} tokens"
+        if (cost := usage.get("estimated_cost_usd")) is not None:
+            line += f" (~${cost:.4f})"
+        if fallback := sum(
+            n for label, n in (usage.get("by_label") or {}).items() if label.startswith("fallback:")
+        ):
+            line += f", {fallback:,} by the fallback provider"
+        print(f" LLM:      {line}")
+    if notice := llm_notice(report):
+        print(f" {'Warning' if notice[1] else 'Note'}:  {one_line(notice[0], 300)}")
 
     print("\n Categories")
     for name, cs in report.get("category_scores", {}).items():
@@ -133,7 +184,7 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
             if issue.get("file")
             else ""
         )
-        times = f" x{issue['occurrences']}" if issue.get("occurrences", 1) > 1 else ""
+        times = count_suffix(issue, mark="x")
         print(
             f"  {i:>2}. [{issue['severity'].upper():<8}] {one_line(issue['title'])}{times}{where}"
         )
@@ -149,7 +200,7 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
 def _run_config(args: argparse.Namespace) -> Config:
     """Config for `audit`, `quick` and `diff`: the environment plus per-run flags; also
     configures logging and warns when there is no LLM."""
-    config = _load_config(args.env_file)
+    config = _load_config(args)
     if getattr(args, "shallow", False):
         config = dataclasses.replace(config, enable_deep_investigation=False)
     if getattr(args, "scan_history", None) is not None:
@@ -160,13 +211,16 @@ def _run_config(args: argparse.Namespace) -> Config:
         config = dataclasses.replace(config, suppressions_file=args.suppressions)
     if args.trust_repo_suppressions:
         config = dataclasses.replace(config, trust_repo_suppressions=True)
+    if getattr(args, "fixes", False):
+        config = dataclasses.replace(config, enable_suggested_fixes=True)
     configure_logging(
         config.log_level,
-        log_file=args.log_file,
+        log_file=_log_path(args, config),
         console_level="DEBUG" if args.verbose else "WARNING" if not args.quiet else "ERROR",
         fmt=config.log_format,
     )
-    missing = config.validate_for_llm()
+    wants_llm = not getattr(args, "no_llm", False) and getattr(args, "deep", True)
+    missing = config.validate_for_llm() if wants_llm else []
     if missing:
         print(
             f"warning: {', '.join(missing)} not set -- running without an LLM "
@@ -174,6 +228,16 @@ def _run_config(args: argparse.Namespace) -> Config:
             file=sys.stderr,
         )
     return config
+
+
+def _warn_llm(report: dict[str, Any], args: argparse.Namespace) -> None:
+    """On stderr, when the summary isn't shown (--json, --quiet): the LLM failed or was
+    off for a reason other than your asking. A missing key was warned of before the run."""
+    notice = llm_notice(report)
+    status = report.get("llm_status") or {}
+    shown = not args.json and not args.quiet
+    if notice and notice[1] and not shown and status.get("mode") != "off":
+        print(f"warning: {one_line(notice[0], 300)}", file=sys.stderr)
 
 
 def _parse_formats(raw: str, allowed: tuple[str, ...]) -> tuple[str, ...] | None:
@@ -187,6 +251,20 @@ def _parse_formats(raw: str, allowed: tuple[str, ...]) -> tuple[str, ...] | None
         )
         return None
     return formats
+
+
+def _log_path(args: argparse.Namespace, config: Config) -> Path | None:
+    """`--log-file`, '' for none; unset, the folder's logs/ or the per-user log folder."""
+    chosen = getattr(args, "log_file", None)
+    if chosen is None:
+        return paths.log_file(config.data_dir)
+    return Path(chosen) if chosen else None
+
+
+def _output_dir(args: argparse.Namespace, config: Config) -> Path:
+    """`--output-dir`; unset, the reports folder (`reports/` here, or the per-user one)."""
+    chosen = getattr(args, "output_dir", None)
+    return Path(chosen) if chosen else paths.reports_dir(config.data_dir)
 
 
 def _progress(args: argparse.Namespace) -> Any:
@@ -208,21 +286,29 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     try:
         report = AnalysisService(config).analyze(
-            args.repo_url, args.description, progress=progress, ref=args.ref
+            args.repo_url,
+            args.description,
+            progress=progress,
+            ref=args.ref,
+            llm=not getattr(args, "no_llm", False),
         )
     except (ValueError, SuppressionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
+    except CloneFailedError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ERROR
 
     if args.json:
         print(json.dumps(report, indent=2))
     elif not args.quiet:
         print_summary(report, top=args.top)
+    _warn_llm(report, args)
 
     if args.open and "html" not in formats:
         formats = (*formats, "html")
     if formats:
-        paths = save_report(report, Path(args.output_dir), formats)
+        paths = save_report(report, _output_dir(args, config), formats)
         print("Reports written: " + ", ".join(str(p) for p in paths), file=sys.stderr)
         if args.open:
             _open_in_browser(next(p for p in paths if p.suffix == ".html"))
@@ -320,9 +406,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print(json.dumps(diff, indent=2))
     elif not args.quiet:
         print_diff(diff, top=args.top)
-    paths = save_diff(diff, Path(args.output_dir), formats) if formats else []
+    paths = save_diff(diff, _output_dir(args, config), formats) if formats else []
     if report_formats:
-        paths += save_report(head_report, Path(args.output_dir), report_formats)
+        paths += save_report(head_report, _output_dir(args, config), report_formats)
     if paths:
         print("Written: " + ", ".join(str(p) for p in paths), file=sys.stderr)
 
@@ -334,29 +420,35 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return EXIT_FAIL_UNDER if reasons else EXIT_OK
 
 
-def cmd_ui(args: argparse.Namespace) -> int:
-    app_path = Path(__file__).with_name("streamlit_app.py")
-    cmd = [
-        sys.executable,
-        "-m",
-        "streamlit",
-        "run",
-        str(app_path),
-        f"--server.port={args.port}",
-        f"--server.address={args.host}",
-    ]
-    if args.headless:
-        cmd.append("--server.headless=true")
-    cmd += ["--browser.gatherUsageStats=false", *args.streamlit_args]
-    # After `--`, arguments go to the app's own sys.argv (streamlit_app.env_file()).
-    cmd += ["--", "--env-file", args.env_file]
-    return subprocess.call(cmd)
+TUI_STARTING = "Starting DrRepo..."
+
+
+def cmd_tui(args: argparse.Namespace) -> int:
+    """The terminal UI. Logs go to the log file only: stderr lines would tear the screen."""
+    # Loading Textual takes a second or two on a cold start: show a line meanwhile,
+    # then blank it (plain text and \r, no escape codes) before the UI takes over.
+    hint = sys.stdout.isatty()
+    if hint:
+        sys.stdout.write(TUI_STARTING)
+        sys.stdout.flush()
+    from drrepo.interfaces.tui import run
+
+    # Which layer set each setting, so the UI can warn when a value it saves will
+    # lose to a real environment variable at the next start.
+    config, sources = _load_config_and_sources(args)
+    configure_logging(
+        config.log_level, log_file=_log_path(args, config), console=False, fmt=config.log_format
+    )
+    if hint:
+        sys.stdout.write("\r" + " " * len(TUI_STARTING) + "\r")
+        sys.stdout.flush()
+    return run(config, theme=args.theme, env_file=args.env_file, sources=sources)
 
 
 def cmd_health(args: argparse.Namespace) -> int:
     from drrepo.interfaces.health import check_all
 
-    status = check_all(_load_config(args.env_file))
+    status = check_all(_load_config(args))
     if args.json:
         print(json.dumps(status, indent=2))
     else:
@@ -366,6 +458,13 @@ def cmd_health(args: argparse.Namespace) -> int:
             detail = f" — {c['detail']}" if c.get("detail") else ""
             print(f"  {name:<16} {c['status']:<15}{latency}{detail}")
     return EXIT_OK if status["status"] != "unhealthy" else EXIT_ERROR
+
+
+# Providers whose LangChain package is an optional extra: (module, extra name).
+_PROVIDER_EXTRAS = {
+    "anthropic": ("langchain_anthropic", "anthropic"),
+    "ollama": ("langchain_ollama", "ollama"),
+}
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -393,14 +492,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         line(False, "agent instructions", str(e))
 
     for module in (
-        "langgraph",
         "langchain",
         "langchain_groq",
+        "langchain_openai",
         "github",
         "httpx",
-        "streamlit",
-        "fastapi",
-        "mcp",
         "lizard",
     ):
         try:
@@ -410,7 +506,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             line(False, f"import {module}", str(e))
 
     try:
-        config = _load_config(args.env_file)
+        config = _load_config(args)
         missing = config.validate_for_llm()
         line(
             None if missing else True,
@@ -427,6 +523,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         if config.openai_base_url and config.model_provider == "openai":
             line(True, "OpenAI-compatible endpoint", config.openai_base_url)
+        if extra := _PROVIDER_EXTRAS.get(config.model_provider):
+            module, name = extra
+            try:
+                importlib.import_module(module)
+                line(True, f"import {module}")
+            except ImportError:
+                line(False, f"import {module}", f"uv sync --extra {name} (the {name} provider)")
         _doctor_token_budget(line, config)
     except ConfigurationError as e:
         line(False, "configuration", str(e))
@@ -435,16 +538,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     _doctor_scanners(line, config)
 
     # Checked without creating anything: a run creates these when it needs them.
-    for directory in ("reports", "logs"):
-        dir_path = Path(directory)
+    data_dir = config.data_dir if config is not None else ""
+    for label, dir_path in (
+        ("reports folder", paths.reports_dir(data_dir)),
+        ("data folder", paths.state_dir(data_dir)),
+        ("log folder", paths.log_file(data_dir).parent),
+    ):
         if dir_path.is_dir():
-            line(os.access(dir_path, os.W_OK), f"{directory}/ writable")
+            line(os.access(dir_path, os.W_OK), f"{label} writable", str(dir_path.absolute()))
         else:
-            parent = dir_path.resolve().parent
+            parent = next((p for p in dir_path.absolute().parents if p.is_dir()), Path.cwd())
             line(
                 os.access(parent, os.W_OK),
-                f"{directory}/ writable",
-                "does not exist yet; created on first use",
+                f"{label} writable",
+                f"{dir_path.absolute()} (created on first use)",
             )
     if config is not None:
         _doctor_store(line, config)
@@ -464,6 +571,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_ERROR
 
 
+def cmd_open(args: argparse.Namespace) -> int:
+    """Print a DrRepo folder and show it in the file manager."""
+    config = _load_config(args)
+    path = paths.folder(args.folder, config.data_dir)
+    print(path.absolute())
+    if args.print_only:
+        return EXIT_OK
+    if not paths.open_folder(path):
+        print("Could not start a file manager; the folder is above.", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     """A repository's recorded runs, oldest first."""
     from drrepo.models import RepoRef
@@ -474,7 +594,7 @@ def cmd_history(args: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
-    runs = open_store(_load_config(args.env_file)).runs(repo.html_url)[-args.limit :]
+    runs = open_store(_load_config(args)).runs(repo.html_url)[-args.limit :]
     if args.json:
         print(json.dumps(runs, indent=2))
         return EXIT_OK
@@ -523,6 +643,246 @@ def cmd_config(args: argparse.Namespace) -> int:
     for row in rows:
         print(f"{row['setting']:<{width}}  {row['value']!s:<30}  {row['source']}")
     return EXIT_OK
+
+
+def _read_secret(prompt: str) -> str:
+    """A key typed with hidden input, or one line piped in (from a password manager)."""
+    if sys.stdin.isatty():
+        import getpass
+
+        return getpass.getpass(prompt)
+    return sys.stdin.readline()
+
+
+def _git_would_commit(path: Path) -> bool:
+    """True if `path` is in a git work tree and not ignored. A safe answer (False)
+    when git is missing, slow or the folder isn't a repository."""
+    git = shutil.which("git")
+    if git is None:
+        return False
+    try:
+        result = subprocess.run(
+            [git, "-c", "core.fsmonitor=false", "check-ignore", "-q", path.name],
+            cwd=path.parent,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 1  # 0 ignored, 128 not a repository
+
+
+def _import_keys(args: argparse.Namespace) -> int:
+    """`drrepo keys import SOURCE`: copy SOURCE's API keys to the per-user file, read
+    in every folder (or to the OS keyring), and with --move remove them from SOURCE."""
+    from drrepo.config import local_env_file, user_env_file
+    from drrepo.interfaces import keys
+
+    source = Path(args.source)
+    dest = local_env_file(user_env_file())
+    if not source.is_file():
+        print(f"error: no such file: {source}", file=sys.stderr)
+        return EXIT_USAGE
+    if source.absolute() in {dest.absolute(), user_env_file().absolute()}:
+        print(f"error: {source} is the per-user file already", file=sys.stderr)
+        return EXIT_USAGE
+    found, skipped = keys.read_keys(source)
+    for name in skipped:
+        print(f"warning: {name} in {source} isn't a valid key; skipped", file=sys.stderr)
+    if not found:
+        print(f"no API keys in {source}")
+        return EXIT_OK
+    if args.keyring:
+        # Every key goes to the keyring and USE_KEYRING is on before any file copy is
+        # removed: a refusal part way through must not leave keys in neither place.
+        saved: list[tuple[str, str, str]] = []
+        for target, key in found.items():
+            try:
+                saved.append((target, keys.write_keyring(target, key), key))
+            except ConfigurationError:
+                raise
+            except Exception as e:
+                print(
+                    f"error: the OS keyring refused {keys.variable(target)} ({type(e).__name__});"
+                    f" {dest} is unchanged",
+                    file=sys.stderr,
+                )
+                return EXIT_ERROR
+        keys.set_value(dest, "USE_KEYRING", "true")
+        for target, name, key in saved:
+            keys.remove_key(dest, target)  # a copy in the file would win over the keyring
+            print(f"{name} ({keys.mask(key)}) saved to the OS keyring")
+        print(f"USE_KEYRING=true in {dest}")
+    else:
+        for target, key in found.items():
+            name = keys.write_key(dest, target, key)
+            print(f"{name} ({keys.mask(key)}) saved to {dest}")
+    if args.move:
+        for target in found:
+            keys.remove_key(source, target)
+        print(f"removed them from {source}")
+    else:
+        print(
+            f"note: the copies in {source} still win in its folder; "
+            "`--move` removes them so there is one copy"
+        )
+    return EXIT_OK
+
+
+def cmd_keys(args: argparse.Namespace) -> int:
+    """`drrepo keys set|list|unset|import`: API keys in the `.env.local` beside --env-file."""
+    from drrepo.config import local_env_file
+    from drrepo.interfaces import keys
+
+    if not args.env_file:
+        print("error: drrepo keys needs an --env-file (keys go to its .env.local)", file=sys.stderr)
+        return EXIT_USAGE
+    local = local_env_file(args.env_file)
+    config, sources = Config.from_env_with_sources(args.env_file)
+
+    if args.keys_command == "import":
+        return _import_keys(args)
+    if args.keys_command == "list":
+        print(f"provider: {config.model_provider}  (keys file: {local})")
+        for target, field_name in keys.KEY_TARGETS.items():
+            value = getattr(config, field_name)
+            shown = keys.mask(value) if value else "not set"
+            name = "/".join(keys.variables(target))
+            print(f"  {target:<11} {name:<22} {shown:<16} {sources[field_name]}")
+        return EXIT_OK
+
+    try:
+        targets = keys.expand_targets(args.targets)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.keys_command == "unset":
+        for target in targets:
+            _unset_key(args, config, sources, local, target)
+        return EXIT_OK
+    if args.default and (len(targets) > 1 or targets[0] == "github"):
+        print("error: --default takes one LLM provider", file=sys.stderr)
+        return EXIT_USAGE
+    many = len(targets) > 1
+    if many and sys.stdin.isatty():
+        print(f"{len(targets)} keys: paste each at its prompt (hidden), or press Enter to skip it")
+    code, wrote = EXIT_OK, False
+    for target in targets:
+        raw = _read_secret(f"{keys.variable(target)}{' (Enter skips)' if many else ''}: ")
+        if many and not raw.strip():
+            print(f"{keys.variable(target)}: skipped")
+            continue
+        result = _set_key(args, config, sources, local, target, raw)
+        wrote = wrote or result != EXIT_USAGE
+        if code == EXIT_OK:
+            code = result
+    if wrote and not args.keyring and _git_would_commit(local):
+        print(f"warning: git does not ignore {local}: add it to .gitignore", file=sys.stderr)
+    return code
+
+
+def _unset_key(
+    args: argparse.Namespace, config: Config, sources: dict[str, str], local: Path, target: str
+) -> None:
+    """`drrepo keys unset`, for one target: from `local` (and the OS keyring), with a
+    warning for each place that still sets it."""
+    from drrepo.config import local_env_file, user_env_file
+    from drrepo.interfaces import keys
+
+    field_name = keys.KEY_TARGETS[target]
+    removed = keys.remove_key(local, target)
+    print(f"removed {', '.join(removed)} from {local}" if removed else f"{target}: not in {local}")
+    if config.use_keyring or args.keyring:
+        try:
+            gone = keys.remove_keyring(target)
+        except Exception as e:  # no backend: say so, the file part is done
+            print(f"warning: OS keyring not changed ({type(e).__name__})", file=sys.stderr)
+        else:
+            print(
+                f"removed {', '.join(gone)} from the OS keyring"
+                if gone
+                else f"{target}: not in the OS keyring"
+            )
+    user = user_env_file()
+    others = [Path(args.env_file), local_env_file(user), user]
+    for path, names in keys.still_set(
+        target, [p for p in others if p.absolute() != local.absolute()]
+    ):
+        every = ", read in every folder" if path.parent.absolute() == user.parent.absolute() else ""
+        print(f"warning: still set in {path}{every}: {', '.join(names)}", file=sys.stderr)
+    if sources[field_name] == "environment":
+        print(
+            f"warning: {target} is still set as an environment variable, which wins",
+            file=sys.stderr,
+        )
+
+
+def _set_key(
+    args: argparse.Namespace,
+    config: Config,
+    sources: dict[str, str],
+    local: Path,
+    target: str,
+    raw: str,
+) -> int:
+    """`drrepo keys set`, for one target and the text typed for it: saved, then checked."""
+    from drrepo.interfaces import keys
+
+    field_name = keys.KEY_TARGETS[target]
+    try:
+        key, warning = keys.validate_key(target, raw)
+    except keys.InvalidKeyError as e:
+        print(f"error: {keys.variable(target)}: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if warning:
+        print(f"warning: {warning}", file=sys.stderr)
+    if args.keyring:
+        try:
+            name = keys.write_keyring(target, key)
+        except ConfigurationError:
+            raise
+        except Exception as e:
+            print(
+                f"error: the OS keyring refused the key ({type(e).__name__}: {e})", file=sys.stderr
+            )
+            return EXIT_ERROR
+        keys.remove_key(local, target)  # a copy in the file would win over the keyring
+        keys.set_value(local, "USE_KEYRING", "true")
+        print(f"{name} saved to the OS keyring ({keys.mask(key)}); USE_KEYRING=true in {local}")
+        if set(keys.variables(target)) & keys.file_keys(Path(args.env_file)):
+            print(
+                f"warning: {args.env_file} also sets it, which wins over the keyring",
+                file=sys.stderr,
+            )
+    else:
+        name = keys.write_key(local, target, key)
+        print(f"{name} saved to {local} ({keys.mask(key)})")
+    if args.default:
+        keys.set_value(local, "MODEL_PROVIDER", target)
+        print(f"MODEL_PROVIDER={target} saved to {local}")
+        if target != config.model_provider and (
+            blanked := keys.clear_provider_models(local, Path(args.env_file))
+        ):
+            print(f"cleared {', '.join(blanked)} (they named {config.model_provider} models)")
+        if sources["model_provider"] == "environment":
+            print(
+                "warning: MODEL_PROVIDER is also an environment variable, which wins",
+                file=sys.stderr,
+            )
+    if sources[field_name] == "environment":
+        print(
+            f"warning: {name} is also set as an environment variable, which wins over the file",
+            file=sys.stderr,
+        )
+    if args.no_check:
+        return EXIT_OK
+    saved: dict[str, Any] = {field_name: key}
+    from drrepo.interfaces.health import check_key
+
+    usable, status = check_key(dataclasses.replace(config, **saved), target)
+    print(f"check {target}: {status}")
+    return EXIT_OK if usable else EXIT_ERROR
 
 
 _INSTALL_HINT = {"semgrep": "; install with `uv tool install semgrep` (Linux/macOS)"}
@@ -596,11 +956,9 @@ def _doctor_token_budget(line: Callable[..., None], config: Config) -> None:
 
 
 def _doctor_store(line: Callable[..., None], config: Config) -> None:
-    from drrepo.report.history import DEFAULT_HISTORY_PATH
-    from drrepo.report.store import DEFAULT_SQLITE_PATH
+    from drrepo.report.store import store_path
 
-    default = DEFAULT_SQLITE_PATH if config.store_backend == "sqlite" else DEFAULT_HISTORY_PATH
-    path = Path(config.store_path) if config.store_path else default
+    path = store_path(config)
     label = f"store ({config.store_backend})"
     if not path.exists():
         line(True, label, f"{path} (created on the first run)")
@@ -611,6 +969,7 @@ def _doctor_store(line: Callable[..., None], config: Config) -> None:
 def cmd_org(args: argparse.Namespace) -> int:
     """Audit an organization's (or user's) public repositories and write a leaderboard."""
     from drrepo.batch import (
+        GITHUB_OWNER_RE,
         RepositoryListError,
         aggregate_sarif,
         leaderboard,
@@ -621,7 +980,13 @@ def cmd_org(args: argparse.Namespace) -> int:
     from drrepo.report.suppressions import load_file as load_suppression_file
     from drrepo.service import AnalysisService, save_report
 
-    config = _load_config(args.env_file)
+    if not GITHUB_OWNER_RE.match(args.owner):  # it names the output files too
+        print(
+            f"error: not a GitHub user or organization name: {one_line(args.owner, 80)!r}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    config = _load_config(args)
     if args.no_history:
         config = dataclasses.replace(config, enable_score_history=False)
     report_formats = _parse_formats(args.report_formats, FORMATS)
@@ -635,7 +1000,10 @@ def cmd_org(args: argparse.Namespace) -> int:
             return EXIT_USAGE
         config = dataclasses.replace(config, suppressions_file=args.suppressions)
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     try:
         urls = list_repositories(
@@ -660,7 +1028,7 @@ def cmd_org(args: argparse.Namespace) -> int:
         progress=_progress(args),
     )
     rows = leaderboard(results)
-    output = Path(args.output_dir)
+    output = _output_dir(args, config)
     output.mkdir(parents=True, exist_ok=True)
     stem = output / f"{args.owner}_leaderboard"
     markdown = leaderboard_markdown(args.owner, rows)
@@ -682,6 +1050,76 @@ def cmd_org(args: argparse.Namespace) -> int:
     return EXIT_ERROR if failed else EXIT_OK
 
 
+def cmd_watch(args: argparse.Namespace) -> int:
+    """`drrepo watch add|remove|list|run`: re-audit saved repositories, flag score drops."""
+    from drrepo import watch
+
+    config = _load_config(args)
+    path = watch.watch_path(config)
+    if args.watch_command == "add":
+        try:
+            added = watch.add(path, args.repos)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        for name in added:
+            print(f"watching {one_line(name)}")
+        if not added:
+            print("already watched")
+        return EXIT_OK
+    if args.watch_command == "remove":
+        removed = watch.remove(path, args.repos)
+        print("\n".join(f"removed {one_line(n)}" for n in removed) or "not watched")
+        return EXIT_OK
+    names = watch.load(path)
+    if args.watch_command == "list":
+        print("\n".join(one_line(n) for n in names) or f"nothing watched ({path})")
+        return EXIT_OK
+
+    if not names:
+        print("nothing watched: add one with `drrepo watch add <repo>`", file=sys.stderr)
+        return EXIT_OK
+    if not config.enable_score_history:
+        print(
+            "warning: ENABLE_SCORE_HISTORY is off, so no run has a previous score to compare",
+            file=sys.stderr,
+        )
+    configure_logging(
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
+    )
+    from drrepo.batch import run_batch
+    from drrepo.service import AnalysisService
+
+    print(f"Auditing {len(names)} watched repositories", file=sys.stderr)
+    results = run_batch(
+        AnalysisService(config),
+        names,
+        workers=args.workers,
+        deep=args.deep,
+        llm=args.llm or args.deep,
+        progress=_progress(args),
+    )
+    rows = watch.check(names, results, args.max_drop)
+    if args.json:
+        print(json.dumps([row.to_dict() for row in rows], indent=2))
+    else:
+        for row in rows:
+            if row.error:
+                print(f"  FAILED  {one_line(row.repo, 60)}: {one_line(row.error, 120)}")
+                continue
+            change = f"{row.delta:+.1f}" if row.delta is not None else "first run"
+            worst = f", {row.worst_category} {row.worst_delta:+.1f}" if row.worst_category else ""
+            flag = "  DROP  " if row.dropped else "        "
+            print(f"{flag}{one_line(row.repo, 60):<60} {row.score:5.1f} ({change}{worst})")
+    if any(row.dropped for row in rows):
+        print(f"score dropped by {args.max_drop:g} or more", file=sys.stderr)
+        return EXIT_FAIL_UNDER
+    return EXIT_ERROR if any(row.error for row in rows) else EXIT_OK
+
+
 def cmd_baseline(args: argparse.Namespace) -> int:
     """Analyze (deterministically) and write every current finding as a suppression."""
     from datetime import UTC, datetime, timedelta
@@ -690,10 +1128,13 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     from drrepo.service import AnalysisService
 
     config = dataclasses.replace(
-        _load_config(args.env_file), enable_deep_investigation=False, enable_score_history=False
+        _load_config(args), enable_deep_investigation=False, enable_score_history=False
     )
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     output = Path(args.output)
     if output.exists() and not args.force:
@@ -706,6 +1147,9 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
+    except CloneFailedError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ERROR
     today = datetime.now(UTC).date()
     expires = today + timedelta(days=args.expires_days) if args.expires_days else None
     issues = report.get("issues", [])
@@ -737,12 +1181,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from drrepo.service import AnalysisService
 
     config = dataclasses.replace(
-        _load_config(args.env_file),
+        _load_config(args),
         enable_deep_investigation=args.deep,
         enable_score_history=False,
     )
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     try:
         cases = load_cases(Path(args.manifest))
@@ -821,14 +1268,18 @@ def cmd_label(args: argparse.Namespace) -> int:
     done = 0
     for number, task in enumerate(tasks, 1):
         issue = task.issue
-        print(f"[{number}/{len(tasks)}] {task.case}: [{issue.get('severity')}] {issue['title']}")
+        # Report text is untrusted: one_line strips terminal escapes and control characters.
+        print(
+            f"[{number}/{len(tasks)}] {one_line(task.case)}: "
+            f"[{one_line(issue.get('severity'))}] {one_line(issue['title'])}"
+        )
         if link := permalink(task.report, issue):
             print(f"  {link}")
-        print(f"  {issue.get('description', '')}")
+        print(f"  {one_line(issue.get('description', ''), 2000)}")
         for step in evidence_steps(issue, task.report)[:2]:
             print(f"  -- {step['tool']} {json.dumps(step['tool_input'])[:120]}")
             for line in str(step["observation"]).splitlines()[:12]:
-                print(f"     {line}")
+                print(f"     {sanitize(line, 300)}")  # keeps the code's indentation
         while True:
             try:
                 answer = input("  verdict [t/f/s/q]: ").strip().lower()
@@ -847,18 +1298,22 @@ def cmd_label(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
-    import uvicorn
-
-    from drrepo.interfaces.api import create_app
-
-    config = _load_config(args.env_file)
-    configure_logging(config.log_level, log_file=args.log_file, fmt=config.log_format)
-    uvicorn.run(create_app(config), host=args.host, port=args.port, log_level="info")
-    return EXIT_OK
-
-
 # ---------------------------------------------------------------- parser ---
+
+
+def _count(minimum: int) -> Callable[[str], int]:
+    """An argparse type: a whole number of at least `minimum`."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"must be {minimum} or more, not {value}")
+        return value
+
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -873,13 +1328,31 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--env-file",
         default=".env",
-        help="dotenv file to load (default: .env); a sibling .env.local is loaded first and wins",
+        help=(
+            "dotenv file to load (default: .env, or the per-user one when the current"
+            " folder has no .env or .env.local); a sibling .env.local is loaded first and wins"
+        ),
     )
-    common.add_argument("--log-file", default="logs/app.log", help="log file path ('' to disable)")
+    common.add_argument(
+        "--log-file",
+        default=None,
+        help="log file path ('' to disable; default: logs/app.log here, or the per-user log folder)",
+    )
+    common.add_argument(
+        "--provider",
+        choices=SUPPORTED_PROVIDERS,
+        help="LLM provider for this command only (overrides MODEL_PROVIDER; nothing is saved)",
+    )
+    common.add_argument(
+        "--model", help="model for this command only (overrides MODEL_NAME; nothing is saved)"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def audit_arguments(p: argparse.ArgumentParser) -> None:
-        p.add_argument("repo_url", help="https://github.com/<owner>/<repo> or owner/repo")
+        p.add_argument(
+            "repo_url",
+            help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder",
+        )
         p.add_argument(
             "-d", "--description", default="", help="context/focus for the investigators"
         )
@@ -900,11 +1373,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "-o",
             "--output-dir",
-            default="reports",
-            help="where to write reports (default: reports/)",
+            default=None,
+            help="where to write reports (default: reports/ here, or the per-user reports"
+            " folder: `drrepo open`)",
         )
         p.add_argument("--json", action="store_true", help="print the full JSON report to stdout")
-        p.add_argument("--top", type=int, default=10, help="issues to list in the summary")
+        p.add_argument("--top", type=_count(0), default=10, help="issues to list in the summary")
         p.add_argument(
             "--fail-under", type=float, help="exit 3 if the overall score is below this (for CI)"
         )
@@ -921,7 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument(
             "--scan-history",
-            type=int,
+            type=_count(0),
             metavar="N",
             help="also scan the lines the last N commits added for secrets (clones N+1 commits)",
         )
@@ -931,20 +1405,30 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("audit", aliases=["analyze"], parents=[common], help="audit a repository")
     audit_arguments(p)
     p.add_argument(
-        "--shallow", action="store_true", help="skip deep investigations (same as `quick`)"
+        "--shallow",
+        action="store_true",
+        help="skip deep investigations (LLM summaries and the rubric still run)",
+    )
+    p.add_argument(
+        "--fixes",
+        action="store_true",
+        help="also propose a patch for the top findings (checked, never applied; costs tokens)",
     )
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser(
-        "quick", parents=[common], help="fast deterministic audit: no LLM investigations"
+        "quick", parents=[common], help="fast deterministic audit: no LLM calls at all"
     )
     audit_arguments(p)
-    p.set_defaults(func=cmd_analyze, shallow=True)
+    p.set_defaults(func=cmd_analyze, shallow=True, no_llm=True)
 
     p = sub.add_parser(
         "diff", parents=[common], help="what changed between two commits (new, worse, fixed)"
     )
-    p.add_argument("repo_url", help="https://github.com/<owner>/<repo>")
+    p.add_argument(
+        "repo_url",
+        help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder",
+    )
     p.add_argument("base", help="branch, tag, or full SHA to compare against, e.g. main")
     p.add_argument(
         "head", nargs="?", help="branch, tag, or full SHA with the change (default: default branch)"
@@ -967,12 +1451,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=f"also write the head commit's report ({', '.join(FORMATS)})",
     )
-    p.add_argument("-o", "--output-dir", default="reports", help="where to write files")
+    p.add_argument("-o", "--output-dir", help="where to write files (default: the reports folder)")
     p.add_argument("--json", action="store_true", help="print the diff JSON to stdout")
-    p.add_argument("--top", type=int, default=10, help="issues to list per section")
+    p.add_argument("--top", type=_count(0), default=10, help="issues to list per section")
     p.add_argument(
         "--fail-on-new",
-        choices=("critical", "high", "medium", "low"),
+        choices=SEVERITY_LEVELS,
         help="exit 3 if a new or worsened issue is at this severity or above",
     )
     p.add_argument(
@@ -983,19 +1467,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-v", "--verbose", action="store_true", help="print debug logs to stderr")
     p.set_defaults(func=cmd_diff)
 
-    p = sub.add_parser("ui", help="launch the Streamlit web UI")
-    p.add_argument("--env-file", default=".env", help="dotenv file the UI loads (default: .env)")
-    p.add_argument("--port", type=int, default=8501)
-    p.add_argument("--host", default="localhost")
-    p.add_argument("--headless", action="store_true", help="don't open a browser")
-    p.add_argument(
-        "streamlit_args", nargs=argparse.REMAINDER, help="extra args passed to streamlit"
+    p = sub.add_parser(
+        "tui", parents=[common], help="the terminal UI (also: `drrepo` with no arguments)"
     )
-    p.set_defaults(func=cmd_ui)
+    p.add_argument("--theme", help="colour theme (default: TUI_THEME, phosphor)")
+    p.set_defaults(func=cmd_tui)
 
     p = sub.add_parser("health", parents=[common], help="check external connectivity")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser(
+        "open", parents=[common], help="show the reports, data or log folder in the file manager"
+    )
+    p.add_argument(
+        "folder",
+        nargs="?",
+        default="reports",
+        choices=paths.FOLDERS,
+        help="reports (default): report files; data: score history and ledgers; logs",
+    )
+    p.add_argument(
+        "--print", dest="print_only", action="store_true", help="only print the folder's path"
+    )
+    p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("doctor", parents=[common], help="diagnose the local installation")
     p.add_argument("--offline", action="store_true", help="skip network checks")
@@ -1005,12 +1500,16 @@ def build_parser() -> argparse.ArgumentParser:
         "org", parents=[common], help="audit an organization's public repositories (leaderboard)"
     )
     p.add_argument("owner", help="GitHub organization or user")
-    p.add_argument("--limit", type=int, default=20, help="repositories to audit, newest push first")
-    p.add_argument("--workers", type=int, default=2, help="analyses at once")
+    p.add_argument(
+        "--limit", type=_count(1), default=20, help="repositories to audit, newest push first"
+    )
+    p.add_argument("--workers", type=_count(1), default=2, help="analyses at once")
     p.add_argument("--deep", action="store_true", help="allow LLM investigations (costs tokens)")
     p.add_argument("--include-forks", action="store_true")
     p.add_argument("--include-archived", action="store_true")
-    p.add_argument("-o", "--output-dir", default="reports", help="where to write the leaderboard")
+    p.add_argument(
+        "-o", "--output-dir", help="where to write the leaderboard (default: the reports folder)"
+    )
     p.add_argument(
         "--report-formats",
         default="",
@@ -1021,15 +1520,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quiet", action="store_true", help="no progress or leaderboard output")
     p.set_defaults(func=cmd_org)
 
+    p = sub.add_parser("watch", help="re-audit saved repositories and flag score drops")
+    watch_sub = p.add_subparsers(dest="watch_command", required=True)
+    w = watch_sub.add_parser("add", parents=[common], help="watch repositories")
+    w.add_argument("repos", nargs="+", help="URLs, owner/repo or local git folders")
+    w = watch_sub.add_parser("remove", parents=[common], help="stop watching repositories")
+    w.add_argument("repos", nargs="+")
+    watch_sub.add_parser("list", parents=[common], help="the watched repositories")
+    w = watch_sub.add_parser(
+        "run", parents=[common], help="audit every watched repository; exit 3 on a drop"
+    )
+    w.add_argument(
+        "--max-drop",
+        type=float,
+        default=5.0,
+        help="flag a repository whose overall or category score fell this much (default 5)",
+    )
+    w.add_argument("--llm", action="store_true", help="LLM summaries too (default: deterministic)")
+    w.add_argument("--deep", action="store_true", help="allow LLM investigations (implies --llm)")
+    w.add_argument("--workers", type=_count(1), default=2, help="analyses at once")
+    w.add_argument("--json", action="store_true", help="print the rows as JSON")
+    w.add_argument("-q", "--quiet", action="store_true", help="no progress output")
+    p.set_defaults(func=cmd_watch)
+
     p = sub.add_parser(
         "baseline", parents=[common], help="write current findings as a suppression file"
     )
-    p.add_argument("repo_url", help="https://github.com/<owner>/<repo>")
+    p.add_argument(
+        "repo_url",
+        help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder",
+    )
     p.add_argument("--ref", help="branch, tag, or full commit SHA (default: the default branch)")
     p.add_argument("-o", "--output", default=".drrepo.toml", help="file to write")
     p.add_argument(
         "--expires-days",
-        type=int,
+        type=_count(0),
         default=90,
         help="expire each suppression after N days (0 = never; default 90)",
     )
@@ -1067,18 +1592,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--labels", default="evals/labels.toml", help="labels file to update")
     p.set_defaults(func=cmd_label)
 
-    p = sub.add_parser(
-        "serve",
-        parents=[common],
-        help="local API (this machine only): analysis jobs, history and health endpoints",
-    )
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8000)
-    p.set_defaults(func=cmd_serve)
-
     p = sub.add_parser("history", parents=[common], help="recorded scores of a repository")
-    p.add_argument("repo", help="https://github.com/<owner>/<repo> or owner/repo")
-    p.add_argument("--limit", type=int, default=20, help="newest runs to show")
+    p.add_argument(
+        "repo", help="a GitHub, GitLab or Bitbucket URL, owner/repo (GitHub), or a local git folder"
+    )
+    p.add_argument("--limit", type=_count(1), default=20, help="newest runs to show")
     p.add_argument("--json", action="store_true", help="print the run records as JSON")
     p.set_defaults(func=cmd_history)
 
@@ -1087,20 +1605,56 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_config)
+
+    from drrepo.interfaces.keys import KEY_TARGETS
+
+    keys_help = f"{', '.join(KEY_TARGETS)} or all; several at once, by spaces or commas"
+    p = sub.add_parser("keys", help="save, list or remove API keys in .env.local")
+    keys_sub = p.add_subparsers(dest="keys_command", required=True)
+    k = keys_sub.add_parser(
+        "set",
+        parents=[common],
+        help="save keys (typed hidden, or piped on stdin one per line) and check them",
+    )
+    k.add_argument("targets", nargs="+", metavar="KEY", help=keys_help)
+    k.add_argument(
+        "--default", action="store_true", help="also make it MODEL_PROVIDER (one provider only)"
+    )
+    k.add_argument("--no-check", action="store_true", help="don't test the key with the provider")
+    k.add_argument(
+        "--keyring",
+        action="store_true",
+        help="store it in the OS keyring instead of .env.local (needs the keyring extra)",
+    )
+    k = keys_sub.add_parser("unset", parents=[common], help="remove keys from .env.local")
+    k.add_argument("targets", nargs="+", metavar="KEY", help=keys_help)
+    k.add_argument("--keyring", action="store_true", help="also remove it from the OS keyring")
+    keys_sub.add_parser("list", parents=[common], help="which keys are set, and where")
+    k = keys_sub.add_parser(
+        "import",
+        parents=[common],
+        help="copy the API keys in a dotenv file to the per-user .env.local, read in every folder",
+    )
+    k.add_argument("source", help="the dotenv file to read, such as a checkout's .env.local")
+    k.add_argument("--move", action="store_true", help="then remove them from SOURCE")
+    k.add_argument(
+        "--keyring",
+        action="store_true",
+        help="store them in the OS keyring instead (needs the keyring extra)",
+    )
+    p.set_defaults(func=cmd_keys)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in DEPRECATED_ALIASES:
-        replacement = DEPRECATED_ALIASES[argv[0]]
-        print(f"warning: `{argv[0]}` is deprecated; use `{replacement}`", file=sys.stderr)
-        argv[0] = replacement
-    elif argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
+    if not argv and sys.stdin.isatty() and sys.stdout.isatty():
+        argv = ["tui"]  # bare `drrepo` in a terminal; piped or in CI it stays a usage error
+    if argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "audit")  # `drrepo <url>` shorthand
     args = build_parser().parse_args(argv)
-    if getattr(args, "log_file", None) == "":
-        args.log_file = None
+    if getattr(args, "env_file", None):
+        args.env_file = resolve_env_file(args.env_file)
     try:
         return int(args.func(args))
     except ConfigurationError as e:

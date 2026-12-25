@@ -6,6 +6,11 @@ What no agent does: decide scores. Scores and the file, line, rule and severity 
 
 ## How a run uses the agents
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/investigation-dark.svg">
+  <img alt="Animated: code assesses a category, an agent calls read-only tools in a bounded loop, grounding drops or caps findings the clone and trace don't support, a critic confirms, downgrades or disputes severe ones, and the score drops by at most 25 points." src="images/investigation-light.svg" width="100%">
+</picture>
+
 ```
 recon (no LLM) ─► Lead Investigator ─► for each of the 5 categories, in parallel:
                   (1 structured call)     assess() in code ─► Narrative (1 call)
@@ -36,6 +41,8 @@ Each role can use its own model (`MODEL_NAME_PLANNER`, `MODEL_NAME_NARRATIVE`, `
 
 **How the budget is enforced.** Before the parallel fan-out, the planner node prices a unit at half of what one deep investigation is expected to cost, and computes how many units the run's remaining token budget covers. Whatever the model returns, `enforce_budget` keeps the plan within that, in the priority order security > dependencies > code quality > maintainability > documentation. A deep pick that doesn't fit becomes lite if one unit is left, otherwise shallow.
 
+**Per-investigation share.** With the budget enforced, each investigation may spend at most 1.5 times what the plan priced it at (`INVESTIGATION_TOKEN_SLACK`; half for a lite one). Past that the agent gets no more tools and submits what it found, as when the whole budget runs out. Without the cap, one long investigation could spend a run's whole budget and leave every other planned investigation skipped. The slack lets a run measure more than its estimate, so the adaptive estimate below can grow.
+
 **Adaptive estimate.** The expected cost of a deep investigation comes from measurements when there are any. Each run records in the score history how many tokens its investigations really used (a lite one counts double), and the next run uses the mean of this repository's recent measurements, or of any repository's when this one has none. The estimate stays within a quarter and four times `ESTIMATED_TOKENS_PER_DEEP_INVESTIGATION`, which is also the value used when nothing has been measured or history is off. `llm_usage.deep_estimate` in the report shows the value used and its source.
 
 **Failure behaviour.** Any error (provider down, circuit open, malformed output) produces an all-shallow plan with the reason recorded. Planning never blocks an analysis.
@@ -53,12 +60,12 @@ Each analyst lives in `agents/analysts/<category>.py` and has three parts:
 | security | bandit, semgrep `p/security-audit`, secret scanner, zizmor (workflows), hadolint and root-user check (Dockerfiles) | files, symbols, scanners, git_history |
 | code_quality | ruff bug-class rules, normalized per 1k lines | files, symbols, scanners |
 | dependencies | OSV.dev advisories (exact versions) with direct-import evidence, deps.dev licenses against the license policy, pinning | files, dependencies |
-| documentation | README structure metrics; broken links and anchors, documented commands that don't exist, docstring coverage | files |
+| documentation | README structure metrics; broken links and anchors, documented commands that don't exist, docstring coverage, claims the repository contradicts (license, Python version, badges, "zero dependencies", "actively maintained"); on the deep path, the README's feature claims checked against the code | files |
 | maintainability | tests, CI, license, policies, activity, archived status | files, git_history |
 
 ### Tools
 
-All tools are read-only and treat every argument as hostile; see [architecture.md](architecture.md#security-model). Investigators reach them through DrRepo's own MCP tool server (`agents/tool_server.py`), connected in memory for each investigation and limited to the category's families. See [usage.md](usage.md#how-investigators-use-mcp).
+All tools are read-only and treat every argument as hostile; see [architecture.md](architecture.md#security-model). Each investigation gets only its category's tool families (a documentation investigator never sees scanner or symbol tools), and calls them directly. A tool that raises comes back to the agent as an `ERROR:` result it can work around; it never ends the investigation.
 
 | Family | Tools | Notes |
 |---|---|---|
@@ -72,11 +79,11 @@ All tools are read-only and treat every argument as hostile; see [architecture.m
 
 | Bound | Setting | Default |
 |---|---|---|
-| Tool calls | `MAX_TOOL_CALLS_PER_INVESTIGATOR`: further calls are answered "budget used up, submit now" without running, so the agent concludes with what it found (graph `recursion_limit = 2n + 8` as the backstop) | 8 |
-| Wall clock | `INVESTIGATOR_TIMEOUT_SECONDS` | 90 s |
-| Prompt size | only the collectors the category's analyst reads (`Analyst.recon_inputs`), as compact JSON with long strings and lists capped and the README left out (the agent can read it) | — |
+| Tool calls | `MAX_TOOL_CALLS_PER_INVESTIGATOR`: further calls are answered "budget used up, submit now" without running, so the agent concludes with what it found (agent-loop `recursion_limit = 2n + 8` as the backstop) | 8 |
+| Wall clock | `INVESTIGATOR_TIMEOUT_SECONDS`: once the time left can't fit two more model calls as slow as the slowest so far (rate-limit waits included), further tool calls are answered "budget used up", so a slow provider shortens an investigation instead of losing it at the timeout | 90 s |
+| Prompt size | only the collectors the category's analyst reads (`Analyst.recon_inputs`), as compact JSON with long strings and lists capped and the README left out (the agent can read it). The first message is never cleared, so strings, lists and the known-issue list (most severe first) are trimmed harder, step by step, until it takes at most half of what a request leaves for the conversation | — |
 | Request size | `INVESTIGATION_CONTEXT_TOKENS` (system prompt, tool schemas, conversation and `MAX_TOKENS`): older tool results are cleared and each result is cut to a third of the conversation budget | 32,000 |
-| Model-call retries | rate limits, 5xx and malformed tool calls the model generated retry up to 5 times, waiting the provider's `retry-after` when it fits in the time budget; a daily quota or a `retry-after` over 60 s fails at once | — |
+| Model-call retries | rate limits and 5xx retry up to 5 times, waiting the provider's `retry-after` when it fits in the time budget; a daily quota or a `retry-after` over 60 s fails at once. A reply the provider rejects as malformed (Groq `tool_use_failed`, `output_parse_failed`) is resampled at once, up to 3 times, counted apart from the rate-limit retries | — |
 | Concurrency | `LLM_MAX_PARALLEL_INVESTIGATIONS` (`0` = unlimited) | 0 |
 | Tokens | every model call is recorded against the run's `TokenBudget` as it happens (the provider's usage, else an estimate). With `ENFORCE_LLM_TOKEN_BUDGET`, an investigation that can't afford its first request is skipped, and once the budget can't cover another round trip further tool calls are answered "budget used up", so the agent submits what it found. On Anthropic, each round trip reuses the provider's prompt cache | 60,000 per run |
 | Provider failures | the shared `CircuitBreaker` opens after `LLM_CIRCUIT_BREAKER_THRESHOLD` failures | 3 |
@@ -111,6 +118,17 @@ A high or critical agent finding moves scores, so it gets a second, independent 
 
 The critic can never raise a severity, remove a finding, or touch a scanner finding, and a failed or unaffordable call lowers every severe agent finding it should have judged to medium (as for findings it leaves unjudged), so the worst a prompt injection in the analyzed code can achieve is a visible "disputed" agent finding. The category's notes record the verdict counts. `drrepo eval` measures the critic against human labels: how many disputed findings were labeled false positives, and how many labeled false positives it caught. Turn it off with `ENABLE_AGENT_CRITIC=false`.
 
+### Fixer (suggested fixes)
+
+Opt-in (`ENABLE_SUGGESTED_FIXES`, `drrepo audit --fixes`). After the report is built, and while the clone still exists, the top `MAX_SUGGESTED_FIXES` findings that cite a file and line (critical, high or medium; disputed and unverified ones left out) go to the fixer (`agents/fixer.py`, instructions in `fixer.md`) in one structured call with no tools. Each comes with its claim and the code around the line, fenced as data. The fixer may answer a unified diff per finding. `check_patch` keeps a patch only when all of these hold:
+
+- it is a diff of the cited file and no other;
+- every removed and context line occurs in that file exactly;
+- it has a hunk header and changes something;
+- it fits the size caps.
+
+A secret in the file reaches the model redacted, so a patch that tries to remove it fails the match and is dropped. Kept patches go to `suggested_fixes`. They are never applied, never pushed, and never change a score. A failed call adds a progress note and nothing else.
+
 ### Score bound
 
 Agent findings lower a category score by at most 25 points (`MAX_AGENT_PENALTY`, the mirror of the documentation rubric's ±25). Deterministic findings are not bounded. When the bound applies, the category notes say so. Agent recommendations never enter the report's quick wins.
@@ -140,6 +158,7 @@ The category's notes show the verdict counts and the score change, for example "
 src/drrepo/agents/instructions/
   planner.md          ## System
   critic.md           ## System
+  fixer.md            ## System
   shared.md           ## Narrative rules, ## Investigation rules
   security.md         ## Narrative, ## Investigation
   code_quality.md     ...

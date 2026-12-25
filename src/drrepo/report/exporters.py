@@ -15,7 +15,7 @@ from urllib.parse import quote
 from drrepo.models import rule_key
 from drrepo.report.html import to_html
 from drrepo.report.links import help_url, issue_permalink, permalink
-from drrepo.report.synthesis import grade
+from drrepo.report.synthesis import count_suffix, grade, llm_notice
 from drrepo.untrusted import one_line, sanitize
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -54,10 +54,12 @@ def _issue_location(report: dict[str, Any], issue: dict[str, Any]) -> str:
     return _linked(_location(issue), issue_permalink(report, issue))
 
 
-def _count(issue: dict[str, Any]) -> str:
-    """` ×N` for an aggregated issue, unless its title already states the count."""
-    n = issue.get("occurrences", 1)
-    return f" ×{n}" if n > 1 and "occurrence" not in issue["title"] else ""
+def _llm_notice_lines(report: dict[str, Any]) -> list[str]:
+    notice = llm_notice(report)
+    if notice is None:
+        return []
+    text, warning = notice
+    return ["", f"> {'**Warning:** ' if warning else ''}{_inert(text)}"]
 
 
 def to_markdown(report: dict[str, Any]) -> str:
@@ -79,8 +81,11 @@ def to_markdown(report: dict[str, Any]) -> str:
             else []
         ),
         f"**Generated:** {report.get('generated_at', '')} by DrRepo {report.get('drrepo_version', '')}  ",
-        "**Issues:** " + ", ".join(f"{n} {sev}" for sev, n in counts.items()) if counts else "",
+        ("**Issues:** " + ", ".join(f"{n} {sev}" for sev, n in counts.items()) + "  ")
+        if counts
+        else "",
         *_history_lines(report.get("score_history")),
+        *_llm_notice_lines(report),
         "",
         "## Category scores",
         "",
@@ -108,7 +113,7 @@ def to_markdown(report: dict[str, Any]) -> str:
     for issue in issues:
         sev = issue["severity"]
         lines.append(
-            f"### {_SEVERITY_ICON.get(sev, '')} [{sev.upper()}] {_inert(issue['title'])}{_count(issue)}"
+            f"### {_SEVERITY_ICON.get(sev, '')} [{sev.upper()}] {_inert(issue['title'])}{count_suffix(issue)}"
         )
         lines.append("")
         meta = [f"category: {issue['category']}", f"source: {_inert(issue.get('source'))}"]
@@ -140,6 +145,24 @@ def to_markdown(report: dict[str, Any]) -> str:
 
     if report.get("quick_wins"):
         lines += ["## Quick wins", ""] + [f"- {_inert(w)}" for w in report["quick_wins"]] + [""]
+
+    if fixes := report.get("suggested_fixes"):
+        lines += [
+            f"## Suggested fixes ({len(fixes)})",
+            "",
+            "Proposed by a model and checked to match the cited file. Review before applying.",
+            "",
+        ]
+        for fix in fixes:
+            where = _linked(_location(fix), issue_permalink(report, fix))
+            lines += [
+                f"### {_inert(fix.get('title', ''))} ({where})",
+                "",
+                _inert_block(fix.get("explanation", "")),
+                "",
+                *_fenced(fix.get("patch", ""), "diff"),
+                "",
+            ]
 
     vulnerable = [d for d in report.get("dependencies", []) if d.get("vulnerabilities")]
     if vulnerable:
@@ -199,10 +222,19 @@ def to_markdown(report: dict[str, Any]) -> str:
         for entry in suppressed:
             issue, s = entry["issue"], entry["suppression"]
             lines.append(
-                f"| {_inert(issue['title'])} | {_location(issue) or '-'} | {_inert(s['reason'])} "
+                f"| {_inert(issue['title'])} | {_cell(_location(issue)) or '-'} | {_inert(s['reason'])} "
                 f"| {s['origin']} | {s.get('expires') or '-'} |"
             )
     return "\n".join(lines) + "\n"
+
+
+def _fenced(text: Any, language: str = "") -> list[str]:
+    """Untrusted text as a fenced code block it can't close: the fence is longer
+    than any backtick run in it."""
+    body = sanitize(text)
+    longest = max((len(run) for run in re.findall(r"`+", body)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}{language}", *body.splitlines(), fence]
 
 
 def _history_lines(history: dict[str, Any] | None) -> list[str]:
@@ -271,7 +303,7 @@ def to_summary(report: dict[str, Any], max_issues: int = 10) -> str:
         for issue in issues[:max_issues]:
             sev = issue["severity"]
             lines.append(
-                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{_count(issue)} "
+                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{count_suffix(issue)} "
                 f"| {_cell(_issue_location(report, issue)) or '-'} |"
             )
         if len(issues) > max_issues:
@@ -297,7 +329,7 @@ def diff_to_markdown(diff: dict[str, Any], max_issues: int = 10) -> str:
         return f"{sha} ({score})"
 
     delta = diff.get("overall_delta")
-    verdict = "no change" if not delta else f"{delta:+.1f}"
+    verdict = "score n/a" if delta is None else "no change" if not delta else f"{delta:+.1f}"
     lines = [
         f"### DrRepo diff: {name}: {verdict}",
         "",
@@ -321,7 +353,7 @@ def diff_to_markdown(diff: dict[str, Any], max_issues: int = 10) -> str:
             sev = issue["severity"]
             extra = f" ({note[n]})" if note else ""
             lines.append(
-                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{_count(issue)}"
+                f"| {_SEVERITY_ICON.get(sev, '')} {sev} | {_inert(issue['title'])}{count_suffix(issue)}"
                 f"{extra} | {_inert(_location(issue)) or '-'} |"
             )
         if len(issues) > max_issues:

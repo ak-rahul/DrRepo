@@ -22,10 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - run: uv sync --locked
@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv build
       - run: uvx twine check --strict dist/*
       # Install the wheel alone (no repo checkout on the path) and run the entry point.
@@ -48,7 +48,7 @@ jobs:
           uv venv /tmp/wheel-env
           uv pip install --python /tmp/wheel-env dist/*.whl
           /tmp/wheel-env/bin/drrepo --version
-          /tmp/wheel-env/bin/python -c "import drrepo.agents.tool_server, drrepo.pipeline"
+          /tmp/wheel-env/bin/python -c "import drrepo.agents.tools, drrepo.pipeline"
           # Agent instructions are package data; make sure they shipped.
           /tmp/wheel-env/bin/python -c "from drrepo.agents.prompts import validate_all; validate_all()"
           /tmp/wheel-env/bin/python -c "from drrepo.report.schema import load_schema; load_schema()"
@@ -66,10 +66,10 @@ jobs:
           - os: windows-latest
             python: "3.12"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
@@ -81,24 +81,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv export --frozen --no-dev --all-extras --no-emit-project -o requirements.audit.txt
-      # Ignored until upstream ships a fix (no fixed release exists yet); drop each
-      # entry once Dependabot proposes the patched version.
-      # - orjson 3.13.0 (PYSEC-2026-4403..4406): transitive via langsmith and
-      #   langgraph-sdk; DrRepo never calls orjson itself.
-      # - pillow 13.0.0 (CVE-2026-137940, ImageMath divide/modulo crash):
-      #   transitive via streamlit; DrRepo never uses ImageMath.
-      - run: >-
-          uvx pip-audit -r requirements.audit.txt --disable-pip
-          --ignore-vuln PYSEC-2026-4403
-          --ignore-vuln PYSEC-2026-4404
-          --ignore-vuln PYSEC-2026-4405
-          --ignore-vuln PYSEC-2026-4406
-          --ignore-vuln CVE-2026-137940
+      # When an advisory has no fixed release yet, ignore it here with
+      # `--ignore-vuln <id>` and a comment saying why, until one ships.
+      - run: uvx pip-audit -r requirements.audit.txt --disable-pip
 
   integration:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
@@ -106,10 +96,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - run: uv sync --locked
@@ -133,11 +123,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false
@@ -152,3 +142,13 @@ jobs:
           docker run --rm drrepo:ci semgrep --version
           docker run --rm drrepo:ci git --version
           docker run --rm drrepo:ci sh -c 'test "$(id -u)" != 0'
+      # SCANNER_ISOLATION=container end to end: the host's DrRepo runs ruff and
+      # bandit inside the image just built, against a live daemon.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Container isolation against a live daemon
+        run: uv run pytest -m docker -v
+        env:
+          SCANNER_IMAGE: drrepo:ci

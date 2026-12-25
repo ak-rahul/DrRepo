@@ -41,19 +41,22 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from drrepo import cancellation
 from drrepo.config import Config
+from drrepo.errors import RunCancelled
 from drrepo.log import logger
 
 # Where container mode mounts the clone; scanners report paths under it.
 CONTAINER_ROOT = "/repo"
 # The container's own size-capped tmpfs (not a host path); also its HOME.
-CONTAINER_TMP = "/tmp"  # noqa: S108
+CONTAINER_TMP = "/tmp"  # noqa: S108  # nosec B108
 CONTAINER_USER = "65534:65534"  # nobody
 CONTAINER_PIDS_LIMIT = 256
 DEFAULT_TMPFS_MB = 512
@@ -142,6 +145,10 @@ def limited(argv: list[str], config: Config) -> list[str]:
     if config.scanner_memory_mb > 0:
         caps.append(f"--as={config.scanner_memory_mb * 1024 * 1024}")
     return [prlimit, *caps, "--", *argv] if caps else argv
+
+
+class OverLimit(subprocess.SubprocessError):
+    """`run_capped`'s `over_limit` check fired: the process tree was killed."""
 
 
 class SandboxUnavailable(OSError):
@@ -290,11 +297,19 @@ def run_capped(
     timeout: float,
     env: dict[str, str] | None = None,
     cleanup: Callable[[], None] | None = None,
+    over_limit: Callable[[], bool] | None = None,
+    check_every: float = 1.0,
 ) -> subprocess.CompletedProcess[str]:
     """`subprocess.run(argv, ...)` for a scanner: text output captured, no stdin,
     non-zero exits returned, environment `env` or else `scanner_env()`. On a
     timeout the whole process tree is killed, then `cleanup` runs (it removes a
-    container), before `subprocess.TimeoutExpired` is raised."""
+    container), before `subprocess.TimeoutExpired` is raised. `over_limit` is
+    called every `check_every` seconds while the process runs; when it returns
+    True the tree is killed the same way and `OverLimit` is raised (a clone
+    growing past its size cap is stopped, not downloaded in full first). A
+    cancelled run (`drrepo.cancellation`) kills the tree the same way within
+    `check_every` seconds and raises `RunCancelled`."""
+    cancellation.check()
     group = new_process_group()
     with subprocess.Popen(
         argv,
@@ -308,14 +323,37 @@ def run_capped(
         errors="replace",
         **group,
     ) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(process)
-            process.communicate()
-            if cleanup is not None:
-                cleanup()
-            raise
+        deadline = time.monotonic() + timeout
+        watched = over_limit is not None or cancellation.current() is not None
+        while True:
+            left = deadline - time.monotonic()
+            wait = min(check_every, left) if watched else left
+            try:
+                # Retrying communicate() after a timeout loses no output.
+                stdout, stderr = process.communicate(timeout=max(0.0, wait))
+                break
+            except subprocess.TimeoutExpired:
+                timed_out = time.monotonic() >= deadline
+                stopped = cancellation.cancelled()
+                if not (timed_out or stopped or (over_limit is not None and over_limit())):
+                    continue
+                kill_tree(process)
+                process.communicate()
+                if cleanup is not None:
+                    cleanup()
+                if stopped:
+                    raise RunCancelled from None
+                if timed_out:
+                    raise subprocess.TimeoutExpired(argv, timeout) from None
+                raise OverLimit(f"{argv[0]} stopped: over its limit") from None
+            except BaseException:
+                # Ctrl+C or another interrupt: Popen's own exit leaves the child
+                # running (it leads its own group, so it got no signal), and it
+                # must not outlive the run.
+                kill_tree(process)
+                if cleanup is not None:
+                    cleanup()
+                raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 

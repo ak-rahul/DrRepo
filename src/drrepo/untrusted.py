@@ -37,9 +37,15 @@ _HIDDEN_RE = re.compile(
     "\u2066-\u2069"  # bidi isolates
     "\u200e\u200f\u061c"  # bidi marks
     "\u200b-\u200d\u2060\ufeff"  # zero-width space/joiners, word joiner, BOM
+    "\u2061-\u2064"  # invisible math operators
+    "\u2028\u2029"  # line and paragraph separators
+    "\u00ad\u034f\u180e\u17b4\u17b5"  # soft hyphen, grapheme joiner, other invisibles
+    "\u115f\u1160\u3164\uffa0"  # Hangul fillers, rendered blank
+    "\ufe00-\ufe0f\U000e0100-\U000e01ef"  # variation selectors: can carry hidden bytes
+    "\ufff9-\ufffb"  # interlinear annotation marks
     "]"
 )
-_LABEL_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
+_LABEL_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,31}\Z")
 # Opening and closing markers, matched separately: one regex with a lazy body
 # and a back-reference rescans to the end of the text for every unclosed
 # opening, which is quadratic in text the repository controls.
@@ -68,14 +74,23 @@ def one_line(text: object, max_chars: int | None = None) -> str:
 
 
 def fence(label: str, text: object, max_chars: int | None = None) -> str:
-    """`text`, sanitized, between `<<<LABEL-nonce` and `LABEL-nonce>>>` lines.
+    """`text`, sanitized and with secrets redacted, between `<<<LABEL-nonce` and
+    `LABEL-nonce>>>` lines.
 
     The nonce is random per call, so text inside can't contain the closing marker.
+    Every prompt input and tool result passes through here, so this is where a
+    key found in the analyzed repository is kept from the LLM provider. Redaction
+    runs after sanitizing (a zero-width character or escape inside a key would
+    otherwise hide it from the patterns, then be removed) and before the cut (a
+    key cut short no longer matches).
     """
+    from drrepo.recon.secrets import redact_secrets  # here: keeps this module a leaf
+
     if not _LABEL_RE.match(label):
         raise ValueError(f"fence label must be upper-case letters, digits or _: {label!r}")
     marker = f"{label}-{secrets.token_hex(4)}"
-    return f"<<<{marker}\n{sanitize(text, max_chars)}\n{marker}>>>"
+    body = sanitize(redact_secrets(sanitize(text)), max_chars)
+    return f"<<<{marker}\n{body}\n{marker}>>>"
 
 
 def unfence(text: str) -> str:

@@ -96,3 +96,29 @@ def test_unfence_is_linear_in_unclosed_openings():
     started = time.monotonic()
     assert unfence(text) == text
     assert time.monotonic() - started < 1
+
+
+def test_sanitize_strips_smuggling_characters():
+    """Variation selectors and the other invisibles can carry text a model reads
+    and a person never sees."""
+    hidden = "\ufe0f\U000e0101\u2028\u2029\u00ad\u3164\u115f\u2062\ufff9\u180e"
+    assert sanitize(f"a{hidden}b") == "ab"
+
+
+def test_fence_redacts_secrets():
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    fenced = fence("TOOL_OUTPUT", f'TOKEN = "{key}"')
+    assert key not in fenced and "[REDACTED GitHub Token]" in fenced
+
+
+@pytest.mark.parametrize("hidden", ["\u200b", "\x1b[0m", "\u202e", "\x07"])
+def test_fence_redacts_a_key_split_by_a_character_sanitize_removes(hidden):
+    key = "sk-or-v1-" + "3f9a1c7e" * 8
+    fenced = fence("TOOL_OUTPUT", f'KEY = "sk-or-v1-{hidden}{key[9:]}"')
+    assert key not in fenced and "[REDACTED OpenRouter API Key]" in fenced
+
+
+def test_fence_redacts_before_cutting_a_long_text():
+    key = "ghp_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    fenced = fence("TOOL_OUTPUT", f'TOKEN = "{key}"', max_chars=30)
+    assert key[:12] not in fenced

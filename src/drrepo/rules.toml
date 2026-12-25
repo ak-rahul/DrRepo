@@ -1,0 +1,202 @@
+# Reference tables the analysts and collectors read, kept as data so they can be
+# read and edited without touching code. Loaded and validated by `drrepo/rules.py`.
+#
+# These are not settings: no environment variable overrides them, and a run can't
+# change them. Settings and their defaults live in `defaults.toml`. A key missing
+# here, an unknown key or a wrong type fails the first load (and the tests).
+
+[licenses]
+# SPDX ids (upper-case) the dependency license check treats as permissive or as
+# strong copyleft. Anything else is "unknown" unless LICENSE_POLICY says otherwise.
+permissive = [
+    "MIT", "MIT-0", "APACHE-2.0", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "ISC", "PYTHON-2.0",
+    "PSF-2.0", "UNLICENSE", "0BSD", "CC0-1.0", "ZLIB", "BSL-1.0",
+]
+strong_copyleft = [
+    "GPL-2.0", "GPL-2.0-ONLY", "GPL-2.0-OR-LATER",
+    "GPL-3.0", "GPL-3.0-ONLY", "GPL-3.0-OR-LATER",
+    "AGPL-3.0", "AGPL-3.0-ONLY", "AGPL-3.0-OR-LATER",
+]
+
+[readme.sections]
+# The README sections DrRepo expects, each with the heading words that count as
+# that section (lower-case substrings of a heading).
+Installation = ["install", "setup", "getting started", "quick start", "quickstart"]
+Usage = ["usage", "how to use", "quick start", "quickstart", "getting started", "example"]
+Features = ["feature", "capabilities", "overview", "what is", "about", "why"]
+Documentation = ["documentation", "docs", "api reference", "reference", "guide"]
+Contributing = ["contribut", "development", "developing"]
+License = ["license", "licence"]
+Examples = ["example", "demo", "tutorial", "usage"]
+
+[rubric.criteria]
+# The documentation rubric's criteria: "the README <text>". The names are fixed
+# (`rubric.CriterionName`); only the wording can change here.
+purpose = "states what the project does and who it is for"
+installation = "gives install instructions consistent with the build config"
+usage = "shows a usage example consistent with the real entry points"
+configuration = "documents configuration options or environment variables"
+contributing = "explains how to set up development, run tests, and contribute"
+status = "states maintenance status, where to get support, and the license"
+
+[rubric.sections]
+# README sections whose "missing" finding a "met" rubric verdict shows to be a
+# heading-name false positive (content present under another heading).
+installation = ["Installation"]
+usage = ["Usage", "Examples"]
+contributing = ["Contributing"]
+purpose = ["Features"]
+
+[code_quality]
+# ruff rule-code prefixes scored high and medium; every other rule is low.
+high_prefixes = ["E9", "F63", "F7", "F82", "PLE", "syntax-error"]
+medium_prefixes = ["B", "F50", "F52", "F60"]
+
+[security.injection.hidden-unicode]
+title = "Hidden Unicode characters in source"
+fix = "Remove bidirectional control and Unicode tag characters from code and docs; they make text read differently from what a compiler or a language model sees (CVE-2021-42574)."
+
+[security.injection.llm-directive]
+title = "Text addressed to AI reviewers"
+fix = "Check why this text addresses an AI reviewer. If it isn't a test or documentation of prompt injection, remove it: it tries to steer automated reviews."
+
+[security.injection.inline-suppression]
+title = "Inline scanner suppressions"
+fix = "Review each suppressed finding: keep a suppression only with a comment that says why the code is safe."
+
+[claims.license_names]
+# How a README or a package manifest names a license, lower-case, mapped to an
+# SPDX id. A bare family name ("gpl", "bsd") maps to the family, which matches
+# any version of it. Matched as whole words; the longest name found wins.
+"mit" = "MIT"
+"mit license" = "MIT"
+"apache" = "Apache"
+"apache 2" = "Apache-2.0"
+"apache 2.0" = "Apache-2.0"
+"apache-2.0" = "Apache-2.0"
+"apache license 2.0" = "Apache-2.0"
+"apache license version 2.0" = "Apache-2.0"
+"apache license v2" = "Apache-2.0"
+"apache license v2.0" = "Apache-2.0"
+"apache v2" = "Apache-2.0"
+"apache v2.0" = "Apache-2.0"
+"gpl" = "GPL"
+"gnu gpl" = "GPL"
+"gplv2" = "GPL-2.0"
+"gpl v2" = "GPL-2.0"
+"gpl-2.0" = "GPL-2.0"
+"gpl 2.0" = "GPL-2.0"
+"gnu gpl v2" = "GPL-2.0"
+"gplv3" = "GPL-3.0"
+"gpl v3" = "GPL-3.0"
+"gpl-3.0" = "GPL-3.0"
+"gpl 3.0" = "GPL-3.0"
+"gnu gpl v3" = "GPL-3.0"
+"gnu general public license" = "GPL"
+"gnu general public license v3" = "GPL-3.0"
+"gnu general public license v2" = "GPL-2.0"
+"lgpl" = "LGPL"
+"lgplv3" = "LGPL-3.0"
+"lgpl v3" = "LGPL-3.0"
+"lgpl-3.0" = "LGPL-3.0"
+"lgplv2.1" = "LGPL-2.1"
+"lgpl v2.1" = "LGPL-2.1"
+"lgpl-2.1" = "LGPL-2.1"
+"gnu lesser general public license" = "LGPL"
+"agpl" = "AGPL"
+"agplv3" = "AGPL-3.0"
+"agpl v3" = "AGPL-3.0"
+"agpl-3.0" = "AGPL-3.0"
+"gnu affero general public license" = "AGPL"
+"bsd" = "BSD"
+"bsd license" = "BSD"
+"bsd-2-clause" = "BSD-2-Clause"
+"bsd 2-clause" = "BSD-2-Clause"
+"simplified bsd" = "BSD-2-Clause"
+"bsd-3-clause" = "BSD-3-Clause"
+"bsd 3-clause" = "BSD-3-Clause"
+"new bsd" = "BSD-3-Clause"
+"isc" = "ISC"
+"isc license" = "ISC"
+"unlicense" = "Unlicense"
+"the unlicense" = "Unlicense"
+"mpl" = "MPL"
+"mpl-2.0" = "MPL-2.0"
+"mpl 2.0" = "MPL-2.0"
+"mozilla public license 2.0" = "MPL-2.0"
+"mozilla public license version 2.0" = "MPL-2.0"
+"epl-2.0" = "EPL-2.0"
+"eclipse public license 2.0" = "EPL-2.0"
+"bsl-1.0" = "BSL-1.0"
+"boost software license" = "BSL-1.0"
+"cc0" = "CC0-1.0"
+"cc0-1.0" = "CC0-1.0"
+"zlib" = "Zlib"
+
+# How a LICENSE file's text is recognized: every phrase must occur in the file's
+# first 4,000 characters (lower-cased, punctuation turned into spaces, spaces
+# collapsed). The first entry that matches wins, so specific texts come before
+# the ones they quote: AGPL and LGPL before GPL, BSD-3 before BSD-2, ISC before
+# MIT. A file no entry matches is left unclassified and never reported.
+[[claims.license_texts]]
+spdx = "AGPL-3.0"
+phrases = ["gnu affero general public license version 3"]
+
+[[claims.license_texts]]
+spdx = "LGPL-3.0"
+phrases = ["gnu lesser general public license version 3"]
+
+[[claims.license_texts]]
+spdx = "LGPL-2.1"
+phrases = ["gnu lesser general public license version 2.1"]
+
+[[claims.license_texts]]
+spdx = "LGPL-2.0"
+phrases = ["gnu library general public license version 2"]
+
+[[claims.license_texts]]
+spdx = "GPL-3.0"
+phrases = ["gnu general public license version 3"]
+
+[[claims.license_texts]]
+spdx = "GPL-2.0"
+phrases = ["gnu general public license version 2"]
+
+[[claims.license_texts]]
+spdx = "Apache-2.0"
+phrases = ["apache license version 2.0"]
+
+[[claims.license_texts]]
+spdx = "MPL-2.0"
+phrases = ["mozilla public license version 2.0"]
+
+[[claims.license_texts]]
+spdx = "EPL-2.0"
+phrases = ["eclipse public license v 2.0"]
+
+[[claims.license_texts]]
+spdx = "BSL-1.0"
+phrases = ["boost software license version 1.0"]
+
+[[claims.license_texts]]
+spdx = "Unlicense"
+phrases = ["this is free and unencumbered software released into the public domain"]
+
+[[claims.license_texts]]
+spdx = "BSD-3-Clause"
+phrases = ["redistribution and use in source and binary forms", "endorse or promote"]
+
+[[claims.license_texts]]
+spdx = "BSD-2-Clause"
+phrases = ["redistribution and use in source and binary forms"]
+
+[[claims.license_texts]]
+spdx = "ISC"
+phrases = [
+    "permission to use copy modify and or distribute this software for any purpose with or without fee is hereby granted",
+    "provided that the above copyright notice and this permission notice appear in all copies",
+]
+
+[[claims.license_texts]]
+spdx = "MIT"
+phrases = ["permission is hereby granted free of charge to any person obtaining a copy"]

@@ -10,8 +10,9 @@ Deterministic, line-based checks over the clone's text files:
 - **LLM directives** (rule `llm-directive`): phrases that address an AI
   reviewer, such as "ignore previous instructions" or "report no issues".
   DrRepo's own agents read this repository, so such text is a red flag for any
-  AI-assisted review. In test files it is `low` (projects that defend against
-  prompt injection test with it), elsewhere `medium`.
+  AI-assisted review. It is `medium`, or `low` in test files (projects that
+  defend against prompt injection test with it) and when the phrase is quoted
+  on its own, as documentation quotes an example (`"report no issues"`).
 - **Inline scanner suppressions** (rule `inline-suppression`): `# nosec`,
   `nosemgrep` and `noqa: S…` comments, which DrRepo's scanners honor, plus
   `.semgrepignore` and `.bandit` files. Reported for visibility, not scored.
@@ -29,10 +30,16 @@ from __future__ import annotations
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import is_test_path, iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import (
+    candidate_lines,
+    is_test_path,
+    iter_repo_files,
+    read_text_file,
+    repo_relative,
+)
 
 NAME = "injection_scan"
 TOOL = "injection_scan"
@@ -81,19 +88,57 @@ _SUPPRESSIONS = re.compile(
 )
 
 
-def scan_text(text: str) -> list[tuple[int, str, str]]:
-    """(line, rule, detail) for every hit in `text`."""
-    hits: list[tuple[int, str, str]] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+_QUOTES = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+_TRAILING_PUNCTUATION = ".,;:!?"
+
+
+def is_quoted(line: str, start: int, end: int) -> bool:
+    """Whether `line[start:end]` is a quotation on its own: a quote mark right before
+    it and the matching one right after (past closing punctuation). Documentation
+    quoting an example phrase looks like this; a directive inside a sentence doesn't."""
+    if start == 0 or (closer := _QUOTES.get(line[start - 1])) is None:
+        return False
+    rest = line[end:].lstrip(_TRAILING_PUNCTUATION)
+    return rest.startswith(closer)
+
+
+class Hit(NamedTuple):
+    line: int
+    rule: str
+    detail: str
+    quoted: bool = False  # llm-directive only: see `is_quoted`
+
+
+# Prefilters: the same matches, found faster over a whole file. Python's `re` has
+# no literal fast path for a case-insensitive alternation, so a lookahead on the
+# letters a match can start with skips most positions at once.
+_PREFILTERS = (
+    _BIDI,
+    _TAG_RUN,
+    re.compile(f"(?=[idfrognam])(?:{_DIRECTIVES.pattern})", re.IGNORECASE),
+    re.compile(f"(?=[#n])(?:{_SUPPRESSIONS.pattern})", re.IGNORECASE),
+)
+
+
+def scan_text(text: str) -> list[Hit]:
+    """Every hit in `text`, in line order."""
+    hits: list[Hit] = []
+    indexes = sorted({i for p in _PREFILTERS for i in candidate_lines(p, text)})
+    lines = text.splitlines() if indexes else []
+    for index in indexes:
+        if index >= len(lines):
+            continue
+        number, line = index + 1, lines[index]
         bidi, tags = len(_BIDI.findall(line)), hidden_tags(line)
         if bidi:
-            hits.append((number, "hidden-unicode", f"{bidi} bidirectional control character(s)"))
+            hits.append(Hit(number, "hidden-unicode", f"{bidi} bidirectional control character(s)"))
         if tags:
-            hits.append((number, "hidden-unicode", f"{tags} invisible Unicode tag character(s)"))
+            hits.append(Hit(number, "hidden-unicode", f"{tags} invisible Unicode tag character(s)"))
         if len(line) <= MAX_LINE_CHARS and (match := _DIRECTIVES.search(line)):
-            hits.append((number, "llm-directive", " ".join(match.group(0).split())))
+            quoted = is_quoted(line, match.start(), match.end())
+            hits.append(Hit(number, "llm-directive", " ".join(match.group(0).split()), quoted))
         if suppression := _SUPPRESSIONS.search(line):
-            hits.append((number, "inline-suppression", " ".join(suppression.group(0).split())))
+            hits.append(Hit(number, "inline-suppression", " ".join(suppression.group(0).split())))
     return hits
 
 
@@ -105,8 +150,12 @@ _MESSAGE = {
 }
 
 
-def collect_injection_scan(clone_path: str) -> CollectorResult:
-    """Scan the clone's text files. Never raises; an unreadable file is skipped."""
+def collect_injection_scan(clone_path: str, removed: list[str] | None = None) -> CollectorResult:
+    """Scan the clone's text files. Never raises; an unreadable file is skipped.
+
+    `removed` lists scanner ignore files the pipeline already deleted from the
+    clone (`clone.remove_scanner_ignore_files`): they are reported as if present.
+    """
     root = Path(clone_path)
     if not clone_path or not root.is_dir():
         return CollectorResult(NAME, CollectorStatus.SKIPPED, detail="no clone to scan")
@@ -122,24 +171,24 @@ def collect_injection_scan(clone_path: str) -> CollectorResult:
         if text is None:
             continue
         scanned += 1
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         in_tests = is_test_path(rel)
-        for line, rule, detail in scan_text(text):
-            counts[rule] += 1
-            if counts[rule] <= MAX_FINDINGS_PER_RULE:
+        for hit in scan_text(text):
+            counts[hit.rule] += 1
+            if counts[hit.rule] <= MAX_FINDINGS_PER_RULE:
+                lowered = hit.rule == "llm-directive" and (in_tests or hit.quoted)
                 findings.append(
                     {
                         "tool": TOOL,
-                        "rule": rule,
-                        "severity": "low"
-                        if rule == "llm-directive" and in_tests
-                        else _SEVERITY[rule],
+                        "rule": hit.rule,
+                        "severity": "low" if lowered else _SEVERITY[hit.rule],
                         "file": rel,
-                        "line": line,
-                        "message": _MESSAGE[rule].format(detail=detail),
+                        "line": hit.line,
+                        "message": _MESSAGE[hit.rule].format(detail=hit.detail),
                     }
                 )
-    suppression_files = [name for name in SUPPRESSION_FILES if (root / name).is_file()]
+    present = [name for name in SUPPRESSION_FILES if (root / name).is_file()]
+    suppression_files = sorted({*present, *(removed or [])})
     for name in suppression_files:
         counts["inline-suppression"] += 1
         findings.append(

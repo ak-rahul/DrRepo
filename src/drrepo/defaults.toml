@@ -6,22 +6,34 @@
 # which wins over this file. Reference: docs/configuration.md.
 #
 # API keys are not here: they come from the environment only (GROQ_API_KEY,
-# OPENAI_API_KEY, ANTHROPIC_API_KEY, GH_TOKEN or GITHUB_TOKEN).
+# OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GH_TOKEN or GITHUB_TOKEN).
 #
 # Section names only group the keys; every key is unique across the file.
 
+[secrets]
+# Also read API keys from the OS keyring (Windows Credential Manager, macOS
+# Keychain, Secret Service), service "drrepo", one entry per variable, when the
+# environment and .env files don't set them. `drrepo keys set --keyring` stores
+# a key there and turns this on. Needs the `keyring` extra (uv sync --extra keyring).
+use_keyring = false
+
 [llm]
-model_provider = "groq"             # groq | openai | anthropic | ollama
+model_provider = "groq"             # groq | openai | anthropic | openrouter | ollama
 # Empty model names fall back: role model -> model_name -> the provider's default
 # (groq openai/gpt-oss-120b, openai gpt-4o-mini, anthropic claude-sonnet-5-5,
-# ollama llama3.1). Deep mode needs a model that supports tool calling.
+# openrouter openai/gpt-oss-120b, ollama llama3.1). Deep mode needs a model that supports tool calling.
 model_name = ""
 model_name_planner = ""             # Lead Investigator and documentation rubric
 model_name_narrative = ""           # short category summaries
 model_name_investigation = ""       # deep tool-calling investigations
 model_name_critic = ""              # second look at severe agent findings
+# A second provider for when the first can't serve a run: its circuit breaker
+# opened, or it refused the account (daily quota, no credits, rejected key), or
+# LLM_DAILY_TOKEN_LIMIT is spent. Needs that provider's key; "" = no fallback.
+fallback_provider = ""
+fallback_model_name = ""            # empty = the fallback provider's default model
 ollama_base_url = "http://localhost:11434"
-# Any OpenAI-compatible endpoint (OpenRouter, Gemini, Cerebras, Mistral, DeepSeek,
+# Any other OpenAI-compatible endpoint (Gemini, Cerebras, Mistral, DeepSeek,
 # NVIDIA...) with MODEL_PROVIDER=openai, OPENAI_API_KEY and MODEL_NAME set.
 openai_base_url = ""
 # How structured outputs are requested: "" = the provider's default,
@@ -75,8 +87,12 @@ license_allow = []
 enable_deep_investigation = true    # false = every category shallow
 enable_llm_judgment = true          # bounded LLM score adjustment (documentation rubric, +/-25)
 enable_agent_critic = true          # re-check high/critical agent findings
-enable_mcp_tools = true             # tools via DrRepo's in-memory MCP server; false = in-process
 max_tool_calls_per_investigator = 8
+# Opt-in: after the report is built, one LLM call proposes a patch (unified diff)
+# for the most severe findings that cite a line. Patches are checked against the
+# code and shown as suggestions, never applied. `drrepo audit --fixes` per run.
+enable_suggested_fixes = false
+max_suggested_fixes = 5
 max_agent_issues_per_category = 10  # agent findings kept per investigation, most severe first
 investigator_timeout_seconds = 90   # wall-clock budget per investigation
 llm_max_parallel_investigations = 0 # investigations at once (0 = unlimited)
@@ -105,10 +121,14 @@ enforce_llm_token_budget = true
 llm_daily_token_limit = 0
 # Expected cost of one deep investigation until score history has measurements.
 estimated_tokens_per_deep_investigation = 12000
+# Blended USD price per million tokens (input and output together), for the
+# estimated cost shown in reports and the terminal UI. 0 = don't estimate.
+llm_cost_per_million_tokens = 0.0
 estimated_tokens_per_summary = 1500     # one narrative, rubric, planner or critic call; set aside before sizing investigations
 
 [cache]
-enable_dependency_lookup_cache = true   # OSV/deps.dev answers, in memory, per process
+enable_dependency_lookup_cache = true   # OSV/deps.dev answers, shared by the runs of one process
+persist_dependency_cache = true         # also keep them in reports/dependency_cache.json, for later processes
 dependency_cache_ttl_seconds = 3600     # a cached answer is looked up again after this
 dependency_cache_max_entries = 20000    # per kind of lookup; the oldest are dropped first
 
@@ -120,11 +140,12 @@ trust_repo_suppressions = false     # also honor the analyzed repository's own .
 enable_score_history = true
 store_backend = "json"              # json: reports/history.json | sqlite: reports/drrepo.db
 store_path = ""                     # empty = the backend's default file
+# Folder that holds reports/ and logs/. Empty: the current folder when it has a
+# .env or .env.local (a project folder), else the per-user folder (drrepo.paths).
+data_dir = ""
 
-[api]
-# Local API (drrepo serve): this machine only.
-api_workers = 2                     # analyses running at once
-api_max_queued = 50                 # waiting analyses before POST /analyses returns 503
+[tui]
+tui_theme = "phosphor"             # phosphor | amber | synthwave | ice | paper (or any Textual theme)
 
 # Per-provider defaults: applied over the values above when model_provider is that
 # provider. Environment variables and .env files still win.
@@ -135,5 +156,9 @@ api_max_queued = 50                 # waiting analyses before POST /analyses ret
 llm_max_parallel_investigations = 1
 investigation_context_tokens = 7000
 investigator_timeout_seconds = 240
+# At that request size each model call costs about 5,000 tokens, and about six
+# calls fit the timeout: price a deep investigation accordingly, so the planner
+# plans what the run's budget can really carry.
+estimated_tokens_per_deep_investigation = 30000
 # The free tier's daily quota (200,000 tokens per model per day).
 llm_daily_token_limit = 200000

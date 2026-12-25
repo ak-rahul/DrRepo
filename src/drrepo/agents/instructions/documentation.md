@@ -37,5 +37,6 @@ You are investigating documentation quality. Read the README and any `docs/` dir
 - Are documented **configuration options and environment variables** actually read by the code (`search_code` for them)?
 - Are there **broken internal links** to files or sections that do not exist?
 - Is anything **important undocumented**, such as a required environment variable or a breaking change in the changelog?
+- Do the README's **claims about the project hold**? Take the concrete, checkable ones: features it lists, file formats, platforms, integrations or commands it says it supports, and statements like "async", "type-safe", "no network access" or "works offline". For each, `search_code` and `read_file` for the code that would provide it. Report a claim when the code clearly doesn't support it (the feature isn't implemented, the format has no parser, the integration doesn't exist), citing the README line and quoting it as evidence, and say what you searched for. A claim you couldn't settle is not a finding. Skip marketing language that can't be checked ("fast", "simple", "powerful"). License, Python version, CI and coverage badges, "zero dependencies" and "actively maintained" are already checked automatically: don't repeat them.
 
 Report documentation that is missing, wrong, or out of date, citing the file you found it in. Do not report prose style.

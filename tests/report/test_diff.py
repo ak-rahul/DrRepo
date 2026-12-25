@@ -182,6 +182,15 @@ def test_contract_rejects_unknown_fields(pair):
         validate_diff(broken)
 
 
+def test_markdown_says_score_n_a_when_a_side_has_no_score(pair):
+    base, head = pair
+    diff = diff_reports(base, head)
+    diff["overall_delta"] = None
+    assert diff_to_markdown(diff).startswith("### DrRepo diff: octo/demo: score n/a")
+    diff["overall_delta"] = 0.0
+    assert diff_to_markdown(diff).startswith("### DrRepo diff: octo/demo: no change")
+
+
 def test_markdown_is_short_and_inert(pair):
     base, head = pair
     head["issues"][2]["title"] = "New secret for @octocat <img src=x>"

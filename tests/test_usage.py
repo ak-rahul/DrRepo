@@ -30,7 +30,14 @@ def test_an_unreadable_ledger_counts_nothing_and_is_replaced(tmp_path):
     assert ledger.used("groq") == 42
 
 
-def test_the_ledger_sits_next_to_the_store(tmp_path):
+def test_the_ledger_sits_next_to_the_store(tmp_path, monkeypatch):
+    from drrepo import paths
+
+    # Pinned, not taken from wherever pytest runs: a checkout with a .env is a
+    # project folder, CI's clean one is not.
+    monkeypatch.chdir(tmp_path)
+    assert ledger_path(Config()) == paths.user_data_dir() / "llm_usage.json"
+    (tmp_path / ".env").write_text("", encoding="utf-8")
     assert ledger_path(Config()).as_posix() == "reports/llm_usage.json"
     store = tmp_path / "db" / "drrepo.db"
     assert ledger_path(Config(store_path=str(store))) == store.parent / "llm_usage.json"
@@ -105,3 +112,57 @@ def test_parallel_runs_share_the_daily_limit_instead_of_each_seeing_all_of_it(tm
     service._record_daily_usage(config, first, held)
     # The hold is released and what the run really used is in the ledger.
     assert service.daily_tokens_left() == 3800
+
+
+def test_a_run_cancelled_at_the_daily_note_releases_its_hold(tmp_path):
+    import threading
+
+    import pytest
+
+    from drrepo.errors import RunCancelled
+
+    service, _ = _service(tmp_path, limit=5000)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(RunCancelled):
+        service.analyze("https://github.com/octo/demo", record_history=False, cancel=cancel)
+    assert service._daily_reserved == 0 and service.daily_tokens_left() == 5000
+
+
+def test_token_meter_and_cost_estimate():
+    from drrepo.usage import estimated_cost, token_meter
+
+    assert estimated_cost(1000, 0.0) is None
+    assert estimated_cost(250_000, 2.0) == 0.5
+    assert token_meter(1234, 60000) == "1,234 / 60,000 tokens"
+    assert token_meter(250_000, 0, 2.0) == "250,000 tokens · ~$0.5000"
+
+
+def test_on_tokens_hears_every_recorded_call_and_a_failing_listener_is_ignored(tmp_path):
+    service, _ = _service(tmp_path, limit=0)
+    heard = []
+    service.analyze(
+        "https://github.com/octo/demo", record_history=False, on_tokens=lambda *a: heard.append(a)
+    )
+    assert heard == [(100, 60000)]
+
+    def broken(_used, _limit):
+        raise RuntimeError("display gone")
+
+    service.analyze("https://github.com/octo/demo", record_history=False, on_tokens=broken)
+
+
+def test_the_summary_shows_tokens_cost_and_fallback_share(capsys):
+    from drrepo.interfaces.cli import print_summary
+
+    usage = {
+        "used_tokens": 1500,
+        "max_tokens": 60000,
+        "remaining_tokens": 58500,
+        "estimated_cost_usd": 0.0015,
+        "by_label": {"planner": 1000, "fallback:narrative": 500},
+    }
+    print_summary({**REPORT, "llm_usage": usage})
+    assert "LLM:      1,500 of 60,000 tokens (~$0.0015), 500 by the fallback provider" in (
+        capsys.readouterr().out
+    )

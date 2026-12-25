@@ -30,13 +30,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import iter_repo_files, read_text_file, repo_relative
 
 MAX_INDEXED_FILES = 5000
 MAX_SYMBOLS = 100_000
 BUILD_TIME_BUDGET_SECONDS = 20.0
 MAX_SIGNATURE_CHARS = 160
-NAME_RE = re.compile(r"^[A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,4}$")
+NAME_RE = re.compile(r"^[A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,4}\Z")
 
 LANGUAGES = {
     ".py": "python",
@@ -240,7 +240,7 @@ class SymbolIndex:
                 text = read_text_file(path)
                 if text is None:
                     continue
-                rel = relative_posix(path, root)
+                rel = repo_relative(path, root)
                 self.files.append(rel)
                 found = python_symbols(rel, text) if language == "python" else None
                 self.symbols += found if found is not None else pattern_symbols(rel, text, language)

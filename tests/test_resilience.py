@@ -120,15 +120,14 @@ def test_concurrent_failures_are_all_counted():
     assert breaker.failure_count == 400
 
 
-def test_reset_and_state_snapshot():
+def test_state_snapshot():
     breaker = CircuitBreaker(failure_threshold=1, timeout=60, name="llm")
     with pytest.raises(ValueError):
         breaker.call(_fail)
-    breaker.reset()
     assert breaker.get_state() == {
         "name": "llm",
-        "state": "closed",
-        "failure_count": 0,
+        "state": "open",
+        "failure_count": 1,
         "failure_threshold": 1,
         "timeout": 60,
     }
@@ -190,9 +189,42 @@ class TestRetry:
             wrong_type()
         assert calls == [1]
 
+    def test_honors_retry_after_and_keeps_the_raw_error_off_warning(self, monkeypatch, caplog):
+        sleeps: list[float] = []
+        monkeypatch.setattr("drrepo.resilience.time.sleep", sleeps.append)
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        error = RateLimitError("Rate limit reached in organization `org_01secret`")
+        error.response = Mock(headers={"retry-after": "7"})  # type: ignore[attr-defined]
+        calls = []
+
+        @retry_with_backoff(max_retries=1, max_delay=30)
+        def limited() -> str:
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+            return "ok"
+
+        with caplog.at_level("INFO", logger="drrepo"):
+            assert limited() == "ok"
+        assert sleeps == [7.0]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings and all("org_" not in w for w in warnings)
+        assert "RateLimitError (HTTP 429)" in warnings[0]
+
     @pytest.mark.parametrize(
         ("status", "retryable"),
-        [(401, False), (403, False), (413, False), (429, True), (500, True), (None, True)],
+        [
+            (401, False),
+            (402, False),
+            (403, False),
+            (413, False),
+            (429, True),
+            (500, True),
+            (None, True),
+        ],
     )
     def test_is_retryable_llm_error(self, status, retryable):
         error = Exception("x")
@@ -209,6 +241,15 @@ class TestRetry:
         daily = Exception("Rate limit reached ... on tokens per day (TPD): Limit 200000")
         daily.status_code = 429  # type: ignore[attr-defined]
         assert is_retryable_llm_error(daily) is False
+        free_daily = Exception(
+            "Error code: 429 - {'error': {'message': 'Rate limit exceeded: free-models-per-day. "
+            "Add 10 credits to unlock 1000 free model requests per day', 'code': 429}}"
+        )
+        free_daily.status_code = 429  # type: ignore[attr-defined]
+        assert is_retryable_llm_error(free_daily) is False
+        per_minute = Exception("Rate limit exceeded: free-models-per-min.")
+        per_minute.status_code = 429  # type: ignore[attr-defined]
+        assert is_retryable_llm_error(per_minute) is True
         bad = Exception("Error code: 400 - context length exceeded")
         bad.status_code = 400  # type: ignore[attr-defined]
         assert is_retryable_llm_error(bad) is False
@@ -217,3 +258,34 @@ class TestRetry:
         error = Exception("x")
         error.response = Mock(status_code=401)  # type: ignore[attr-defined]
         assert is_retryable_llm_error(error) is False
+
+
+def test_a_neutral_error_or_a_cancelled_call_never_opens_the_breaker():
+    from drrepo.errors import RunCancelled
+
+    breaker = CircuitBreaker(failure_threshold=1, timeout=60, neutral=(ValueError,))
+    for error in (ValueError("reply did not parse"), RunCancelled()):
+
+        def fail(error=error):
+            raise error
+
+        with pytest.raises(type(error)):
+            breaker.call(fail)
+    assert breaker.get_state()["state"] == "closed" and breaker.failure_count == 0
+
+
+def test_a_cancelled_run_stops_a_retry_backoff_at_once():
+    from drrepo import cancellation
+    from drrepo.errors import RunCancelled
+    from drrepo.resilience import retry_with_backoff
+
+    @retry_with_backoff(max_retries=3, initial_delay=30)
+    def flaky():
+        raise ConnectionError("down")
+
+    event = threading.Event()
+    threading.Timer(0.2, event.set).start()
+    started = time.monotonic()
+    with cancellation.scope(event), pytest.raises(RunCancelled):
+        flaky()
+    assert time.monotonic() - started < 5

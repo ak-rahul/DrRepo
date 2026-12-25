@@ -22,8 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from drrepo.agents import prompts
-from drrepo.agents.llm import LLMRuntime
-from drrepo.log import logger
+from drrepo.agents.llm import LLMRuntime, log_llm_failure
 from drrepo.models import (
     Category,
     CategoryFinding,
@@ -222,10 +221,6 @@ class Analyst(ABC):
     def unassessed(self, reason: str) -> Assessment:
         return Assessment(issues=[], score=0.0, summary=reason, assessed=False)
 
-    def run_shallow(self, recon: Recon, llm: LLMRuntime | None) -> CategoryFinding:
-        """`assess` + `narrate`: the complete shallow path."""
-        return self.narrate(self.assess(recon), llm)
-
     def narrate(self, assessment: Assessment, llm: LLMRuntime | None) -> CategoryFinding:
         """Turn an assessment into a finding, with one LLM-written summary if possible."""
         summary = assessment.summary
@@ -235,8 +230,8 @@ class Analyst(ABC):
                 facts = fence("FACTS", assessment.narrative_facts)
                 summary = sanitize(llm.complete(self.narrative_prompt, facts), 1200) or summary
             except Exception as e:
-                logger.warning(
-                    f"{self.category.value}: narrative LLM call failed ({e}); using automated summary"
+                log_llm_failure(
+                    f"{self.category.value}: narrative LLM call failed, using automated summary", e
                 )
                 notes.append(
                     f"LLM summary unavailable ({type(e).__name__}); automated summary shown."

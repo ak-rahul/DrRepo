@@ -26,6 +26,7 @@ from filelock import FileLock
 
 from drrepo.config import Config
 from drrepo.log import logger
+from drrepo.paths import state_dir
 
 WINDOW_SECONDS = 24 * 60 * 60
 LEDGER_FILE = "llm_usage.json"
@@ -34,9 +35,23 @@ _thread_lock = threading.Lock()
 
 
 def ledger_path(config: Config) -> Path:
-    """`llm_usage.json` in the store's folder (`reports/` unless STORE_PATH moves it)."""
-    folder = Path(config.store_path).parent if config.store_path else Path("reports")
+    """`llm_usage.json` in the store's folder (the data folder unless STORE_PATH moves it)."""
+    folder = Path(config.store_path).parent if config.store_path else state_dir(config.data_dir)
     return folder / LEDGER_FILE
+
+
+def estimated_cost(tokens: int, per_million: float) -> float | None:
+    """USD for `tokens` at LLM_COST_PER_MILLION_TOKENS, or None when no price is set."""
+    if per_million <= 0:
+        return None
+    return round(tokens * per_million / 1_000_000, 4)
+
+
+def token_meter(used: int, limit: int, per_million: float = 0.0) -> str:
+    """`12,345 / 60,000 tokens · ~$0.0123`: the live meter and the summary line."""
+    text = f"{used:,} / {limit:,} tokens" if limit else f"{used:,} tokens"
+    cost = estimated_cost(used, per_million)
+    return text + (f" · ~${cost:.4f}" if cost is not None else "")
 
 
 class DailyLedger:

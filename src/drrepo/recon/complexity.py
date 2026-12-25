@@ -8,8 +8,13 @@ Two deterministic measurements, both parse-only:
 - **Duplication** with a line-window detector: each file's code lines are
   normalized (whitespace collapsed; blank, comment-only and brace-only lines
   dropped), and every window of `DUPLICATE_WINDOW` consecutive lines is hashed.
-  A window seen at two or more places marks its lines duplicated. It finds
-  copy-paste, not renamed or reordered clones.
+  A window seen at two or more places marks its lines duplicated. A second
+  pass finds copies with renamed identifiers: the same windows with every
+  identifier, string and number abstracted (`I`, `S`, `N`; keywords and
+  punctuation kept), counted only where the exact text differs. A window needs
+  `MIN_RENAMED_TOKENS` tokens and `MIN_DISTINCT_LINES` different abstract lines,
+  so runs of look-alike lines (`self.x = x` blocks, tables of constants) don't
+  count. Reordered clones are not found.
 
 Test, example, documentation and vendored code is left out, as are minified
 files: complexity there says little about the product. File count, file size
@@ -18,13 +23,15 @@ and wall time are capped; a capped run says so in `truncated`.
 `data` schema (status OK):
     files_analyzed: int, functions: int, nloc: int, languages: {ext: files},
     average_ccn: float | None, truncated: bool,
-    thresholds: {ccn, nloc, window},
-    complex_count: int, complex_functions: [{file, line, name, ccn, nloc}]
+    thresholds: {ccn, very_ccn, nloc, window},
+    complex_count: int, very_complex_count: int (CCN above `very_ccn`),
+    complex_functions: [{file, line, name, ccn, nloc}]
         (CCN above the threshold, worst first, up to 30),
     long_count: int, long_functions: [{file, line, name, ccn, nloc}]
         (NLOC above the threshold, longest first, up to 30),
     duplication: {lines: int, duplicated_lines: int, ratio: float | None,
-                  blocks: [{file, line, end_line, lines, also_in: {file, line}}]}  (up to 20)
+                  blocks: [{file, line, end_line, lines, also_in: {file, line}}]  (up to 20),
+                  renamed: {duplicated_lines: int, blocks: [same shape]}}
 """
 
 from __future__ import annotations
@@ -39,13 +46,19 @@ from typing import Any
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import CollectorResult, CollectorStatus
-from drrepo.recon.files import iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import iter_repo_files, read_text_file, repo_relative
 
 NAME = "complexity"
 
 CCN_THRESHOLD = 15
+# Above this a function is hard to change safely, not just hard to test.
+VERY_HIGH_CCN = 30
 NLOC_THRESHOLD = 100
 DUPLICATE_WINDOW = 8
+# A renamed-clone window needs this many tokens and this many different abstract
+# lines: below that, unrelated code shares the same shape by chance.
+MIN_RENAMED_TOKENS = 50
+MIN_DISTINCT_LINES = 5
 MAX_FILES = 2000
 MAX_FILE_BYTES = 300_000
 MAX_SAMPLES = 30
@@ -104,6 +117,91 @@ _TEST_FILE = re.compile(r"(^test_.*\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt
 _COMMENT_ONLY = re.compile(r"^(#|//|/\*|\*|\*/|--)")
 _PUNCTUATION_ONLY = re.compile(r"^[\s{}()\[\];,]*$")
 _SPACES = re.compile(r"\s+")
+# Strings, numbers, identifiers, then any other single character.
+_TOKEN = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`[^`]*`|\d[\w.]*|[A-Za-z_$][\w$]*|\S")
+# Kept as they are when abstracting a line: they carry its structure.
+_KEYWORDS = frozenset(
+    [
+        "and",
+        "as",
+        "assert",
+        "async",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "def",
+        "default",
+        "del",
+        "delete",
+        "do",
+        "elif",
+        "else",
+        "enum",
+        "except",
+        "export",
+        "extends",
+        "false",
+        "final",
+        "finally",
+        "fn",
+        "for",
+        "from",
+        "func",
+        "function",
+        "go",
+        "if",
+        "impl",
+        "import",
+        "in",
+        "instanceof",
+        "interface",
+        "is",
+        "lambda",
+        "let",
+        "match",
+        "mod",
+        "new",
+        "nil",
+        "none",
+        "not",
+        "null",
+        "or",
+        "package",
+        "pass",
+        "private",
+        "protected",
+        "pub",
+        "public",
+        "raise",
+        "return",
+        "self",
+        "static",
+        "struct",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "throws",
+        "true",
+        "try",
+        "type",
+        "typeof",
+        "use",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+        "None",
+        "True",
+        "False",
+        "NULL",
+    ]
+)
 
 
 def is_product_source(rel: str) -> bool:
@@ -137,16 +235,41 @@ def _runs(indices: list[int]) -> list[tuple[int, int]]:
     return runs
 
 
-def find_duplicates(
-    files: dict[str, list[tuple[int, str]]], window: int = DUPLICATE_WINDOW
-) -> dict[str, Any]:
-    """Duplicated code lines across `files` ({path: normalized lines})."""
-    seen: dict[bytes, list[tuple[str, int]]] = defaultdict(list)
+def abstract_line(line: str) -> tuple[str, int]:
+    """`line` with identifiers, strings and numbers replaced by `I`, `S` and `N`
+    (keywords and punctuation kept), and its token count."""
+    tokens = _TOKEN.findall(line)
+    shape = []
+    for token in tokens:
+        head = token[0]
+        if head in "\"'`":
+            shape.append("S")
+        elif head.isdigit():
+            shape.append("N")
+        elif (head.isalpha() or head in "_$") and token not in _KEYWORDS:
+            shape.append("I")
+        else:
+            shape.append(token)
+    return " ".join(shape), len(tokens)
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.blake2b(text.encode(), digest_size=12).digest()
+
+
+Places = list[tuple[str, int]]
+
+
+def _clone_groups(
+    files: dict[str, list[tuple[int, str]]], window: int
+) -> tuple[dict[str, set[int]], dict[tuple[str, int], tuple[str, int]], dict[bytes, Places]]:
+    """Exact clones: covered line indices per file, a partner for each window start,
+    and every window's places by digest."""
+    seen: dict[bytes, Places] = defaultdict(list)
     for path, lines in files.items():
         for start in range(len(lines) - window + 1):
             chunk = "\n".join(text for _, text in lines[start : start + window])
-            seen[hashlib.blake2b(chunk.encode(), digest_size=12).digest()].append((path, start))
-
+            seen[_digest(chunk)].append((path, start))
     covered: dict[str, set[int]] = defaultdict(set)
     partner: dict[tuple[str, int], tuple[str, int]] = {}
     for places in seen.values():
@@ -154,15 +277,61 @@ def find_duplicates(
             continue
         for index, (path, start) in enumerate(places):
             covered[path].update(range(start, start + window))
-            other = places[1] if index == 0 else places[0]
-            partner.setdefault((path, start), other)
+            partner.setdefault((path, start), places[1] if index == 0 else places[0])
+    return covered, partner, seen
 
+
+def _renamed_groups(
+    files: dict[str, list[tuple[int, str]]],
+    window: int,
+    exact: dict[str, set[int]],
+) -> tuple[dict[str, set[int]], dict[tuple[str, int], tuple[str, int]]]:
+    """Windows with the same abstract shape at two or more places whose exact text
+    differs. Lines already in an exact clone are counted there, not here."""
+    seen: dict[bytes, list[tuple[str, int, bytes]]] = defaultdict(list)
+    for path, lines in files.items():
+        shapes = [abstract_line(text) for _, text in lines]
+        for start in range(len(lines) - window + 1):
+            block = shapes[start : start + window]
+            if (
+                sum(count for _, count in block) < MIN_RENAMED_TOKENS
+                or len({shape for shape, _ in block}) < MIN_DISTINCT_LINES
+            ):
+                continue
+            exact_text = "\n".join(text for _, text in lines[start : start + window])
+            seen[_digest("\n".join(shape for shape, _ in block))].append(
+                (path, start, _digest(exact_text))
+            )
+    covered: dict[str, set[int]] = defaultdict(set)
+    partner: dict[tuple[str, int], tuple[str, int]] = {}
+    for places in seen.values():
+        if len({text for *_, text in places}) < 2:
+            continue  # one place, or exact copies only
+        for path, start, text in places:
+            fresh = set(range(start, start + window)) - exact.get(path, set())
+            if not fresh:
+                continue
+            other = next(p for p in places if p[2] != text)
+            covered[path].update(fresh)
+            partner.setdefault((path, min(fresh)), (other[0], other[1]))
+    return covered, partner
+
+
+def _blocks(
+    files: dict[str, list[tuple[int, str]]],
+    covered: dict[str, set[int]],
+    partner: dict[tuple[str, int], tuple[str, int]],
+) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     for path in sorted(covered):
         lines = files[path]
-        # A run starts at a window start, so it always has a partner location.
         for first, last in _runs(sorted(covered[path])):
-            other_path, other_start = partner.get((path, first), (path, first))
+            # An exact run starts at a window start; a renamed one may start after
+            # lines an exact clone already counted, so take the run's first partner.
+            other_path, other_start = next(
+                (partner[(path, i)] for i in range(first, last + 1) if (path, i) in partner),
+                (path, first),
+            )
             blocks.append(
                 {
                     "file": path,
@@ -172,15 +341,28 @@ def find_duplicates(
                     "also_in": {"file": other_path, "line": files[other_path][other_start][0]},
                 }
             )
+    blocks.sort(key=lambda b: (-b["lines"], b["file"], b["line"]))
+    return blocks[:MAX_BLOCKS]
 
+
+def find_duplicates(
+    files: dict[str, list[tuple[int, str]]], window: int = DUPLICATE_WINDOW
+) -> dict[str, Any]:
+    """Duplicated code lines across `files` ({path: normalized lines}): exact copies,
+    and (under `renamed`) copies with renamed identifiers."""
+    covered, partner, _ = _clone_groups(files, window)
+    renamed, renamed_partner = _renamed_groups(files, window, covered)
     total = sum(len(lines) for lines in files.values())
     duplicated = sum(len(indices) for indices in covered.values())
-    blocks.sort(key=lambda b: (-b["lines"], b["file"], b["line"]))
     return {
         "lines": total,
         "duplicated_lines": duplicated,
         "ratio": round(duplicated / total, 4) if total else None,
-        "blocks": blocks[:MAX_BLOCKS],
+        "blocks": _blocks(files, covered, partner),
+        "renamed": {
+            "duplicated_lines": sum(len(indices) for indices in renamed.values()),
+            "blocks": _blocks(files, renamed, renamed_partner),
+        },
     }
 
 
@@ -214,7 +396,7 @@ def collect_complexity(clone_path: str, config: Config) -> CollectorResult:
     nloc = 0
 
     for path in iter_repo_files(root, max_bytes=MAX_FILE_BYTES):
-        rel = relative_posix(path, root)
+        rel = repo_relative(path, root)
         if not is_product_source(rel):
             continue
         if len(normalized) >= MAX_FILES or time.monotonic() > deadline:
@@ -255,6 +437,7 @@ def collect_complexity(clone_path: str, config: Config) -> CollectorResult:
             "truncated": truncated,
             "thresholds": _thresholds(),
             "complex_count": len(complex_functions),
+            "very_complex_count": sum(1 for f in complex_functions if f["ccn"] > VERY_HIGH_CCN),
             "complex_functions": complex_functions[:MAX_SAMPLES],
             "long_count": len(long_functions),
             "long_functions": long_functions[:MAX_SAMPLES],
@@ -265,4 +448,9 @@ def collect_complexity(clone_path: str, config: Config) -> CollectorResult:
 
 
 def _thresholds() -> dict[str, int]:
-    return {"ccn": CCN_THRESHOLD, "nloc": NLOC_THRESHOLD, "window": DUPLICATE_WINDOW}
+    return {
+        "ccn": CCN_THRESHOLD,
+        "very_ccn": VERY_HIGH_CCN,
+        "nloc": NLOC_THRESHOLD,
+        "window": DUPLICATE_WINDOW,
+    }

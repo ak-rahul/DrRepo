@@ -167,6 +167,35 @@ def test_zero_budget_is_allowed():
     assert Config(llm_token_budget_per_run=0).llm_token_budget_per_run == 0
 
 
+@pytest.mark.parametrize("present", [None, ".env", ".env.local"])
+def test_default_env_file_falls_back_to_the_user_file(monkeypatch, tmp_path, present):
+    monkeypatch.chdir(tmp_path)
+    if present:
+        (tmp_path / present).write_text("", encoding="utf-8")
+    resolved = config_module.resolve_env_file(".env")
+    expected = ".env" if present else str(config_module.user_env_file())
+    assert resolved == expected
+
+
+def test_user_env_files_are_read_under_the_folders(monkeypatch, tmp_path):
+    for name in ("MODEL_NAME", "LOG_LEVEL", "TEMPERATURE"):
+        monkeypatch.setenv(name, "x")  # remembered, so teardown restores the original state
+        monkeypatch.delenv(name)
+    user = config_module.user_env_file()
+    user.parent.mkdir(parents=True)
+    user.write_text("TEMPERATURE=0.7\nLOG_LEVEL=WARNING\n", encoding="utf-8")
+    config_module.local_env_file(user).write_text("MODEL_NAME=from-user\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("LOG_LEVEL=DEBUG\n", encoding="utf-8")
+    config, sources = Config.from_env_with_sources(str(tmp_path / ".env"))
+    assert (config.model_name, config.log_level, config.temperature) == ("from-user", "DEBUG", 0.7)
+    assert sources["model_name"] == str(config_module.local_env_file(user))
+
+
+def test_an_explicit_env_file_is_kept(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert config_module.resolve_env_file("custom/settings.env") == "custom/settings.env"
+
+
 def test_env_local_wins_over_env_and_real_variables_win_over_both(tmp_path, monkeypatch):
     for name in ("MODEL_NAME", "LOG_LEVEL"):
         monkeypatch.setenv(name, "x")  # remembered, so teardown restores the original state
@@ -178,3 +207,47 @@ def test_env_local_wins_over_env_and_real_variables_win_over_both(tmp_path, monk
 
     monkeypatch.setenv("MODEL_NAME", "from-shell")
     assert Config.from_env(env_file=str(tmp_path / ".env")).model_name == "from-shell"
+
+
+def test_switching_provider_matches_starting_with_it(clean_env, monkeypatch):
+    # /provider and --provider must give what MODEL_PROVIDER would have from the
+    # start: Groq's free-tier limits neither follow a switch away from Groq nor
+    # go missing after a switch to it.
+    groq = Config.from_env(env_file=clean_env)
+    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
+    anthropic = Config.from_env(env_file=clean_env)
+    assert groq.with_provider("anthropic") == anthropic
+    assert anthropic.with_provider("groq") == groq
+    assert anthropic.with_provider("GROQ", " m ").model_name == "m"
+
+
+def test_switching_provider_keeps_what_was_chosen_and_clears_model_names(clean_env, monkeypatch):
+    monkeypatch.setenv("INVESTIGATION_CONTEXT_TOKENS", "20000")  # chosen, not a default
+    config = dataclasses.replace(
+        Config.from_env(env_file=clean_env),
+        model_name_investigation="llama-3.3-70b-versatile",
+        structured_output_method="json_mode",
+    )
+    switched = config.with_provider("openrouter", "a/b")
+    assert switched.investigation_context_tokens == 20000
+    assert switched.llm_max_parallel_investigations == Config().llm_max_parallel_investigations
+    assert switched.model_name_investigation == "" and switched.structured_output_method == ""
+    assert switched.model_for("investigation") == "a/b"
+    # Same provider, new model: nothing else moves.
+    same = config.with_provider("groq", "other")
+    assert same.model_name_investigation == "llama-3.3-70b-versatile"
+    with pytest.raises(ConfigurationError):
+        config.with_provider("mistral")
+
+
+def test_a_fallback_gets_its_own_providers_defaults(clean_env, monkeypatch):
+    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
+    config = dataclasses.replace(
+        Config.from_env(env_file=clean_env), anthropic_api_key="k"
+    ).with_fallback("groq")
+    config = dataclasses.replace(config, groq_api_key="g")
+    fallback = config.fallback_config()
+    assert fallback is not None and fallback.model_provider == "groq"
+    assert fallback.llm_max_parallel_investigations == 1  # Groq's free tier, not Anthropic's
+    assert config.with_fallback("").fallback_config() is None
+    assert config.with_fallback("", "ignored").fallback_model_name == ""

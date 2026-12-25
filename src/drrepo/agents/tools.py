@@ -21,21 +21,27 @@ import fnmatch
 import functools
 import threading
 import time
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import httpx
 import regex
-from github import GithubException
-from langchain_core.tools import tool
 
 from drrepo.agents.symbols import NAME_RE, Symbol, SymbolIndex
 from drrepo.config import Config
 from drrepo.recon.dependencies import DependencyLookupCache, build_vulnerabilities, query_osv_ids
-from drrepo.recon.files import SKIP_DIRS, iter_repo_files, read_text_file, relative_posix
+from drrepo.recon.files import (
+    SKIP_DIRS,
+    iter_repo_files,
+    read_text_file,
+    relative_posix,
+    repo_relative,
+)
 from drrepo.recon.github import make_github_client
 from drrepo.recon.manifests import normalize_pypi_name
 from drrepo.recon.scanners import SCANNERS, semgrep_rulesets
+from drrepo.recon.secrets import redact_secrets
 
 # ---------------------------------------------------------------- files ---
 
@@ -44,13 +50,57 @@ MAX_READ_FILE_BYTES = 2_000_000
 MAX_LIST_ENTRIES = 200
 MAX_SEARCH_MATCHES = 80
 MAX_PATTERN_LENGTH = 300
+MAX_GLOB_LENGTH = 200
 MAX_SEARCH_LINE_CHARS = 2000
 SEARCH_LINE_TIMEOUT_SECONDS = 0.05
 SEARCH_TIME_BUDGET_SECONDS = 15.0
 
 
+def clip(text: str, limit: int) -> str:
+    """`text` with secrets redacted, then cut to `limit` characters.
+
+    Every cut of repository text in a tool goes through here: redaction also
+    runs later (`untrusted.fence`), but a key cut short no longer matches its
+    pattern, so the redaction has to come first.
+    """
+    return redact_secrets(text)[:limit]
+
+
+def _read_redacted(path: Path) -> str | None:
+    """`read_text_file` with secrets redacted over the whole file, so a line range
+    or search hit from inside a private key still sees its header. Redaction
+    keeps the line breaks, so line numbers match the file."""
+    text = read_text_file(path)
+    return None if text is None else redact_secrets(text)
+
+
+def tool(func: Callable[..., str]) -> Any:
+    """LangChain's `@tool`, imported on first use.
+
+    LangChain takes seconds to import, and grounding and the critic import this
+    module for its path checks: a module-level import would put that on every
+    start of the CLI and terminal UI, and on runs that never build a tool.
+    """
+    from langchain_core.tools import tool as langchain_tool
+
+    return langchain_tool(func)
+
+
 class PathEscapesSandboxError(ValueError):
     """A requested path would resolve outside the clone root (or is malformed)."""
+
+
+def is_lexically_relative(requested: str) -> bool:
+    """True if `requested` is a plain relative path: not absolute, no drive, no UNC
+    or device prefix, no `..`. Checked on the text alone, before any filesystem
+    call: on Windows, merely resolving `\\\\host\\share\\x` contacts that host over
+    SMB and offers it the user's NTLM credentials."""
+    text = requested.strip().replace("\\", "/")
+    if not text or text.startswith("/") or "\x00" in text:
+        return text == "" and "\x00" not in requested
+    if PureWindowsPath(requested.strip()).drive or PurePosixPath(text).is_absolute():
+        return False
+    return ".." not in text.split("/") and ":" not in text
 
 
 def resolve_safe_path(root: Path, requested: str) -> Path:
@@ -58,6 +108,10 @@ def resolve_safe_path(root: Path, requested: str) -> Path:
     root = root.resolve()
     if "\x00" in requested:
         raise PathEscapesSandboxError(f"Path {requested!r} is invalid (NUL byte)")
+    if not is_lexically_relative(requested):
+        raise PathEscapesSandboxError(
+            f"Path {requested!r} escapes the repository root (give a relative path, no '..')"
+        )
     try:
         candidate = (root / requested.strip()).resolve()
     except (ValueError, OSError) as e:
@@ -71,6 +125,8 @@ def _safe_glob(glob: str | None) -> str | None:
     if glob is None or not glob.strip():
         return None  # models send "" for "no filter"
     glob = glob.strip()
+    if len(glob) > MAX_GLOB_LENGTH:
+        raise PathEscapesSandboxError(f"Glob longer than {MAX_GLOB_LENGTH} characters")
     if ".." in glob.replace("\\", "/").split("/") or glob.startswith(("/", "\\")) or ":" in glob:
         raise PathEscapesSandboxError(
             f"Glob {glob!r} must be a relative pattern like '*.py' or 'src/**/*.ts'"
@@ -78,10 +134,28 @@ def _safe_glob(glob: str | None) -> str | None:
     return glob
 
 
+# `**/` segments expanded to "no directory" in every combination, up to this many.
+_MAX_GLOBSTARS = 3
+
+
+@functools.lru_cache(maxsize=256)
+def _glob_variants(glob: str) -> tuple[str, ...]:
+    """`glob` plus each way of letting its `**/` segments match no directory, so
+    "**/*.toml" also matches a root-level "pyproject.toml" (fnmatch alone needs a
+    slash there) and "src/**/*.py" matches "src/a.py", as in shell globstar."""
+    parts = glob.split("**/")
+    if len(parts) == 1 or len(parts) - 1 > _MAX_GLOBSTARS:
+        return (glob,)
+    variants = [parts[0]]
+    for part in parts[1:]:
+        variants = [v + sep + part for v in variants for sep in ("**/", "")]
+    return tuple(dict.fromkeys(variants))
+
+
 def _matches(rel: str, glob: str) -> bool:
-    return fnmatch.fnmatch(rel, glob) or (
-        "/" not in glob and fnmatch.fnmatch(rel.rsplit("/", 1)[-1], glob)
-    )
+    if any(fnmatch.fnmatch(rel, variant) for variant in _glob_variants(glob)):
+        return True
+    return "/" not in glob and fnmatch.fnmatch(rel.rsplit("/", 1)[-1], glob)
 
 
 def make_file_tools(clone_root: str) -> list[Any]:
@@ -108,7 +182,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
             return f"ERROR: could not stat '{path}': {e}"
         if size > MAX_READ_FILE_BYTES:
             return f"ERROR: '{path}' is {size:,} bytes, too large; use search_code instead"
-        text = read_text_file(target)
+        text = _read_redacted(target)
         if text is None:
             return f"ERROR: '{path}' looks like a binary file"
 
@@ -174,7 +248,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
             return "ERROR: a glob pattern is required"
         matches = []
         for path in iter_repo_files(root, max_bytes=None):
-            rel = relative_posix(path, root)
+            rel = repo_relative(path, root)
             if _matches(rel, pattern):
                 matches.append(rel)
                 if len(matches) >= MAX_LIST_ENTRIES:
@@ -208,12 +282,16 @@ def make_file_tools(clone_root: str) -> list[Any]:
         deadline = time.monotonic() + SEARCH_TIME_BUDGET_SECONDS
         matches: list[str] = []
         for path in iter_repo_files(root):
-            rel = relative_posix(path, root)
+            rel = repo_relative(path, root)
             if file_glob and not _matches(rel, file_glob):
                 continue
             text = read_text_file(path)
             if text is None:
                 continue
+            # Match the redacted text, not the raw one: otherwise hit/no-hit on
+            # guesses like `ghp_a`, `ghp_b`, ... would leak a secret one character
+            # at a time even though the shown line is redacted.
+            text = redact_secrets(text)
             for line_no, line in enumerate(text.splitlines(), start=1):
                 # Each line may take up to the per-line timeout, so a slow (not
                 # catastrophic) pattern over one big file would outlast the
@@ -227,7 +305,7 @@ def make_file_tools(clone_root: str) -> list[Any]:
                 except TimeoutError:
                     return "ERROR: pattern is too slow (catastrophic backtracking); simplify it"
                 if hit:
-                    matches.append(f"{rel}:{line_no}: {line.strip()[:200]}")
+                    matches.append(f"{rel}:{line_no}: {clip(line.strip(), 200)}")
                     if len(matches) >= MAX_SEARCH_MATCHES:
                         return "\n".join(matches) + "\n... [truncated: narrow the pattern or glob]"
             if time.monotonic() > deadline:
@@ -282,7 +360,7 @@ def make_scan_tools(clone_root: str, config: Config) -> list[Any]:
         if not result.findings:
             return f"{scanner} found no issues in '{path}'"
         lines = [
-            f"{f['file']}:{f.get('line')}: [{f.get('severity') or '-'}] {f.get('rule')}: {f.get('message', '')[:200]}"
+            f"{f['file']}:{f.get('line')}: [{f.get('severity') or '-'}] {f.get('rule')}: {clip(str(f.get('message', '')), 200)}"
             for f in result.findings[:MAX_FINDINGS_SHOWN]
         ]
         if len(result.findings) > MAX_FINDINGS_SHOWN:
@@ -364,13 +442,22 @@ def make_git_history_tools(
     repo_full_name: str, config: Config, commit_sha: str | None = None
 ) -> list[Any]:
     """History as of `commit_sha` (the analyzed commit) when known, else the default branch."""
+    from github import GithubException
+
     lock = threading.Lock()
     state: dict[str, Any] = {}
 
     def _repo() -> Any:
         with lock:
             if "repo" not in state:
-                state["repo"] = make_github_client(config.github_token).get_repo(repo_full_name)
+                try:
+                    repo = make_github_client(config.github_token).get_repo(repo_full_name)
+                except GithubException as e:
+                    if e.status != 401 or not config.github_token:
+                        raise
+                    # A rejected token: public history needs none (see recon/github.py).
+                    repo = make_github_client("").get_repo(repo_full_name)
+                state["repo"] = repo
             return state["repo"]
 
     @tool
@@ -395,7 +482,7 @@ def make_git_history_tools(
                 when = author.date.date().isoformat() if author and author.date else "?"
                 who = author.name if author else "unknown"
                 message = (
-                    (commit.commit.message or "").splitlines()[0][:100]
+                    clip((commit.commit.message or "").splitlines()[0], 100)
                     if commit.commit.message
                     else ""
                 )
@@ -477,13 +564,15 @@ def make_symbol_tools(clone_root: str, index: SymbolIndex | None = None) -> list
                 hits.append("... stopped: time budget reached")
                 break
             text = read_text_file(root / rel) or ""
-            if short not in text:
+            if short not in text:  # a cheap skip only: hits are decided on redacted text
                 continue
+            # Matching raw text would confirm guessed segments of a token (as search_code).
+            text = redact_secrets(text)
             for number, line in enumerate(text.splitlines(), start=1):
                 if (rel, number) in definitions or short not in line:
                     continue
                 if word.search(line[:MAX_SEARCH_LINE_CHARS]):
-                    hits.append(f"{rel}:{number}: {line.strip()[:200]}")
+                    hits.append(f"{rel}:{number}: {clip(line.strip(), 200)}")
                     if len(hits) >= MAX_REFERENCES_SHOWN:
                         return (
                             "\n".join(hits) + f"\n... stopped at {MAX_REFERENCES_SHOWN} references"

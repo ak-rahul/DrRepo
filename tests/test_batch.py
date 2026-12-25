@@ -57,9 +57,16 @@ def test_falls_back_to_a_user_and_reports_errors():
         list_repositories("octo", Config(), http_client=limited)
 
 
+@pytest.mark.parametrize("owner", ["../../user", "octo/repos", "a b", "-octo", "x" * 40, ""])
+def test_an_owner_that_isnt_a_github_login_is_refused_before_any_request(owner):
+    unreachable = mock_http({})  # any request would fail the test
+    with pytest.raises(RepositoryListError, match="not a GitHub user or organization"):
+        list_repositories(owner, Config(), http_client=unreachable)
+
+
 def test_batch_survives_a_failure_and_ranks_by_score(report_dict):  # noqa: F811
     class Service:
-        def analyze(self, url, deep=False):
+        def analyze(self, url, deep=False, llm=True):
             if url.endswith("broken"):
                 raise ValueError("clone failed")
             score = 80.0 if url.endswith("good") else 40.0
@@ -92,3 +99,40 @@ def test_batch_survives_a_failure_and_ranks_by_score(report_dict):  # noqa: F811
 
 def test_score_of_a_failed_result_is_none():
     assert BatchResult("u", error="x").score is None
+
+
+def test_a_report_without_an_overall_score_ranks_last_without_crashing():
+    result = BatchResult("https://github.com/o/r", report={"overall_score": None})
+    assert result.score is None
+    (row,) = leaderboard([result])
+    assert "no category assessed" in leaderboard_markdown("o", [row])
+
+
+def test_leaderboard_cells_are_inert_and_links_checked():
+    rows = [
+        {
+            "repository": "![x](https://evil.example/p.png) <img src=x>",
+            "url": "javascript:alert(1)",
+            "score": 50.0,
+            "grade": "F",
+            "delta": None,
+            "critical": 0,
+            "high": 0,
+            "categories": {},
+            "error": None,
+        },
+        {
+            "repository": "o/broken",
+            "url": "https://github.com/o/broken",
+            "score": None,
+            "grade": None,
+            "delta": None,
+            "critical": 0,
+            "high": 0,
+            "categories": {},
+            "error": "boom ![t](https://evil.example/t.png)",
+        },
+    ]
+    markdown = leaderboard_markdown("octo", rows)
+    assert "javascript:" not in markdown
+    assert "![x](" not in markdown and "![t](" not in markdown and "<img" not in markdown
