@@ -15,7 +15,7 @@ from urllib.parse import quote
 from drrepo.models import rule_key
 from drrepo.report.html import to_html
 from drrepo.report.links import help_url, issue_permalink, permalink
-from drrepo.report.synthesis import count_suffix, grade
+from drrepo.report.synthesis import count_suffix, grade, llm_notice
 from drrepo.untrusted import one_line, sanitize
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -54,6 +54,14 @@ def _issue_location(report: dict[str, Any], issue: dict[str, Any]) -> str:
     return _linked(_location(issue), issue_permalink(report, issue))
 
 
+def _llm_notice_lines(report: dict[str, Any]) -> list[str]:
+    notice = llm_notice(report)
+    if notice is None:
+        return []
+    text, warning = notice
+    return ["", f"> {'**Warning:** ' if warning else ''}{_inert(text)}"]
+
+
 def to_markdown(report: dict[str, Any]) -> str:
     repo = report.get("repository", {})
     score = float(report.get("overall_score", 0))
@@ -75,6 +83,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         f"**Generated:** {report.get('generated_at', '')} by DrRepo {report.get('drrepo_version', '')}  ",
         "**Issues:** " + ", ".join(f"{n} {sev}" for sev, n in counts.items()) if counts else "",
         *_history_lines(report.get("score_history")),
+        *_llm_notice_lines(report),
         "",
         "## Category scores",
         "",

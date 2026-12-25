@@ -28,6 +28,8 @@ h1 { font-size: 26px; margin: 0 0 4px; }
 h2 { font-size: 19px; margin: 36px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 h3 { font-size: 15px; margin: 0 0 6px; }
 .muted { color: var(--muted); }
+.notice { margin: 16px 0 0; padding: 10px 14px; border-left: 3px solid var(--line); background: var(--panel); }
+.notice.warn { border-left-color: var(--high); }
 .mono, code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 13px; }
 pre { background: var(--code); padding: 10px 12px; border-radius: 6px; overflow-x: auto;
   white-space: pre-wrap; word-break: break-word; margin: 6px 0; }
@@ -89,6 +91,10 @@ footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
     {% endif %}
   </div>
 </div>
+
+{% if llm_notice %}
+<p class="notice text{% if llm_notice[1] %} warn{% endif %}">{% if llm_notice[1] %}<strong>Warning:</strong> {% endif %}{{ llm_notice[0] }}</p>
+{% endif %}
 
 <div class="counts">
   {% for sev in severities %}

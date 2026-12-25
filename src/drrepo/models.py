@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlparse
 
 # Version of the `Report.to_dict()` contract (report/report.schema.json).
 # Minor bump: a new optional field. Major bump: a removed, renamed, or retyped field.
-REPORT_SCHEMA_VERSION = "1.4"
+REPORT_SCHEMA_VERSION = "1.5"
 
 # ---------------------------------------------------------- repository ---
 

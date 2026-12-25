@@ -167,6 +167,35 @@ def test_zero_budget_is_allowed():
     assert Config(llm_token_budget_per_run=0).llm_token_budget_per_run == 0
 
 
+@pytest.mark.parametrize("present", [None, ".env", ".env.local"])
+def test_default_env_file_falls_back_to_the_user_file(monkeypatch, tmp_path, present):
+    monkeypatch.chdir(tmp_path)
+    if present:
+        (tmp_path / present).write_text("", encoding="utf-8")
+    resolved = config_module.resolve_env_file(".env")
+    expected = ".env" if present else str(config_module.user_env_file())
+    assert resolved == expected
+
+
+def test_user_env_files_are_read_under_the_folders(monkeypatch, tmp_path):
+    for name in ("MODEL_NAME", "LOG_LEVEL", "TEMPERATURE"):
+        monkeypatch.setenv(name, "x")  # remembered, so teardown restores the original state
+        monkeypatch.delenv(name)
+    user = config_module.user_env_file()
+    user.parent.mkdir(parents=True)
+    user.write_text("TEMPERATURE=0.7\nLOG_LEVEL=WARNING\n", encoding="utf-8")
+    config_module.local_env_file(user).write_text("MODEL_NAME=from-user\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("LOG_LEVEL=DEBUG\n", encoding="utf-8")
+    config, sources = Config.from_env_with_sources(str(tmp_path / ".env"))
+    assert (config.model_name, config.log_level, config.temperature) == ("from-user", "DEBUG", 0.7)
+    assert sources["model_name"] == str(config_module.local_env_file(user))
+
+
+def test_an_explicit_env_file_is_kept(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert config_module.resolve_env_file("custom/settings.env") == "custom/settings.env"
+
+
 def test_env_local_wins_over_env_and_real_variables_win_over_both(tmp_path, monkeypatch):
     for name in ("MODEL_NAME", "LOG_LEVEL"):
         monkeypatch.setenv(name, "x")  # remembered, so teardown restores the original state

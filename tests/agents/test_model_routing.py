@@ -110,6 +110,8 @@ def test_optional_providers_construct_with_retries_off(monkeypatch, provider, mo
     assert captured["model"] == "m"
     if provider == "anthropic":
         assert captured["max_retries"] == 0
+        # Current Claude models reject a non-default temperature: never send one.
+        assert "temperature" not in captured
     else:
         assert captured["base_url"] == "http://localhost:11434"
 
@@ -126,3 +128,39 @@ def test_real_provider_classes_accept_our_arguments(provider, module, kwargs):
     pytest.importorskip(module)
     model = build_chat_model(Config(model_provider=provider, **kwargs), "some-model")
     assert type(model).__name__ in ("ChatAnthropic", "ChatOllama")
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"])
+def test_anthropic_requests_for_current_models_pass_langchain_checks(model):
+    """These models reject a non-default temperature (langchain-anthropic raises
+    before sending one to Sonnet 5.5; the API refuses it for the others), and
+    DrRepo's default TEMPERATURE is 0.3: no request may carry it."""
+    pytest.importorskip("langchain_anthropic")
+    from langchain_core.messages import HumanMessage
+
+    client = build_chat_model(Config(model_provider="anthropic", anthropic_api_key="k"), model)
+    payload = client._get_request_payload([HumanMessage(content="hi")])
+    assert "temperature" not in payload
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "sends_temperature"),
+    [
+        ("openai", "gpt-4o-mini", True),
+        ("openai", "o3-mini", False),
+        ("openai", "o4-mini", False),
+        ("openai", "O1", False),
+        ("openrouter", "openai/o3", False),
+        ("openrouter", "openai/gpt-oss-120b", True),
+        ("openai", "omni-moderation", True),  # an "o" not followed by a digit
+    ],
+)
+def test_openai_reasoning_models_get_no_temperature(provider, model, sends_temperature):
+    """o-series models reject a non-default temperature; DrRepo's default is 0.3."""
+    key = {"openai": "openai_api_key", "openrouter": "openrouter_api_key"}[provider]
+    client = build_chat_model(Config(model_provider=provider, **{key: "k"}), model)
+    if sends_temperature:
+        assert client.temperature == Config().temperature
+    else:  # unset, or the default 1 that langchain-openai fills in for o1
+        assert client.temperature in (None, 1)
+        assert client._default_params.get("temperature") in (None, 1)

@@ -47,6 +47,164 @@ def run_keys(monkeypatch, env_file, *argv, stdin=""):
     return cli.main(["keys", *argv, "--env-file", str(env_file)])
 
 
+def test_keys_saved_without_a_local_env_file_go_to_the_user_file(monkeypatch, tmp_path):
+    """Started in a folder with no .env, `keys set` saves to ~/.config/drrepo, and a
+    `drrepo` started in any other such folder finds the key there."""
+    from drrepo import config as config_module
+
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(OPENROUTER_KEY))
+    assert cli.main(["keys", "set", "openrouter", "--no-check"]) == cli.EXIT_OK
+    user_local = config_module.local_env_file(config_module.user_env_file())
+    assert OPENROUTER_KEY in user_local.read_text(encoding="utf-8")
+    assert not list(first.iterdir())
+
+    os.environ.pop("OPENROUTER_API_KEY", None)  # loaded by the first run
+    monkeypatch.chdir(second)
+    resolved = config_module.resolve_env_file(".env")
+    assert config_module.Config.from_env(resolved).openrouter_api_key == OPENROUTER_KEY
+
+
+def test_import_copies_only_the_keys_to_the_user_file(monkeypatch, env_file, capsys):
+    from drrepo import config as config_module
+
+    source = env_file.with_name(".env.local")
+    source.write_text(
+        f"GROQ_API_KEY={GROQ_KEY}\nGH_TOKEN=ghp_{'x' * 36}\nLOG_LEVEL=DEBUG\n"
+        "OPENAI_API_KEY='not a key'\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["keys", "import", str(source)]) == cli.EXIT_OK
+    out = capsys.readouterr()
+    assert GROQ_KEY not in out.out + out.err and keys.mask(GROQ_KEY) in out.out
+    assert "OPENAI_API_KEY" in out.err and "skipped" in out.err
+    user_local = config_module.local_env_file(config_module.user_env_file())
+    saved = keys.file_keys(user_local)
+    assert saved == {"GROQ_API_KEY", "GH_TOKEN"}  # no LOG_LEVEL, no invalid value
+    assert "GROQ_API_KEY" in keys.file_keys(source)  # copied, not moved
+    assert "--move" in out.out
+
+
+def test_import_move_leaves_one_copy_that_every_folder_reads(monkeypatch, env_file, capsys):
+    from drrepo import config as config_module
+
+    source = env_file.with_name(".env.local")
+    source.write_text(f"GROQ_API_KEY={GROQ_KEY}\nLOG_LEVEL=DEBUG\n", encoding="utf-8")
+    assert cli.main(["keys", "import", str(source), "--move"]) == cli.EXIT_OK
+    assert keys.file_keys(source) == {"LOG_LEVEL"}
+    os.environ.pop("GROQ_API_KEY", None)  # loaded by the run above
+    # Still read in the checkout (its own .env.local has no key), under its settings.
+    config = config_module.Config.from_env(str(env_file))
+    assert config.groq_api_key == GROQ_KEY and config.log_level == "DEBUG"
+
+
+def test_import_to_the_keyring(monkeypatch, env_file, capsys):
+    from drrepo import config as config_module
+
+    store: dict[tuple[str, str], str] = {}
+    fake = type(
+        "FakeKeyring",
+        (),
+        {
+            "set_password": staticmethod(lambda s, n, v: store.__setitem__((s, n), v)),
+            "get_password": staticmethod(lambda s, n: store.get((s, n))),
+        },
+    )
+    monkeypatch.setattr(keys, "keyring_module", lambda: fake)
+    source = env_file.with_name(".env.local")
+    source.write_text(f"GROQ_API_KEY={GROQ_KEY}\n", encoding="utf-8")
+    assert cli.main(["keys", "import", str(source), "--move", "--keyring"]) == cli.EXIT_OK
+    assert GROQ_KEY in store.values()
+    user_local = config_module.local_env_file(config_module.user_env_file())
+    assert keys.file_keys(user_local) == {"USE_KEYRING"}
+    assert not keys.file_keys(source)
+
+
+def test_unset_warns_when_the_user_file_still_has_the_key(monkeypatch, env_file, capsys):
+    from drrepo import config as config_module
+
+    env_file.with_name(".env.local").write_text(f"GROQ_API_KEY={GROQ_KEY}\n", encoding="utf-8")
+    user_local = config_module.local_env_file(config_module.user_env_file())
+    user_local.parent.mkdir(parents=True)
+    user_local.write_text(f"GROQ_API_KEY={GROQ_KEY}\n", encoding="utf-8")
+    assert run_keys(monkeypatch, env_file, "unset", "groq") == cli.EXIT_OK
+    assert f"still set in {user_local}" in capsys.readouterr().err
+
+
+def test_set_several_keys_reads_one_line_each_and_skips_blank_ones(monkeypatch, env_file, capsys):
+    stdin = f"{GROQ_KEY}\n\n{OPENROUTER_KEY}\n"
+    code = run_keys(
+        monkeypatch, env_file, "set", "groq", "openai,openrouter", "--no-check", stdin=stdin
+    )
+    assert code == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "OPENAI_API_KEY: skipped" in out
+    saved = keys.file_keys(env_file.with_name(".env.local"))
+    assert saved == {"GROQ_API_KEY", "OPENROUTER_API_KEY"}
+
+
+def test_set_all_asks_for_every_key_and_default_needs_one(monkeypatch, env_file, capsys):
+    assert run_keys(monkeypatch, env_file, "set", "all", "--no-check", stdin="") == cli.EXIT_OK
+    assert capsys.readouterr().out.count(": skipped") == len(keys.KEY_TARGETS)
+    code = run_keys(monkeypatch, env_file, "set", "groq", "openai", "--default", "--no-check")
+    assert code == cli.EXIT_USAGE
+    assert run_keys(monkeypatch, env_file, "set", "nope", "--no-check") == cli.EXIT_USAGE
+
+
+def test_set_several_continues_past_an_invalid_key(monkeypatch, env_file, capsys):
+    stdin = f"has spaces in it\n{OPENROUTER_KEY}\n"
+    code = run_keys(monkeypatch, env_file, "set", "groq", "openrouter", "--no-check", stdin=stdin)
+    assert code == cli.EXIT_USAGE
+    assert keys.file_keys(env_file.with_name(".env.local")) == {"OPENROUTER_API_KEY"}
+
+
+def test_unset_several_or_all(monkeypatch, env_file, capsys):
+    local = env_file.with_name(".env.local")
+    local.write_text(
+        f"GROQ_API_KEY={GROQ_KEY}\nOPENROUTER_API_KEY={OPENROUTER_KEY}\nGH_TOKEN=ghp_{'x' * 36}\n"
+        "LOG_LEVEL=DEBUG\n",
+        encoding="utf-8",
+    )
+    assert run_keys(monkeypatch, env_file, "unset", "groq", "github") == cli.EXIT_OK
+    assert keys.file_keys(local) == {"OPENROUTER_API_KEY", "LOG_LEVEL"}
+    assert run_keys(monkeypatch, env_file, "unset", "all") == cli.EXIT_OK
+    assert keys.file_keys(local) == {"LOG_LEVEL"}
+
+
+def test_expand_targets():
+    assert keys.expand_targets(["github,groq", "groq"]) == ["github", "groq"]
+    assert keys.expand_targets(["ALL"]) == list(keys.KEY_TARGETS)
+    for bad in (["nope"], [], [","]):
+        with pytest.raises(ValueError):
+            keys.expand_targets(bad)
+
+
+@pytest.mark.parametrize("problem", ["missing", "user-file"])
+def test_import_refuses_a_missing_file_or_the_user_file(monkeypatch, env_file, problem):
+    from drrepo import config as config_module
+
+    if problem == "missing":
+        source = env_file.with_name("nope.env")
+    else:
+        source = config_module.local_env_file(config_module.user_env_file())
+        source.parent.mkdir(parents=True)
+        source.write_text(f"GROQ_API_KEY={GROQ_KEY}\n", encoding="utf-8")
+    assert cli.main(["keys", "import", str(source)]) == cli.EXIT_USAGE
+
+
+def test_a_local_env_file_still_wins_over_the_user_file(monkeypatch, env_file):
+    from drrepo import config as config_module
+
+    env_file.with_name(".env.local").write_text("LOG_LEVEL=DEBUG\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(OPENROUTER_KEY))
+    assert cli.main(["keys", "set", "openrouter", "--no-check"]) == cli.EXIT_OK
+    assert OPENROUTER_KEY in env_file.with_name(".env.local").read_text(encoding="utf-8")
+    assert not config_module.user_env_file().parent.exists()
+
+
 def test_set_saves_the_key_to_env_local_and_prints_only_a_mask(monkeypatch, env_file, capsys):
     code = run_keys(monkeypatch, env_file, "set", "openrouter", "--no-check", stdin=OPENROUTER_KEY)
     assert code == cli.EXIT_OK
@@ -134,7 +292,7 @@ def test_set_checks_the_key_with_the_provider(monkeypatch, env_file, capsys):
     assert code == cli.EXIT_ERROR
     assert seen["auth"] == f"Bearer {OPENROUTER_KEY}"
     out = capsys.readouterr().out
-    assert "check: down" in out and OPENROUTER_KEY not in out
+    assert "check openrouter: down" in out and OPENROUTER_KEY not in out
     assert env_file.with_name(".env.local").is_file()  # saved: the check only reports
 
 

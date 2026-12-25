@@ -221,9 +221,24 @@ def test_key_and_provider_commands_parse_and_complete():
     from drrepo.interfaces import tui_data as td
 
     assert td.parse_command("/key OpenRouter") == td.Command(
-        "key", {"target": "openrouter", "session": False}
+        "set-keys", {"targets": ("openrouter",), "session": False}
     )
     assert td.parse_command("/key nope").name == "error"
+    # No key named: the terminal UI shows a list to pick from.
+    assert td.parse_command("/set-keys") == td.Command(
+        "set-keys", {"targets": (), "session": False}
+    )
+    assert td.parse_command("/unset-keys --session").args == {"targets": (), "session": True}
+    assert td.parse_command("/set-keys groq,github openai groq").args["targets"] == (
+        "groq",
+        "github",
+        "openai",
+    )
+    assert td.parse_command("/set-keys all").args["targets"] == tuple(td.KEY_TARGETS)
+    assert td.parse_command("/unset-keys groq github --session") == td.Command(
+        "unset-keys", {"targets": ("groq", "github"), "session": True}
+    )
+    assert td.parse_command("/unkey all").name == "unset-keys"
     assert td.parse_command("/provider groq") == td.Command(
         "provider", {"provider": "groq", "model": "", "session": False}
     )
@@ -231,6 +246,9 @@ def test_key_and_provider_commands_parse_and_complete():
     assert td.parse_command("/provider nope").name == "error"
     assert td.parse_command("/keys").name == "keys"
     assert td.suggest("/key openr", []) == "/key openrouter"
+    assert td.suggest("/set-keys groq git", []) == "/set-keys groq github"
+    assert td.suggest("/unset-keys a", []) == "/unset-keys anthropic"
+    assert td.suggest("/unset-keys al", []) == "/unset-keys all"
     assert td.suggest("/provider anth", []) == "/provider anthropic"
     rows = {
         r.target: r
@@ -246,7 +264,7 @@ def test_key_and_provider_commands_parse_and_complete():
 def test_session_flags_fallback_and_session_commands_parse():
     from drrepo.interfaces import tui_data as td
 
-    assert td.parse_command("/key groq --session").args == {"target": "groq", "session": True}
+    assert td.parse_command("/key groq --session").args == {"targets": ("groq",), "session": True}
     assert td.parse_command("/provider anthropic --session claude-x").args == {
         "provider": "anthropic",
         "model": "claude-x",

@@ -37,12 +37,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from drrepo.config import SUPPORTED_PROVIDERS, Config
+from drrepo import paths
+from drrepo.config import SUPPORTED_PROVIDERS, Config, resolve_env_file
 from drrepo.errors import CloneFailedError, ConfigurationError
-from drrepo.log import configure_logging, logger
+from drrepo.log import configure_logging, logger, register_secrets
 from drrepo.report.exporters import FORMATS
 from drrepo.report.suppressions import SuppressionError
-from drrepo.report.synthesis import count_suffix
+from drrepo.report.synthesis import count_suffix, llm_notice
 from drrepo.untrusted import one_line
 from drrepo.version import __version__
 
@@ -92,6 +93,8 @@ def _load_config_and_sources(args: argparse.Namespace) -> tuple[Config, dict[str
         config = config.with_provider(provider, model or "")
     elif model:
         config = config.with_provider(config.model_provider, model)
+    # Before any log line: key checks (`doctor`, `keys`) log without a service.
+    register_secrets(config.secret_values())
     return config, sources
 
 
@@ -144,6 +147,8 @@ def print_summary(report: dict[str, Any], top: int = 10) -> None:
         ):
             line += f", {fallback:,} by the fallback provider"
         print(f" LLM:      {line}")
+    if notice := llm_notice(report):
+        print(f" {'Warning' if notice[1] else 'Note'}:  {one_line(notice[0], 300)}")
 
     print("\n Categories")
     for name, cs in report.get("category_scores", {}).items():
@@ -207,7 +212,7 @@ def _run_config(args: argparse.Namespace) -> Config:
         config = dataclasses.replace(config, enable_suggested_fixes=True)
     configure_logging(
         config.log_level,
-        log_file=args.log_file,
+        log_file=_log_path(args, config),
         console_level="DEBUG" if args.verbose else "WARNING" if not args.quiet else "ERROR",
         fmt=config.log_format,
     )
@@ -222,6 +227,16 @@ def _run_config(args: argparse.Namespace) -> Config:
     return config
 
 
+def _warn_llm(report: dict[str, Any], args: argparse.Namespace) -> None:
+    """On stderr, when the summary isn't shown (--json, --quiet): the LLM failed or was
+    off for a reason other than your asking. A missing key was warned of before the run."""
+    notice = llm_notice(report)
+    status = report.get("llm_status") or {}
+    shown = not args.json and not args.quiet
+    if notice and notice[1] and not shown and status.get("mode") != "off":
+        print(f"warning: {one_line(notice[0], 300)}", file=sys.stderr)
+
+
 def _parse_formats(raw: str, allowed: tuple[str, ...]) -> tuple[str, ...] | None:
     """Comma-separated formats, or None (after printing an error) if any is unknown."""
     formats = tuple(f.strip() for f in raw.split(",") if f.strip())
@@ -233,6 +248,20 @@ def _parse_formats(raw: str, allowed: tuple[str, ...]) -> tuple[str, ...] | None
         )
         return None
     return formats
+
+
+def _log_path(args: argparse.Namespace, config: Config) -> Path | None:
+    """`--log-file`, '' for none; unset, the folder's logs/ or the per-user log folder."""
+    chosen = getattr(args, "log_file", None)
+    if chosen is None:
+        return paths.log_file(config.data_dir)
+    return Path(chosen) if chosen else None
+
+
+def _output_dir(args: argparse.Namespace, config: Config) -> Path:
+    """`--output-dir`; unset, the reports folder (`reports/` here, or the per-user one)."""
+    chosen = getattr(args, "output_dir", None)
+    return Path(chosen) if chosen else paths.reports_dir(config.data_dir)
 
 
 def _progress(args: argparse.Namespace) -> Any:
@@ -271,11 +300,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     elif not args.quiet:
         print_summary(report, top=args.top)
+    _warn_llm(report, args)
 
     if args.open and "html" not in formats:
         formats = (*formats, "html")
     if formats:
-        paths = save_report(report, Path(args.output_dir), formats)
+        paths = save_report(report, _output_dir(args, config), formats)
         print("Reports written: " + ", ".join(str(p) for p in paths), file=sys.stderr)
         if args.open:
             _open_in_browser(next(p for p in paths if p.suffix == ".html"))
@@ -373,9 +403,9 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print(json.dumps(diff, indent=2))
     elif not args.quiet:
         print_diff(diff, top=args.top)
-    paths = save_diff(diff, Path(args.output_dir), formats) if formats else []
+    paths = save_diff(diff, _output_dir(args, config), formats) if formats else []
     if report_formats:
-        paths += save_report(head_report, Path(args.output_dir), report_formats)
+        paths += save_report(head_report, _output_dir(args, config), report_formats)
     if paths:
         print("Written: " + ", ".join(str(p) for p in paths), file=sys.stderr)
 
@@ -404,7 +434,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
     # lose to a real environment variable at the next start.
     config, sources = _load_config_and_sources(args)
     configure_logging(
-        config.log_level, log_file=args.log_file, console=False, fmt=config.log_format
+        config.log_level, log_file=_log_path(args, config), console=False, fmt=config.log_format
     )
     if hint:
         sys.stdout.write("\r" + " " * len(TUI_STARTING) + "\r")
@@ -491,16 +521,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     _doctor_scanners(line, config)
 
     # Checked without creating anything: a run creates these when it needs them.
-    for directory in ("reports", "logs"):
-        dir_path = Path(directory)
+    data_dir = config.data_dir if config is not None else ""
+    for label, dir_path in (
+        ("reports folder", paths.reports_dir(data_dir)),
+        ("log folder", paths.log_file(data_dir).parent),
+    ):
         if dir_path.is_dir():
-            line(os.access(dir_path, os.W_OK), f"{directory}/ writable")
+            line(os.access(dir_path, os.W_OK), f"{label} writable", str(dir_path.absolute()))
         else:
-            parent = dir_path.resolve().parent
+            parent = next((p for p in dir_path.absolute().parents if p.is_dir()), Path.cwd())
             line(
                 os.access(parent, os.W_OK),
-                f"{directory}/ writable",
-                "does not exist yet; created on first use",
+                f"{label} writable",
+                f"{dir_path.absolute()} (created on first use)",
             )
     if config is not None:
         _doctor_store(line, config)
@@ -609,8 +642,60 @@ def _git_would_commit(path: Path) -> bool:
     return result.returncode == 1  # 0 ignored, 128 not a repository
 
 
+def _import_keys(args: argparse.Namespace) -> int:
+    """`drrepo keys import SOURCE`: copy SOURCE's API keys to the per-user file, read
+    in every folder (or to the OS keyring), and with --move remove them from SOURCE."""
+    from drrepo.config import local_env_file, user_env_file
+    from drrepo.interfaces import keys
+
+    source = Path(args.source)
+    dest = local_env_file(user_env_file())
+    if not source.is_file():
+        print(f"error: no such file: {source}", file=sys.stderr)
+        return EXIT_USAGE
+    if source.absolute() in {dest.absolute(), user_env_file().absolute()}:
+        print(f"error: {source} is the per-user file already", file=sys.stderr)
+        return EXIT_USAGE
+    found, skipped = keys.read_keys(source)
+    for name in skipped:
+        print(f"warning: {name} in {source} isn't a valid key; skipped", file=sys.stderr)
+    if not found:
+        print(f"no API keys in {source}")
+        return EXIT_OK
+    for target, key in found.items():
+        if args.keyring:
+            try:
+                name = keys.write_keyring(target, key)
+            except ConfigurationError:
+                raise
+            except Exception as e:
+                print(
+                    f"error: the OS keyring refused {keys.variable(target)} ({type(e).__name__})",
+                    file=sys.stderr,
+                )
+                return EXIT_ERROR
+            keys.remove_key(dest, target)  # a copy in the file would win over the keyring
+            print(f"{name} ({keys.mask(key)}) saved to the OS keyring")
+        else:
+            name = keys.write_key(dest, target, key)
+            print(f"{name} ({keys.mask(key)}) saved to {dest}")
+    if args.keyring:
+        keys.set_value(dest, "USE_KEYRING", "true")
+        print(f"USE_KEYRING=true in {dest}")
+    if args.move:
+        for target in found:
+            keys.remove_key(source, target)
+        print(f"removed them from {source}")
+    else:
+        print(
+            f"note: the copies in {source} still win in its folder; "
+            "`--move` removes them so there is one copy"
+        )
+    return EXIT_OK
+
+
 def cmd_keys(args: argparse.Namespace) -> int:
-    """`drrepo keys set|list|unset`: API keys in the `.env.local` beside --env-file."""
+    """`drrepo keys set|list|unset|import`: API keys in the `.env.local` beside --env-file."""
     from drrepo.config import local_env_file
     from drrepo.interfaces import keys
 
@@ -620,6 +705,8 @@ def cmd_keys(args: argparse.Namespace) -> int:
     local = local_env_file(args.env_file)
     config, sources = Config.from_env_with_sources(args.env_file)
 
+    if args.keys_command == "import":
+        return _import_keys(args)
     if args.keys_command == "list":
         print(f"provider: {config.model_provider}  (keys file: {local})")
         for target, field_name in keys.KEY_TARGETS.items():
@@ -629,34 +716,88 @@ def cmd_keys(args: argparse.Namespace) -> int:
             print(f"  {target:<11} {name:<22} {shown:<16} {sources[field_name]}")
         return EXIT_OK
 
-    target, field_name = args.target, keys.KEY_TARGETS[args.target]
-    if args.keys_command == "unset":
-        removed = keys.remove_key(local, target)
-        print(f"removed {', '.join(removed)} from {local}" if removed else f"not in {local}")
-        if config.use_keyring or args.keyring:
-            try:
-                gone = keys.remove_keyring(target)
-            except Exception as e:  # no backend: say so, the file part is done
-                print(f"warning: OS keyring not changed ({type(e).__name__})", file=sys.stderr)
-            else:
-                print(
-                    f"removed {', '.join(gone)} from the OS keyring"
-                    if gone
-                    else "not in the OS keyring"
-                )
-        if elsewhere := set(keys.variables(target)) & keys.file_keys(Path(args.env_file)):
-            print(
-                f"warning: still set in {args.env_file}: {', '.join(sorted(elsewhere))}",
-                file=sys.stderr,
-            )
-        if sources[field_name] == "environment":
-            print("warning: still set as an environment variable, which wins", file=sys.stderr)
-        return EXIT_OK
-
     try:
-        key, warning = keys.validate_key(target, _read_secret(f"{keys.variable(target)}: "))
-    except keys.InvalidKeyError as e:
+        targets = keys.expand_targets(args.targets)
+    except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.keys_command == "unset":
+        for target in targets:
+            _unset_key(args, config, sources, local, target)
+        return EXIT_OK
+    if args.default and (len(targets) > 1 or targets[0] == "github"):
+        print("error: --default takes one LLM provider", file=sys.stderr)
+        return EXIT_USAGE
+    many = len(targets) > 1
+    if many and sys.stdin.isatty():
+        print(f"{len(targets)} keys: paste each at its prompt (hidden), or press Enter to skip it")
+    code, wrote = EXIT_OK, False
+    for target in targets:
+        raw = _read_secret(f"{keys.variable(target)}{' (Enter skips)' if many else ''}: ")
+        if many and not raw.strip():
+            print(f"{keys.variable(target)}: skipped")
+            continue
+        result = _set_key(args, config, sources, local, target, raw)
+        wrote = wrote or result != EXIT_USAGE
+        if code == EXIT_OK:
+            code = result
+    if wrote and not args.keyring and _git_would_commit(local):
+        print(f"warning: git does not ignore {local}: add it to .gitignore", file=sys.stderr)
+    return code
+
+
+def _unset_key(
+    args: argparse.Namespace, config: Config, sources: dict[str, str], local: Path, target: str
+) -> None:
+    """`drrepo keys unset`, for one target: from `local` (and the OS keyring), with a
+    warning for each place that still sets it."""
+    from drrepo.config import local_env_file, user_env_file
+    from drrepo.interfaces import keys
+
+    field_name = keys.KEY_TARGETS[target]
+    removed = keys.remove_key(local, target)
+    print(f"removed {', '.join(removed)} from {local}" if removed else f"{target}: not in {local}")
+    if config.use_keyring or args.keyring:
+        try:
+            gone = keys.remove_keyring(target)
+        except Exception as e:  # no backend: say so, the file part is done
+            print(f"warning: OS keyring not changed ({type(e).__name__})", file=sys.stderr)
+        else:
+            print(
+                f"removed {', '.join(gone)} from the OS keyring"
+                if gone
+                else f"{target}: not in the OS keyring"
+            )
+    user = user_env_file()
+    others = [Path(args.env_file), local_env_file(user), user]
+    for path, names in keys.still_set(
+        target, [p for p in others if p.absolute() != local.absolute()]
+    ):
+        every = ", read in every folder" if path.parent.absolute() == user.parent.absolute() else ""
+        print(f"warning: still set in {path}{every}: {', '.join(names)}", file=sys.stderr)
+    if sources[field_name] == "environment":
+        print(
+            f"warning: {target} is still set as an environment variable, which wins",
+            file=sys.stderr,
+        )
+
+
+def _set_key(
+    args: argparse.Namespace,
+    config: Config,
+    sources: dict[str, str],
+    local: Path,
+    target: str,
+    raw: str,
+) -> int:
+    """`drrepo keys set`, for one target and the text typed for it: saved, then checked."""
+    from drrepo.interfaces import keys
+
+    field_name = keys.KEY_TARGETS[target]
+    try:
+        key, warning = keys.validate_key(target, raw)
+    except keys.InvalidKeyError as e:
+        print(f"error: {keys.variable(target)}: {e}", file=sys.stderr)
         return EXIT_USAGE
     if warning:
         print(f"warning: {warning}", file=sys.stderr)
@@ -681,7 +822,7 @@ def cmd_keys(args: argparse.Namespace) -> int:
     else:
         name = keys.write_key(local, target, key)
         print(f"{name} saved to {local} ({keys.mask(key)})")
-    if args.default and target != "github":
+    if args.default:
         keys.set_value(local, "MODEL_PROVIDER", target)
         print(f"MODEL_PROVIDER={target} saved to {local}")
         if target != config.model_provider and (
@@ -698,15 +839,13 @@ def cmd_keys(args: argparse.Namespace) -> int:
             f"warning: {name} is also set as an environment variable, which wins over the file",
             file=sys.stderr,
         )
-    if not args.keyring and _git_would_commit(local):
-        print(f"warning: git does not ignore {local}: add it to .gitignore", file=sys.stderr)
     if args.no_check:
         return EXIT_OK
     saved: dict[str, Any] = {field_name: key}
     from drrepo.interfaces.health import check_key
 
     usable, status = check_key(dataclasses.replace(config, **saved), target)
-    print(f"check: {status}")
+    print(f"check {target}: {status}")
     return EXIT_OK if usable else EXIT_ERROR
 
 
@@ -781,11 +920,9 @@ def _doctor_token_budget(line: Callable[..., None], config: Config) -> None:
 
 
 def _doctor_store(line: Callable[..., None], config: Config) -> None:
-    from drrepo.report.history import DEFAULT_HISTORY_PATH
-    from drrepo.report.store import DEFAULT_SQLITE_PATH
+    from drrepo.report.store import store_path
 
-    default = DEFAULT_SQLITE_PATH if config.store_backend == "sqlite" else DEFAULT_HISTORY_PATH
-    path = Path(config.store_path) if config.store_path else default
+    path = store_path(config)
     label = f"store ({config.store_backend})"
     if not path.exists():
         line(True, label, f"{path} (created on the first run)")
@@ -827,7 +964,10 @@ def cmd_org(args: argparse.Namespace) -> int:
             return EXIT_USAGE
         config = dataclasses.replace(config, suppressions_file=args.suppressions)
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     try:
         urls = list_repositories(
@@ -852,7 +992,7 @@ def cmd_org(args: argparse.Namespace) -> int:
         progress=_progress(args),
     )
     rows = leaderboard(results)
-    output = Path(args.output_dir)
+    output = _output_dir(args, config)
     output.mkdir(parents=True, exist_ok=True)
     stem = output / f"{args.owner}_leaderboard"
     markdown = leaderboard_markdown(args.owner, rows)
@@ -909,7 +1049,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     from drrepo.batch import run_batch
     from drrepo.service import AnalysisService
@@ -952,7 +1095,10 @@ def cmd_baseline(args: argparse.Namespace) -> int:
         _load_config(args), enable_deep_investigation=False, enable_score_history=False
     )
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     output = Path(args.output)
     if output.exists() and not args.force:
@@ -1004,7 +1150,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         enable_score_history=False,
     )
     configure_logging(
-        config.log_level, log_file=args.log_file, console_level="WARNING", fmt=config.log_format
+        config.log_level,
+        log_file=_log_path(args, config),
+        console_level="WARNING",
+        fmt=config.log_format,
     )
     try:
         cases = load_cases(Path(args.manifest))
@@ -1124,9 +1273,16 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--env-file",
         default=".env",
-        help="dotenv file to load (default: .env); a sibling .env.local is loaded first and wins",
+        help=(
+            "dotenv file to load (default: .env, or the per-user one when the current"
+            " folder has no .env or .env.local); a sibling .env.local is loaded first and wins"
+        ),
     )
-    common.add_argument("--log-file", default="logs/app.log", help="log file path ('' to disable)")
+    common.add_argument(
+        "--log-file",
+        default=None,
+        help="log file path ('' to disable; default: logs/app.log here, or the per-user log folder)",
+    )
     common.add_argument(
         "--provider",
         choices=SUPPORTED_PROVIDERS,
@@ -1162,8 +1318,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "-o",
             "--output-dir",
-            default="reports",
-            help="where to write reports (default: reports/)",
+            default=None,
+            help="where to write reports (default: reports/ here, or the per-user folder)",
         )
         p.add_argument("--json", action="store_true", help="print the full JSON report to stdout")
         p.add_argument("--top", type=int, default=10, help="issues to list in the summary")
@@ -1239,7 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=f"also write the head commit's report ({', '.join(FORMATS)})",
     )
-    p.add_argument("-o", "--output-dir", default="reports", help="where to write files")
+    p.add_argument("-o", "--output-dir", help="where to write files (default: the reports folder)")
     p.add_argument("--json", action="store_true", help="print the diff JSON to stdout")
     p.add_argument("--top", type=int, default=10, help="issues to list per section")
     p.add_argument(
@@ -1278,7 +1434,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--deep", action="store_true", help="allow LLM investigations (costs tokens)")
     p.add_argument("--include-forks", action="store_true")
     p.add_argument("--include-archived", action="store_true")
-    p.add_argument("-o", "--output-dir", default="reports", help="where to write the leaderboard")
+    p.add_argument(
+        "-o", "--output-dir", help="where to write the leaderboard (default: the reports folder)"
+    )
     p.add_argument(
         "--report-formats",
         default="",
@@ -1377,25 +1535,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     from drrepo.interfaces.keys import KEY_TARGETS
 
+    keys_help = f"{', '.join(KEY_TARGETS)} or all; several at once, by spaces or commas"
     p = sub.add_parser("keys", help="save, list or remove API keys in .env.local")
     keys_sub = p.add_subparsers(dest="keys_command", required=True)
     k = keys_sub.add_parser(
         "set",
         parents=[common],
-        help="save a key (typed hidden, or piped on stdin) and check it",
+        help="save keys (typed hidden, or piped on stdin one per line) and check them",
     )
-    k.add_argument("target", choices=list(KEY_TARGETS))
-    k.add_argument("--default", action="store_true", help="also make it MODEL_PROVIDER")
+    k.add_argument("targets", nargs="+", metavar="KEY", help=keys_help)
+    k.add_argument(
+        "--default", action="store_true", help="also make it MODEL_PROVIDER (one provider only)"
+    )
     k.add_argument("--no-check", action="store_true", help="don't test the key with the provider")
     k.add_argument(
         "--keyring",
         action="store_true",
         help="store it in the OS keyring instead of .env.local (needs the keyring extra)",
     )
-    k = keys_sub.add_parser("unset", parents=[common], help="remove a key from .env.local")
-    k.add_argument("target", choices=list(KEY_TARGETS))
+    k = keys_sub.add_parser("unset", parents=[common], help="remove keys from .env.local")
+    k.add_argument("targets", nargs="+", metavar="KEY", help=keys_help)
     k.add_argument("--keyring", action="store_true", help="also remove it from the OS keyring")
     keys_sub.add_parser("list", parents=[common], help="which keys are set, and where")
+    k = keys_sub.add_parser(
+        "import",
+        parents=[common],
+        help="copy the API keys in a dotenv file to the per-user .env.local, read in every folder",
+    )
+    k.add_argument("source", help="the dotenv file to read, such as a checkout's .env.local")
+    k.add_argument("--move", action="store_true", help="then remove them from SOURCE")
+    k.add_argument(
+        "--keyring",
+        action="store_true",
+        help="store them in the OS keyring instead (needs the keyring extra)",
+    )
     p.set_defaults(func=cmd_keys)
     return parser
 
@@ -1407,8 +1580,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "audit")  # `drrepo <url>` shorthand
     args = build_parser().parse_args(argv)
-    if getattr(args, "log_file", None) == "":
-        args.log_file = None
+    if getattr(args, "env_file", None):
+        args.env_file = resolve_env_file(args.env_file)
     try:
         return int(args.func(args))
     except ConfigurationError as e:

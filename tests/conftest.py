@@ -68,6 +68,22 @@ def _dependency_cache_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) 
 
 
 @pytest.fixture(autouse=True)
+def _user_env_file_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """The per-user folders hold the developer's real keys, reports and logs:
+    a unit test must never read or write them."""
+    import drrepo.config
+    import drrepo.paths
+
+    home = tmp_path_factory.getbasetemp() / f"user-home-{uuid.uuid4().hex}"
+    path = home / "config" / ".env"
+    monkeypatch.setattr(drrepo.config, "user_env_file", lambda: path)
+    # Reports, history and logs outside a project folder: never the real per-user ones.
+    monkeypatch.setattr(drrepo.paths, "user_config_dir", lambda: home / "config")
+    monkeypatch.setattr(drrepo.paths, "user_data_dir", lambda: home / "data")
+    monkeypatch.setattr(drrepo.paths, "user_log_dir", lambda: home / "logs")
+
+
+@pytest.fixture(autouse=True)
 def _reset_drrepo_logger():
     """Tests that call configure_logging() (CLI, terminal UI) must not leak handlers."""
     from drrepo.log import logger

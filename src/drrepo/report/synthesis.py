@@ -110,6 +110,44 @@ def dependency_inventory(audit: dict[str, Any] | None) -> list[dict[str, Any]]:
     ]
 
 
+def llm_notice(report: dict[str, Any]) -> tuple[str, bool] | None:
+    """What to tell the reader about the LLM's part in `report`, and whether it is a
+    warning; None when every LLM call worked on the configured provider.
+
+    From `llm_status` (see `RunContext.llm_status`). Reports from before it have
+    none and get no notice."""
+    status = report.get("llm_status")
+    if not isinstance(status, dict):
+        return None
+    mode = status.get("mode")
+    reasons = "; ".join(str(r) for r in status.get("reasons") or [])
+    calls = status.get("calls") or {}
+    failed, succeeded = calls.get("failed", 0), calls.get("succeeded", 0)
+    if mode == "off":
+        if status.get("requested"):
+            return "LLM off for this run (--no-llm or quick): deterministic report.", False
+        return (
+            f"LLM off ({reasons}): this report is deterministic only (no AI summaries, "
+            "plan or deep investigation).",
+            True,
+        )
+    if mode == "deterministic":
+        return (
+            f"LLM failed ({reasons}): every LLM step fell back, so this report is "
+            "deterministic only.",
+            True,
+        )
+    if mode == "partial":
+        return (
+            f"LLM partly failed ({reasons}): {failed} of {failed + succeeded} LLM calls "
+            "failed, and those steps show deterministic results.",
+            True,
+        )
+    if reasons:
+        return f"LLM: {reasons}.", False
+    return None
+
+
 def count_suffix(issue: dict[str, Any], mark: str = "×") -> str:
     """` ×N` for an aggregated issue, unless its title already states the count
     ("ruff E501 (4 occurrences)", "2 functions above cyclomatic complexity 15")."""

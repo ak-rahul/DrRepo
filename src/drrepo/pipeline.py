@@ -48,7 +48,7 @@ from drrepo.agents.fixer import FixResult
 from drrepo.agents.fixer import suggest as suggest_fixes
 from drrepo.agents.grounding import ground_issues
 from drrepo.agents.investigator import investigate
-from drrepo.agents.llm import LLMRuntime
+from drrepo.agents.llm import LLMOutcomes, LLMRuntime
 from drrepo.agents.planner import LeadInvestigator
 from drrepo.agents.symbols import SymbolIndex
 from drrepo.agents.tools import build_tools
@@ -215,6 +215,10 @@ class RunContext:
     # FALLBACK_PROVIDER's configuration (`Config.fallback_config`): its own provider
     # limits apply to work on the fallback runtime. None without a fallback.
     fallback_config: Config | None = None
+    # Why this run has no LLM at all ("GROQ_API_KEY not set", the daily limit), for
+    # the report's `llm_status`; `llm_requested_off` when you asked for that (--no-llm).
+    llm_off_reason: str = ""
+    llm_requested_off: bool = False
     # Built from `llm_max_parallel_investigations` (the primary's, the fallback's);
     # None means unlimited.
     _slots: threading.BoundedSemaphore | None = field(init=False, default=None, repr=False)
@@ -249,6 +253,55 @@ class RunContext:
         if self.deep_investigation_tokens:
             return self.deep_investigation_tokens, "history"
         return self.config.estimated_tokens_per_deep_investigation, "config"
+
+    def track_llm_outcomes(self) -> LLMOutcomes:
+        """Give this run's runtimes (the fallback's included) a fresh `LLMOutcomes`
+        that reports each new problem as a progress line."""
+        outcomes = LLMOutcomes()
+        outcomes.listener = self._llm_problem
+
+        def attach(llm: LLMRuntime) -> LLMRuntime:
+            fallback = attach(llm.fallback) if llm.fallback is not None else None
+            return dataclasses.replace(llm, outcomes=outcomes, fallback=fallback)
+
+        self.llm = attach(self.llm)
+        return outcomes
+
+    def _llm_problem(self, problem: str) -> None:
+        message = f"LLM problem: {problem}"
+        logger.info(message)  # the failed call itself is already logged as a warning
+        try:
+            self.progress(message)
+        except Exception as e:  # on a model-call thread: never let a UI callback break it
+            logger.debug(f"progress callback failed: {e}")
+
+    def llm_status(self) -> dict[str, Any]:
+        """The report's `llm_status`: whether the LLM took part, and if not, why.
+
+        `mode` is `llm` (every call worked, perhaps on the fallback provider: see
+        `reasons`), `partial` (some failed: those steps show deterministic
+        results), `deterministic` (every call failed) or `off` (no LLM for this run)."""
+        outcomes = self.llm.outcomes
+        succeeded = outcomes.succeeded if outcomes is not None else 0
+        failed = outcomes.failed if outcomes is not None else 0
+        reasons = list(outcomes.reasons) if outcomes is not None else []
+        if not self.llm.available:
+            mode = "off"
+            reasons = [self.llm_off_reason or "no LLM is configured"]
+        elif not failed:
+            mode = "llm"
+        elif not succeeded:
+            mode = "deterministic"
+        else:
+            mode = "partial"
+        status: dict[str, Any] = {
+            "mode": mode,
+            "reasons": reasons,
+            "calls": {"succeeded": succeeded, "failed": failed},
+        }
+        if mode == "off" and self.llm_requested_off:
+            status["requested"] = True
+        return status
 
     def emit(self, message: str) -> None:
         """Log and report one progress step; raise `RunCancelled` if the run was cancelled."""
@@ -850,6 +903,7 @@ class Workflow:
         self, repo: RepoRef, ctx: RunContext, description: str, ref: str | None
     ) -> dict[str, Any]:
         ctx.timings = RunTimings()
+        ctx.track_llm_outcomes()
         reused = ctx.reuse_recon
         cloned = reused.take() if reused is not None else None
         kept = False
@@ -914,6 +968,7 @@ class Workflow:
         if fixes is not None:
             report["suggested_fixes"] = fixes.fixes
         report["provenance"] = build_provenance(ctx.config, llm_used=ctx.llm.available)
+        report["llm_status"] = ctx.llm_status()
         if ctx.llm.budget is not None:
             estimate, source = ctx.deep_estimate()
             report["llm_usage"] = {

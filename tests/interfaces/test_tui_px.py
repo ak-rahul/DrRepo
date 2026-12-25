@@ -92,7 +92,8 @@ def test_font_masks_are_rectangular():
     assert px.text_mask("???") == ("",) * 7
     assert px.scale_mask(("#.",), 2) == ("##..", "##..")
     assert px.embolden(("#..",)) == ("##..",)
-    assert {len(r) for r in px.logo_mask(2)} == {len(px.logo_mask(2)[0])}
+    for scale in (0, 1, 2):
+        assert len({len(r) for r in px.logo_mask(scale)}) == 1, scale
     for heart in (px.HEART, px.HEART_BIG):
         assert len({len(r) for r in heart}) == 1
 
@@ -159,14 +160,14 @@ def test_splash_reveals_the_logo_behind_the_blade():
     assert hero.color.count(px.WHITE) > 300  # the white hero frame
 
 
-@pytest.mark.parametrize("w", [60, 80, 92, 100, 120, 124, 140, 200])
+@pytest.mark.parametrize("w", [60, 80, 92, 100, 110, 120, 124, 140, 200])
 def test_splash_logo_is_centred_and_the_heart_never_moves_it(w):
     _, logo_x, _, heart_x, heart, logo_w = px._logo_layout(w, 28)
     assert abs((w - logo_w) - 2 * logo_x) <= 1  # the logo itself is centred
     if heart:
         assert heart_x >= 1  # inside the frame, left of the logo with a gap
         assert heart_x + len(px.HEART_BIG[0]) + px.HEART_GAP[0] <= logo_x
-    assert heart is (w >= 124)  # the heart needs room on both sides
+    assert heart is (w >= 110)  # the heart needs room on both sides
 
 
 def test_heart_beats_and_stops():
@@ -232,3 +233,16 @@ def test_light_below_one_step_leaves_the_pixel_alone():
     frame = px.Frame(3, 1, 0x102030)
     frame.add(1, 0, 0xFFFFFF, (px.LIGHT_STEP - 1) / 255)
     assert frame.composite() == [0x102030] * 3
+
+
+def test_the_wordmark_is_written_with_a_broad_nib():
+    big, small = px.wordmark(14), px.wordmark(11)
+    assert len({len(r) for r in big}) == 1 and "#" in big[0] and "#" in big[-1]
+    # Cap height 14 plus the p's descender; italic and with a gap between letters.
+    assert 17 <= len(big) <= 21 and len(small) < len(big) and len(small[0]) < len(big[0])
+    assert px.logo_mask(2) == big and px.logo_mask(1) == small
+    assert px.logo_mask(0) == px.text_mask("DRREPO")  # too small for the wordmark
+    # Strokes swell and thin, so the amount of ink changes a lot from row to row.
+    widths = {row.count("#") for row in big}
+    assert max(widths) > 3 * min(w for w in widths if w)
+    assert px.wordmark(14, "") == ("",)

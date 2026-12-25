@@ -27,6 +27,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from drrepo import paths
 from drrepo.errors import ConfigurationError
 
 SUPPORTED_PROVIDERS = ("groq", "openai", "anthropic", "openrouter", "ollama")
@@ -159,6 +160,31 @@ def local_env_file(env_file: str | Path) -> Path:
     """The `.env.local` beside `env_file`: loaded first, so its values win."""
     path = Path(env_file)
     return path.with_name(path.name + ".local")
+
+
+DEFAULT_ENV_FILE = ".env"
+
+
+def user_env_file() -> Path:
+    """The per-user `.env` (`%LOCALAPPDATA%\\drrepo` on Windows, `~/.config/drrepo` on
+    Linux: `drrepo.paths`), read in every folder under the folder's own files."""
+    return paths.user_config_dir() / DEFAULT_ENV_FILE
+
+
+def resolve_env_file(env_file: str) -> str:
+    """The env file to use (and save to) for `--env-file env_file`.
+
+    An explicit path is kept. The default `.env` is kept when the current folder has a
+    `.env` or `.env.local`; otherwise it becomes the per-user file, so saves from a
+    folder without one go there. The per-user pair is read in every folder anyway,
+    under the folder's own files (`Config.from_env`).
+    """
+    if env_file != DEFAULT_ENV_FILE:
+        return env_file
+    here = Path(DEFAULT_ENV_FILE)
+    if here.is_file() or local_env_file(here).is_file():
+        return env_file
+    return str(user_env_file())
 
 
 def _default(name: str) -> Any:
@@ -334,6 +360,7 @@ class Config:
     enable_score_history: bool = _default("enable_score_history")
     store_backend: str = _default("store_backend")
     store_path: str = _default("store_path")
+    data_dir: str = _default("data_dir")
 
     # [tui]
     tui_theme: str = _default("tui_theme")
@@ -414,10 +441,14 @@ class Config:
         already = set(os.environ)
         files: list[tuple[str, set[str]]] = []
         if env_file:
-            # `.env.local` (machine-specific secrets, never committed) wins over `.env`;
-            # real environment variables win over both (load_dotenv never overrides).
-            for path in (local_env_file(env_file), Path(env_file)):
-                if path.is_file():
+            # `.env.local` (machine-specific secrets, never committed) wins over `.env`,
+            # and both over the per-user pair under them; real environment variables win
+            # over every file (load_dotenv never overrides).
+            user = user_env_file()
+            seen: set[Path] = set()
+            for path in (local_env_file(env_file), Path(env_file), local_env_file(user), user):
+                if path.is_file() and (where := path.absolute()) not in seen:
+                    seen.add(where)
                     files.append((str(path), set(dotenv_values(path))))
                     load_dotenv(path)
 
@@ -477,6 +508,10 @@ class Config:
 
     def models_by_role(self) -> dict[str, str]:
         return {role: self.model_for(role) for role in LLM_ROLES}
+
+    def secret_values(self) -> list[str]:
+        """Every API key and token set in this configuration (for `log.register_secrets`)."""
+        return [value for name in _SECRETS if (value := getattr(self, name))]
 
     def api_key(self) -> str:
         """The API key for the configured provider ("" for keyless providers like Ollama)."""

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from drrepo.config import SUPPORTED_PROVIDERS, Config
-from drrepo.interfaces.keys import KEY_TARGETS, mask, variables
+from drrepo.interfaces.keys import ALL_TARGETS, KEY_TARGETS, expand_targets, mask, variables
 from drrepo.interfaces.ui_data import matches
 from drrepo.models import RepoRef
 from drrepo.report.synthesis import count_suffix, grade
@@ -276,9 +276,15 @@ COMMANDS = {
         "/export [html,md,json,sarif,cdx]", "write the open report (default html)"
     ),
     "keys": CommandSpec("/keys", "which API keys are set (masked) and the active provider"),
-    "key": CommandSpec(
-        "/key <" + "|".join(KEY_TARGETS) + "> [--session]",
-        "paste a key at a hidden prompt; saved to .env.local (--session: this session only)",
+    "set-keys": CommandSpec(
+        "/set-keys [" + "|".join(KEY_TARGETS) + "|all ...] [--session]",
+        "paste keys at a hidden prompt, one after another (none named: pick from a list);"
+        " saved to .env.local (--session: this session only)",
+    ),
+    "unset-keys": CommandSpec(
+        "/unset-keys [" + "|".join(KEY_TARGETS) + "|all ...] [--session]",
+        "remove keys from .env.local and the OS keyring (none named: pick from a list);"
+        " --session: stop using them until you quit, files untouched",
     ),
     "provider": CommandSpec(
         "/provider <" + "|".join(SUPPORTED_PROVIDERS) + "> [model] [--session]",
@@ -296,9 +302,17 @@ COMMANDS = {
     "clear": CommandSpec("/clear", "back to the start screen"),
     "quit": CommandSpec("/quit", "leave (ctrl+q)"),
 }
-# `/key`, `/provider`, `/fallback`: use it in this session only, never write it.
+# `/set-keys`, `/unset-keys`, `/provider`, `/fallback`: this session only, never written.
 SESSION_FLAG = "--session"
-ALIASES = {"q": "quit", "exit": "quit", "h": "help", "?": "help", "analyze": "audit"}
+ALIASES = {
+    "q": "quit",
+    "exit": "quit",
+    "h": "help",
+    "?": "help",
+    "analyze": "audit",
+    "key": "set-keys",
+    "unkey": "unset-keys",
+}
 EXPORT_FORMATS = ("html", "md", "json", "sarif", "cdx", "summary")
 
 
@@ -413,15 +427,17 @@ def parse_command(text: str) -> Command:
                     error=f"Unknown format {', '.join(unknown)}; choose from {', '.join(EXPORT_FORMATS)}",
                 )
             return Command(name, {"formats": formats})
-        if name in ("key", "provider", "fallback"):
+        if name in ("set-keys", "unset-keys", "provider", "fallback"):
             session = SESSION_FLAG in rest
             rest = [part for part in rest if part != SESSION_FLAG]
             if any(part.startswith("-") for part in rest):
                 return Command("error", error=f"Usage: {usage}")
-            if name == "key":
-                if len(rest) != 1 or rest[0].lower() not in KEY_TARGETS:
-                    return Command("error", error=f"Usage: {usage}")
-                return Command(name, {"target": rest[0].lower(), "session": session})
+            if name in ("set-keys", "unset-keys"):
+                try:  # no key named: the terminal UI shows a list to pick from
+                    targets = tuple(expand_targets(rest)) if rest else ()
+                except ValueError as e:
+                    return Command("error", error=f"{str(e).capitalize()}. Usage: {usage}")
+                return Command(name, {"targets": targets, "session": session})
             choices = (*SUPPORTED_PROVIDERS, "off") if name == "fallback" else SUPPORTED_PROVIDERS
             if len(rest) not in (1, 2) or rest[0].lower() not in choices:
                 return Command("error", error=f"Usage: {usage}")
@@ -507,9 +523,21 @@ def suggest(text: str, recent: list[str]) -> str | None:
     if head in ("audit", "quick", "diff", "history", "compare") and " " not in tail:
         match = next((r for r in recent if r.lower().startswith(tail.lower()) and r != tail), None)
         return f"/{head} {match}" if match else None
-    if head in ("key", "provider", "fallback") and " " not in tail:
+    if ALIASES.get(head, head) in ("set-keys", "unset-keys"):
+        done, _, last = tail.rpartition(" ")
+        if last.startswith("-"):
+            return None
+        match = next(
+            (
+                n
+                for n in (*KEY_TARGETS, ALL_TARGETS)
+                if n.startswith(last.lower()) and n != last and n not in done.lower().split()
+            ),
+            None,
+        )
+        return f"/{head} {done + ' ' if done else ''}{match}" if match else None
+    if head in ("provider", "fallback") and " " not in tail:
         options: Iterable[str] = {
-            "key": KEY_TARGETS,
             "provider": SUPPORTED_PROVIDERS,
             "fallback": (*SUPPORTED_PROVIDERS, "off"),
         }[head]

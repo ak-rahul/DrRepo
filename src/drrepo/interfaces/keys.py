@@ -1,8 +1,9 @@
 """API keys in `.env.local`, for `drrepo keys`.
 
 Pure file logic, no prompts or output: the CLI reads the key (hidden input) and
-reports. Keys go to the `.env.local` next to the `--env-file`, the file
-`Config.from_env` already reads, so nothing new reads configuration.
+reports. Keys go to the `.env.local` next to the `--env-file` (or, for `keys import`,
+the per-user `.env.local`, `drrepo.paths`), files `Config.from_env` already reads,
+so nothing new reads configuration.
 
 A key is checked on its text before it is written: one with whitespace, quotes
 or a newline is refused, so a pasted value can't add a second setting (such as
@@ -35,6 +36,45 @@ _PREFIXES = (
 )
 # Every provider's keys and GitHub's tokens fit; whitespace, quotes and `#` don't.
 _KEY_RE = re.compile(r"[A-Za-z0-9_\-.:+/=]{8,512}")
+
+
+ALL_TARGETS = "all"
+
+
+def expand_targets(names: list[str] | tuple[str, ...]) -> list[str]:
+    """`names` (each a target, `all`, or a comma-separated list of them) as targets,
+    in `KEY_TARGETS` order for `all`, else as given, without repeats.
+
+    Raises:
+        ValueError: a name that is neither a target nor `all`, or no name at all.
+    """
+    wanted: list[str] = []
+    for part in (p.strip().lower() for name in names for p in name.split(",")):
+        if not part:
+            continue
+        if part == ALL_TARGETS:
+            wanted.extend(KEY_TARGETS)
+        elif part in KEY_TARGETS:
+            wanted.append(part)
+        else:
+            raise ValueError(f"unknown key {part!r}; choose from {', '.join(KEY_TARGETS)} or all")
+    if not wanted:
+        raise ValueError(f"name a key: {', '.join(KEY_TARGETS)} or all")
+    return list(dict.fromkeys(wanted))
+
+
+def still_set(target: str, files: list[Path]) -> list[tuple[Path, list[str]]]:
+    """The files among `files` (each checked once) that still set one of `target`'s
+    variables, with those variables."""
+    found: list[tuple[Path, list[str]]] = []
+    seen: set[Path] = set()
+    for path in files:
+        if (where := path.absolute()) in seen:
+            continue
+        seen.add(where)
+        if names := sorted(set(variables(target)) & file_keys(path)):
+            found.append((path, names))
+    return found
 
 
 class InvalidKeyError(ValueError):
@@ -159,6 +199,25 @@ def clear_provider_models(local: Path, env_file: Path, *, model_name: bool = Tru
     for name in blanked:
         set_value(local, name, "")
     return blanked
+
+
+def read_keys(path: Path) -> tuple[dict[str, str], list[str]]:
+    """The API keys and tokens in the dotenv file `path`, by target, and the
+    variables skipped because their value isn't a key. Other settings are ignored."""
+    from dotenv import dotenv_values
+
+    values = dotenv_values(path)
+    found: dict[str, str] = {}
+    skipped: list[str] = []
+    for target in KEY_TARGETS:
+        name = next((n for n in variables(target) if (values.get(n) or "").strip()), None)
+        if name is None:
+            continue
+        try:
+            found[target] = validate_key(target, values[name] or "")[0]
+        except InvalidKeyError:
+            skipped.append(name)
+    return found, skipped
 
 
 def file_keys(path: Path) -> set[str]:

@@ -26,6 +26,7 @@ from filelock import FileLock
 
 from drrepo.config import Config
 from drrepo.log import logger
+from drrepo.paths import reports_dir
 
 WINDOW_SECONDS = 24 * 60 * 60
 LEDGER_FILE = "llm_usage.json"
@@ -34,8 +35,8 @@ _thread_lock = threading.Lock()
 
 
 def ledger_path(config: Config) -> Path:
-    """`llm_usage.json` in the store's folder (`reports/` unless STORE_PATH moves it)."""
-    folder = Path(config.store_path).parent if config.store_path else Path("reports")
+    """`llm_usage.json` in the store's folder (the reports folder unless STORE_PATH moves it)."""
+    folder = Path(config.store_path).parent if config.store_path else reports_dir(config.data_dir)
     return folder / LEDGER_FILE
 
 

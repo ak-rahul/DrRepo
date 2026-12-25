@@ -48,6 +48,8 @@ WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /opt/uv-tools /opt/uv-tools
 RUN install -d -o 1000 -g 1000 /app/reports /app/logs
+# Reports and logs stay in /app (the compose volumes), not a per-user folder.
+ENV DATA_DIR=/app
 
 ENV PATH="/app/.venv/bin:/opt/uv-tools/bin:$PATH"     PYTHONUNBUFFERED=1     PYTHONDONTWRITEBYTECODE=1
 

@@ -16,7 +16,7 @@ from urllib.parse import quote
 from jinja2 import Environment, PackageLoader, select_autoescape
 
 from drrepo.report.links import help_url, permalink, repo_url
-from drrepo.report.synthesis import count_suffix, grade
+from drrepo.report.synthesis import count_suffix, grade, llm_notice
 
 SEVERITIES = ("critical", "high", "medium", "low")
 _ADVISORY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,80}\Z")
@@ -91,6 +91,7 @@ def context(report: dict[str, Any]) -> dict[str, Any]:
         "plan": report.get("investigation_plan") or {},
         "collectors": report.get("collector_status") or {},
         "usage": report.get("llm_usage"),
+        "llm_notice": llm_notice(report),
         "provenance": report.get("provenance") or {},
         "label": _label,
         "location": _location,

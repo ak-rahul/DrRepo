@@ -151,6 +151,26 @@
         }
       }
     },
+    "llm_status": {
+      "type": "object",
+      "description": "Since 1.5: whether the LLM took part. llm: every call worked (reasons then name any switch to the fallback provider); partial: some calls failed and those steps show deterministic results; deterministic: every call failed; off: no LLM for this run. Reasons never carry the provider's raw message.",
+      "additionalProperties": false,
+      "required": ["mode", "reasons", "calls"],
+      "properties": {
+        "mode": {"enum": ["llm", "partial", "deterministic", "off"]},
+        "reasons": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "calls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["succeeded", "failed"],
+          "properties": {
+            "succeeded": {"type": "integer", "minimum": 0},
+            "failed": {"type": "integer", "minimum": 0}
+          }
+        },
+        "requested": {"type": "boolean", "description": "Mode off because you asked (--no-llm, quick)."}
+      }
+    },
     "timings": {
       "type": "object",
       "description": "Since 1.3: wall-clock seconds of the run's stages. Collectors and categories run in parallel, so their times overlap and don't add up to the total; a category's time includes waiting for an investigation slot.",

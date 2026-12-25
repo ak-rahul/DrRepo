@@ -43,21 +43,34 @@ from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.geometry import Region
 from textual.reactive import reactive
+from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.suggester import Suggester
 from textual.theme import Theme
 from textual.widget import Widget
-from textual.widgets import ContentSwitcher, DataTable, Footer, Input, OptionList, RichLog, Static
+from textual.widgets import (
+    ContentSwitcher,
+    DataTable,
+    Footer,
+    Input,
+    OptionList,
+    RichLog,
+    SelectionList,
+    Static,
+)
 from textual.widgets.option_list import Option
+from textual.widgets.selection_list import Selection
 
-from drrepo.config import Config, local_env_file
+from drrepo import paths
+from drrepo.config import Config, local_env_file, user_env_file
 from drrepo.errors import ConfigurationError, RunCancelled
 from drrepo.interfaces import keys
 from drrepo.interfaces import tui_data as td
 from drrepo.interfaces import tui_fx as fx
 from drrepo.interfaces import tui_px as px
 from drrepo.interfaces import ui_data as ui
-from drrepo.log import logger
+from drrepo.log import logger, register_secrets
+from drrepo.report.synthesis import llm_notice
 from drrepo.untrusted import one_line, sanitize
 from drrepo.usage import token_meter
 from drrepo.version import __version__
@@ -70,7 +83,6 @@ if TYPE_CHECKING:
 
 ServiceFactory = Callable[[Config], "AnalysisService"]
 StoreFactory = Callable[[Config], "ReportStore"]
-REPORTS_DIR = Path("reports")
 SESSION_REPORTS = 8  # reports kept in memory to reopen without a read
 CLEANUP_SECONDS = 20.0  # how long quitting mid-run waits for the run to clean up
 SUPPRESS_DAYS = 90  # how long a suppression added from the issue table lasts
@@ -606,6 +618,70 @@ class IssueTable(DataTable[Text]):
         app.open_issue_link()
 
 
+class KeyPicker(ModalScreen[list[str] | None]):
+    """`/set-keys` or `/unset-keys` with no key named: pick keys from a list.
+    Space toggles one, `a` toggles all, enter goes on with the picked ones, esc
+    cancels. Dismisses with the picked targets (in list order), or None."""
+
+    DEFAULT_CSS = """
+    KeyPicker { align: center middle; background: $background 60%; }
+    KeyPicker > Vertical {
+        width: 76; height: auto; padding: 1 2; border: round $primary; background: $surface;
+    }
+    KeyPicker #picker-title { text-style: bold; color: $primary; margin-bottom: 1; }
+    KeyPicker SelectionList { height: auto; max-height: 9; border: none; background: $surface; }
+    KeyPicker #picker-help { color: $foreground-muted; margin-top: 1; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("enter", "done", "go on", priority=True),
+        Binding("a", "toggle_all", "all"),
+        Binding("escape", "cancel", "cancel"),
+    ]
+
+    def __init__(self, title: str, rows: list[td.KeyRow]) -> None:
+        super().__init__()
+        self._title = title
+        self._rows = rows
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(Text(self._title), id="picker-title")
+            yield SelectionList[str](
+                *(
+                    Selection(
+                        Text(one_line(f"{r.target:<11} {r.variable:<22} {r.shown}", 70)),
+                        r.target,
+                    )
+                    for r in self._rows
+                ),
+                id="picker",
+            )
+            yield Static(
+                Text("space picks a key · a picks all · enter goes on · esc cancels"),
+                id="picker-help",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#picker", SelectionList).focus()
+
+    def action_done(self) -> None:
+        picked = set(self.query_one("#picker", SelectionList).selected)
+        if not picked:
+            self.notify("Pick at least one key (space), or esc to cancel.", severity="warning")
+            return
+        self.dismiss([r.target for r in self._rows if r.target in picked])
+
+    def action_toggle_all(self) -> None:
+        picker = self.query_one("#picker", SelectionList)
+        if len(picker.selected) == len(self._rows):
+            picker.deselect_all()
+        else:
+            picker.select_all()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class PromptSuggester(Suggester):
     def __init__(self, recent: Callable[[], list[str]]) -> None:
         super().__init__(use_cache=False, case_sensitive=True)
@@ -680,7 +756,9 @@ class DrRepoApp(App[None]):
         # and those changes (variable -> value, keys masked) for /session.
         self._saved_config = config
         self._session_changes: dict[str, str] = {}
-        self._pending_key: str | None = None  # /key: the next submission is that key
+        self._pending_key: str | None = None  # /set-keys: the next submission is that key
+        self._key_queue: list[str] = []  # /set-keys with several: the ones after it
+        self._key_total = 1  # how many that /set-keys asked for
         self._pending_session = False  # ... and is for this session only
         self._service_factory = service_factory or _default_service
         self._store_factory = store_factory or _default_store
@@ -786,8 +864,8 @@ class DrRepoApp(App[None]):
         text = Text()
         text.append(" ✚ DrRepo ", f"bold {p['background']} on {p['primary']}")
         text.append(f" {__version__}  ", p["foreground-muted"])
-        if self.config.validate_for_llm():
-            text.append("no LLM key: deterministic only", p["warning"])
+        if missing := self.config.validate_for_llm():
+            text.append(f"{missing[0]} not set: deterministic only", p["warning"])
         else:
             text.append(
                 one_line(f"{self.config.model_provider} · {self.config.model_for()}", 80),
@@ -975,8 +1053,8 @@ class DrRepoApp(App[None]):
             self._export(args["formats"])
         elif name == "keys":
             self._show_keys()
-        elif name == "key":
-            self._ask_key(args["target"], session=args["session"])
+        elif name in ("set-keys", "unset-keys"):
+            self._keys_command(name, list(args["targets"]), session=args["session"])
         elif name == "provider":
             self._set_provider(args["provider"], args["model"], session=args["session"])
         elif name == "fallback":
@@ -1045,6 +1123,9 @@ class DrRepoApp(App[None]):
                 self._show_compare(result["a"], result["b"])
             else:
                 self.open_report(result)
+                if notice := llm_notice(result):  # a fresh run: say why it went deterministic
+                    text, warning = notice
+                    self.toast(one_line(text, 300), "warning" if warning else "information")
                 self._background(self._load_recent, self._show_recent, quiet=True)
 
         self._run_thread = self._background(work, done, run=True)
@@ -1294,7 +1375,8 @@ class DrRepoApp(App[None]):
                     for r in td.key_rows(config, session_keys)
                 ],
             ),
-            Text("/key <provider> pastes a key at a hidden prompt", muted),
+            Text("/set-keys <key ...|all> pastes keys at a hidden prompt", muted),
+            Text("/unset-keys <key ...|all> removes keys", muted),
             Text("/provider <name> [model] switches the provider", muted),
             Text("/fallback <name|off> [model] sets the fallback provider", muted),
             Text("add --session to use a key or provider in this session only", muted),
@@ -1305,21 +1387,110 @@ class DrRepoApp(App[None]):
             lines.append(Text(f"keys file: {local}", muted))
         self._show_text("API keys", lines)
 
-    def _ask_key(self, target: str, *, session: bool = False) -> None:
+    def _keys_command(self, name: str, targets: list[str], *, session: bool) -> None:
+        """`/set-keys` and `/unset-keys`: on the named keys, or on the ones picked
+        from a list when none is named."""
+        act = self._ask_keys if name == "set-keys" else self._unset_keys
+        if targets:
+            act(targets, session=session)
+            return
+        verb = "set" if name == "set-keys" else "remove"
+        where = " for this session only" if session else ""
+        rows = td.key_rows(self.config)
+
+        def picked(chosen: list[str] | None) -> None:
+            if chosen:
+                act(chosen, session=session)
+
+        self.push_screen(KeyPicker(f"Pick the keys to {verb}{where}", rows), picked)
+
+    def _ask_keys(self, targets: list[str], *, session: bool = False) -> None:
+        """`/set-keys`: a hidden prompt for each of `targets` in turn."""
         if not session and self._local_env() is None:
             self.toast(
                 "No env file to save keys to (started with --env-file ''): use --session.", "error"
             )
             return
+        self._key_total = len(targets)
+        self._key_queue = targets[1:]
+        self._ask_key(targets[0], session=session)
+
+    def _ask_key(self, target: str, *, session: bool = False) -> None:
         self._pending_key, self._pending_session = target, session
         prompt = self.query_one("#prompt", Input)
+        prompt.value = ""
         prompt.password = True
         prompt.suggester = None  # nothing to complete, and nothing recent to show
         where = "for this session only" if session else "to save it"
+        step = ""
+        if (total := self._key_total) > 1:
+            step = f"({total - len(self._key_queue)} of {total}, enter with nothing skips) "
         prompt.placeholder = (
-            f"Paste {keys.variable(target)} (hidden) {where}, then enter. esc cancels."
+            f"Paste {keys.variable(target)} (hidden) {where} {step}then enter. esc cancels."
         )
         prompt.focus()
+
+    def _next_key(self, session: bool) -> None:
+        """Ask for the next queued key, if any."""
+        if self._key_queue:
+            self._ask_key(self._key_queue.pop(0), session=session)
+        else:
+            self._key_total = 1
+
+    def _unset_keys(self, targets: list[str], *, session: bool = False) -> None:
+        """`/unset-keys`: stop using `targets`' keys now; unless `session`, also remove
+        them from .env.local (and the OS keyring when USE_KEYRING is on)."""
+        local = self._local_env()
+        if not session and local is None:
+            self.toast(
+                "No env file to remove keys from (started with --env-file ''): use --session.",
+                "error",
+            )
+            return
+        changed: dict[str, Any] = {keys.KEY_TARGETS[t]: "" for t in targets}
+        names = [keys.variable(t) for t in targets]
+        saved = None
+        if not session and local is not None:
+            try:
+                for target in targets:
+                    keys.remove_key(local, target)
+                    if self.config.use_keyring:
+                        keys.remove_keyring(target)
+            except (ConfigurationError, OSError) as e:
+                self.toast(f"Keys not removed: {e}", "error")
+                return
+            except Exception as e:  # a keyring backend's own error
+                self.toast(f"Keys not removed from the OS keyring ({type(e).__name__})", "error")
+                return
+            saved = dataclasses.replace(self._saved_config, **changed)
+            user = user_env_file()
+            others = [Path(self.env_file), local_env_file(user), user]
+            for target in targets:
+                for path, found in keys.still_set(
+                    target, [p for p in others if p.absolute() != local.absolute()]
+                ):
+                    self.toast(
+                        one_line(
+                            f"{', '.join(found)} is still in {path}: it comes back at the next start",
+                            160,
+                        ),
+                        "warning",
+                    )
+                if self._sources.get(keys.KEY_TARGETS[target]) == "environment":
+                    self.toast(
+                        f"{keys.variable(target)} is still an environment variable: it comes "
+                        "back at the next start",
+                        "warning",
+                    )
+        for name in names:
+            if session:
+                self._session_changes[name] = "removed"
+            else:
+                self._session_changes.pop(name, None)
+        self._apply_config(dataclasses.replace(self.config, **changed), saved)
+        where = " for this session" if session else ""
+        self.toast(one_line(f"Removed {', '.join(names)}{where}", 160))
+        self._show_keys()
 
     def _end_key_prompt(self) -> None:
         self._pending_key, self._pending_session = None, False
@@ -1334,6 +1505,7 @@ class DrRepoApp(App[None]):
         progress keeps its own). `saved` is the new saved configuration, when the
         change was saved too."""
         self.config = config
+        register_secrets(config.secret_values())  # a key entered this session
         if saved is not None:
             self._saved_config = saved
         with self._service_lock:
@@ -1353,9 +1525,17 @@ class DrRepoApp(App[None]):
 
     def _save_key(self, raw: str) -> None:
         target, session, local = self._pending_key, self._pending_session, self._local_env()
+        several = self._key_total > 1
         self._end_key_prompt()
         if target is None or (local is None and not session):
             return
+        if several and not raw.strip():
+            self.toast(f"{keys.variable(target)} skipped.")
+        else:
+            self._save_one_key(target, raw, session=session, local=local)
+        self._next_key(session)
+
+    def _save_one_key(self, target: str, raw: str, *, session: bool, local: Path | None) -> None:
         field_name, name = keys.KEY_TARGETS[target], keys.variable(target)
         try:
             key, warning = keys.validate_key(target, raw)
@@ -1439,7 +1619,7 @@ class DrRepoApp(App[None]):
         if not session:
             self._warn_if_shadowed("model_provider", "MODEL_PROVIDER")
         if config.validate_for_llm():
-            self.toast(f"No {provider} key yet: type /key {provider}", "warning")
+            self.toast(f"No {provider} key yet: type /set-keys {provider}", "warning")
 
     def _set_fallback(self, provider: str, model: str, *, session: bool = False) -> None:
         """`/fallback`: FALLBACK_PROVIDER ("" = off) and its model, like `/provider`."""
@@ -1476,7 +1656,7 @@ class DrRepoApp(App[None]):
             # Same reasons fallback_config gives no fallback: no key, or the primary.
             missing = config.with_provider(provider, model).validate_for_llm()
             reason = (
-                f"no {provider} key yet: type /key {provider}"
+                f"no {provider} key yet: type /set-keys {provider}"
                 if missing
                 else "it is the same provider and model as the main one"
             )
@@ -1636,6 +1816,10 @@ class DrRepoApp(App[None]):
                     ],
                 )
             )
+        notice = llm_notice(report)
+        if notice:
+            lines.append(self._heading("LLM"))
+            lines.append(Text(one_line(notice[0], 500), p["warning"] if notice[1] else ""))
         usage = report.get("llm_usage") or {}
         if usage:
             lines.append(self._heading("LLM usage"))
@@ -1902,7 +2086,7 @@ class DrRepoApp(App[None]):
         def work() -> list[Path]:
             from drrepo.service import save_report
 
-            return save_report(report, REPORTS_DIR, formats)
+            return save_report(report, paths.reports_dir(self.config.data_dir), formats)
 
         self._background(work, lambda paths: self.toast("Wrote " + ", ".join(map(str, paths))))
 
@@ -1951,6 +2135,7 @@ class DrRepoApp(App[None]):
     def action_escape(self) -> None:
         if self._pending_key is not None:
             self._end_key_prompt()
+            self._key_queue, self._key_total = [], 1
             self.toast("Key not saved.")
             return
         if self.running:

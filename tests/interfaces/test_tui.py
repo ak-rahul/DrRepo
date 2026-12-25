@@ -284,7 +284,7 @@ def test_themes_switch_and_unknown_theme_falls_back():
 
 
 def test_export_writes_the_open_report(tmp_path, monkeypatch):
-    monkeypatch.setattr(tui, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(tui.paths, "reports_dir", lambda data_dir="": tmp_path)
 
     async def scenario():
         app = _app(FakeService())
@@ -318,8 +318,9 @@ def test_topbar_says_when_there_is_no_llm():
     async def scenario():
         app = _app(FakeService())
         async with app.run_test():
-            text = app.query_one("#topbar", Static).render()
-            assert "deterministic" in str(text)
+            text = str(app.query_one("#topbar", Static).render())
+            assert "deterministic" in text
+            assert "_API_KEY not set" in text  # names the missing key
 
     _run(scenario())
 
@@ -718,12 +719,87 @@ def test_key_prompt_hides_the_key_saves_it_and_switches_provider(tmp_path, monke
     assert checked == [("openrouter", OPENROUTER_KEY)]
 
 
+def test_set_keys_asks_for_several_in_turn_and_unset_keys_removes_them(tmp_path, monkeypatch):
+    monkeypatch.setattr("drrepo.interfaces.health.check_key", lambda config, target: (True, "up"))
+    env = tmp_path / ".env"
+    local = env.with_name(".env.local")
+    groq_key = "gsk_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d"
+
+    async def scenario():
+        app = _app(FakeService(), env_file=str(env))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/set-keys groq openai openrouter")
+            prompt = app.query_one("#prompt", Input)
+            assert app._pending_key == "groq" and "1 of 3" in prompt.placeholder
+            await _submit(pilot, app, groq_key)
+            assert app._pending_key == "openai" and "2 of 3" in prompt.placeholder
+            await _submit(pilot, app, "")  # skipped
+            assert app._pending_key == "openrouter" and prompt.password
+            await _submit(pilot, app, OPENROUTER_KEY)
+            assert app._pending_key is None and not prompt.password
+            assert app.config.groq_api_key == groq_key
+            assert app.config.openrouter_api_key == OPENROUTER_KEY
+            assert app.config.openai_api_key == ""
+
+            await _submit(pilot, app, "/unset-keys groq --session")
+            assert app.config.groq_api_key == ""
+            assert "GROQ_API_KEY" in local.read_text(encoding="utf-8")  # files untouched
+
+            await _submit(pilot, app, "/unset-keys all")
+            assert app.config.openrouter_api_key == ""
+            assert "deterministic" in str(app.query_one("#topbar", Static).render())
+
+            await _submit(pilot, app, "/set-keys all")
+            await pilot.press("escape")  # cancels the rest
+            assert app._pending_key is None and not app._key_queue
+
+    _run(scenario())
+    text = local.read_text(encoding="utf-8")
+    assert "GROQ_API_KEY" not in text and "OPENROUTER_API_KEY" not in text
+
+
+def test_set_keys_and_unset_keys_without_names_pick_from_a_list(tmp_path, monkeypatch):
+    monkeypatch.setattr("drrepo.interfaces.health.check_key", lambda config, target: (True, "up"))
+    env = tmp_path / ".env"
+    local = env.with_name(".env.local")
+    local.write_text(f"OPENROUTER_API_KEY={OPENROUTER_KEY}\n", encoding="utf-8")
+
+    async def scenario():
+        app = _app(FakeService(), env_file=str(env))
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _submit(pilot, app, "/set-keys")
+            assert isinstance(app.screen, tui.KeyPicker)
+            await pilot.press("enter")  # nothing picked yet: stays open
+            assert isinstance(app.screen, tui.KeyPicker)
+            await pilot.press("space", "down", "down", "space", "enter")  # groq, anthropic
+            await pilot.pause()
+            assert not isinstance(app.screen, tui.KeyPicker)
+            assert app._pending_key == "groq" and app._key_queue == ["anthropic"]
+            await pilot.press("escape")  # cancels the prompts
+            assert app._pending_key is None
+
+            await _submit(pilot, app, "/unset-keys")
+            await pilot.press("escape")  # cancelled: nothing removed
+            await pilot.pause()
+            assert not isinstance(app.screen, tui.KeyPicker)
+
+            app.config = Config(openrouter_api_key=OPENROUTER_KEY)
+            await _submit(pilot, app, "/unset-keys")
+            await pilot.press("a", "enter")  # all
+            await pilot.pause()
+            assert app.config.openrouter_api_key == ""
+
+    _run(scenario())
+    assert "OPENROUTER_API_KEY" not in local.read_text(encoding="utf-8")
+
+
 def test_key_commands_need_an_env_file():
     async def scenario():
         app = _app(FakeService(), env_file="")
         async with app.run_test(size=(120, 40)) as pilot:
             await _submit(pilot, app, "/key groq")
             assert app._pending_key is None
+            await _submit(pilot, app, "/unset-keys groq")
             await _submit(pilot, app, "/keys")
             assert _current(app) == "text"
 

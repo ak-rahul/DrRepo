@@ -140,6 +140,9 @@ trust_repo_suppressions = false     # also honor the analyzed repository's own .
 enable_score_history = true
 store_backend = "json"              # json: reports/history.json | sqlite: reports/drrepo.db
 store_path = ""                     # empty = the backend's default file
+# Folder that holds reports/ and logs/. Empty: the current folder when it has a
+# .env or .env.local (a project folder), else the per-user folder (drrepo.paths).
+data_dir = ""
 
 [tui]
 tui_theme = "phosphor"             # phosphor | amber | synthwave | ice | paper (or any Textual theme)

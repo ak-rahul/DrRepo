@@ -16,6 +16,7 @@ would make every attempt pay full backoff against an already-open circuit.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -91,6 +92,104 @@ def describe_llm_error(error: BaseException) -> str:
             reason = "the provider's daily quota is used up"
         return f"{type(error).__name__} (HTTP {status}): {reason}"
     return f"{type(error).__name__}: {str(error)[:200]}"
+
+
+PROVIDER_NAMES = {
+    "groq": "Groq",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "openrouter": "OpenRouter",
+    "ollama": "Ollama",
+}
+_PROBLEM_REASONS = {
+    401: "rejected the API key (invalid, expired or revoked)",
+    402: "says the account is out of credits",
+    403: "refused access with this key",
+    404: "doesn't offer the configured model",
+    413: "refused a request as too large",
+    429: "rate limited the run",
+}
+
+
+def describe_llm_problem(error: BaseException, provider: str = "") -> str:
+    """Why an LLM call failed, in words for the person running DrRepo: the provider
+    and the kind of problem, never the provider's raw message (account and
+    organization ids stay in the log, as for `describe_llm_error`)."""
+    who = PROVIDER_NAMES.get(provider, provider) or "the LLM provider"
+    if isinstance(error, CircuitOpenError):
+        return f"{who} failed repeatedly, so DrRepo stopped calling it for this run"
+    if isinstance(error, BudgetExhaustedError):
+        return "the run's LLM token budget is spent"
+    if is_daily_quota_error(error):
+        return f"{who}'s daily quota is used up"
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        if status in _PROBLEM_REASONS:
+            return f"{who} {_PROBLEM_REASONS[status]}"
+        if status >= 500:
+            return f"{who} had a server error (HTTP {status})"
+        return f"{who} rejected a request (HTTP {status})"
+    name = type(error).__name__
+    if "timeout" in name.lower():
+        return f"{who} did not answer in time"
+    if "connect" in name.lower():
+        return f"could not reach {who} (network problem or service down)"
+    if isinstance(error, ValueError):
+        return f"{who}'s model gave a reply DrRepo could not read"
+    return f"a call to {who} failed ({name})"
+
+
+class LLMOutcomes:
+    """How a run's LLM calls went: how many succeeded, how many failed, and why.
+    Shared by every runtime of one run (roles, fallback). Safe across threads.
+
+    A failure the fallback provider takes over is a switch, not a failure: the step
+    still gets an LLM. `listener(message)` is told each new problem once, as it
+    happens (the progress line saying what the run does instead). Called outside
+    the lock; it must not raise."""
+
+    MAX_REASONS = 5
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.succeeded = 0
+        self.failed = 0
+        self.reasons: list[str] = []
+        self.listener: Callable[[str], None] | None = None
+
+    def success(self) -> None:
+        with self._lock:
+            self.succeeded += 1
+
+    def failure(self, error: BaseException, provider: str = "") -> None:
+        if isinstance(error, CircuitOpenError) and self.reasons:
+            # The breaker opened on the failures already named: no new reason.
+            with self._lock:
+                self.failed += 1
+            return
+        reason = describe_llm_problem(error, provider)
+        self._note(
+            reason,
+            f"{reason}. Steps that needed the LLM use the deterministic results instead.",
+            failed=True,
+        )
+
+    def switch(self, error: BaseException, provider: str, to: str) -> None:
+        to_name = PROVIDER_NAMES.get(to, to) or "the fallback provider"
+        reason = f"{describe_llm_problem(error, provider)}; switched to {to_name}"
+        self._note(reason, f"{reason} (FALLBACK_PROVIDER).", failed=False)
+
+    def _note(self, reason: str, message: str, *, failed: bool) -> None:
+        with self._lock:
+            if failed:
+                self.failed += 1
+            new = reason not in self.reasons and len(self.reasons) < self.MAX_REASONS
+            if new:
+                self.reasons.append(reason)
+        if new and self.listener is not None:
+            self.listener(message)
 
 
 def log_llm_failure(what: str, error: BaseException, *, level: int = logging.WARNING) -> None:
@@ -183,6 +282,18 @@ def _optional_import(module: str, extra: str) -> Any:
         ) from e
 
 
+# OpenAI's o-series reasoning models (o1, o3-mini, o4-mini, ...) reject any
+# temperature but the default. langchain-openai already drops one for gpt-5.
+_OPENAI_REASONING_MODEL = re.compile(r"(?:openai/)?o\d", re.IGNORECASE)
+
+
+def _openai_sampling(config: Config, model: str) -> dict[str, Any]:
+    """`temperature` for an OpenAI-compatible model, unless it rejects one."""
+    if _OPENAI_REASONING_MODEL.match(model):
+        return {}
+    return {"temperature": config.temperature}
+
+
 def build_chat_model(config: Config, model: str | None = None) -> Any:
     """Construct the LangChain chat model for the configured provider.
 
@@ -208,7 +319,7 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
 
         return ChatOpenAI(
             model=model,
-            temperature=config.temperature,
+            **_openai_sampling(config, model),
             max_completion_tokens=config.max_tokens,
             timeout=config.llm_request_timeout_seconds,
             max_retries=0,
@@ -221,7 +332,7 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
 
         return ChatOpenAI(
             model=model,
-            temperature=config.temperature,
+            **_openai_sampling(config, model),
             max_completion_tokens=config.max_tokens,
             timeout=config.llm_request_timeout_seconds,
             max_retries=0,
@@ -230,9 +341,11 @@ def build_chat_model(config: Config, model: str | None = None) -> Any:
         )
     if config.model_provider == "anthropic":
         anthropic = _optional_import("langchain_anthropic", "anthropic")
+        # No `temperature`: current Claude models (Sonnet 5.5, Haiku 5.5, Opus 5.5 and
+        # later) reject any value but the default, so every call would fail
+        # (langchain-anthropic already refuses one for Sonnet 5.5 before sending).
         return anthropic.ChatAnthropic(
             model=model,
-            temperature=config.temperature,
             max_tokens=config.max_tokens,
             timeout=config.llm_request_timeout_seconds,
             max_retries=0,
@@ -293,6 +406,8 @@ class LLMRuntime:
     fallback: LLMRuntime | None = None
     # The provider `client` talks to ("" = the configured MODEL_PROVIDER).
     provider: str = ""
+    # The run's record of which calls worked (shared with roles and the fallback).
+    outcomes: LLMOutcomes | None = None
 
     @property
     def available(self) -> bool:
@@ -315,6 +430,15 @@ class LLMRuntime:
         if self._primary_usable() or self.fallback is None or not self.fallback.available:
             return self
         return self.fallback.active()
+
+    def _can_fall_back(self, error: BaseException) -> bool:
+        """Whether `_falls_back` would move a call that failed with `error` to the
+        fallback provider (no side effects)."""
+        return (
+            self.fallback is not None
+            and self.fallback.available
+            and (is_account_error(error) or isinstance(error, CircuitOpenError))
+        )
 
     def _falls_back(self, error: Exception) -> bool:
         if self.fallback is None or not self.fallback.available:
@@ -357,7 +481,21 @@ class LLMRuntime:
             structured_method=self.structured_method,
             fallback=fallback,
             provider=self.provider,
+            outcomes=self.outcomes,
         )
+
+    def note_success(self) -> None:
+        if self.outcomes is not None:
+            self.outcomes.success()
+
+    def note_failure(self, error: BaseException) -> None:
+        """Record a failed call: a switch when the fallback provider takes it over."""
+        if self.outcomes is None:
+            return
+        if self.fallback is not None and self._can_fall_back(error):
+            self.outcomes.switch(error, self.provider, self.fallback.provider)
+        else:
+            self.outcomes.failure(error, self.provider)
 
     def guarded(self, func: Any, *args: Any, **kwargs: Any) -> Any:
         """Run `func` under the circuit breaker (if any)."""
@@ -412,6 +550,24 @@ class LLMRuntime:
             return self.fallback.structured(schema, system_prompt, user_prompt)
 
     def _complete(self, system_prompt: str, user_prompt: str) -> str:
+        try:
+            content = self._complete_call(system_prompt, user_prompt)
+        except Exception as e:
+            self.note_failure(e)
+            raise
+        self.note_success()
+        return content
+
+    def _structured(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
+        try:
+            parsed = self._structured_call(schema, system_prompt, user_prompt)
+        except Exception as e:
+            self.note_failure(e)
+            raise
+        self.note_success()
+        return parsed
+
+    def _complete_call(self, system_prompt: str, user_prompt: str) -> str:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         self.check_budget(self.call_estimate(system_prompt + user_prompt))
@@ -421,7 +577,7 @@ class LLMRuntime:
         self.record_usage(response, system_prompt + user_prompt + content)
         return content.strip()
 
-    def _structured(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
+    def _structured_call(self, schema: type, system_prompt: str, user_prompt: str) -> Any:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         self.check_budget(self.call_estimate(system_prompt + user_prompt))

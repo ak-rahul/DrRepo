@@ -45,6 +45,7 @@ dependencies = [
     "lizard>=1.26",
     "jinja2>=3.1",
     "textual>=8.2,<9",
+    "platformdirs>=4.2,<5",
 ]
 
 [project.urls]

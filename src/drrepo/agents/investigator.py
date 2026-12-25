@@ -283,7 +283,12 @@ def _model_retry_middleware(
             if llm is None:
                 response = _with_retries(request, handler)
             else:
-                response = llm.guarded(_with_retries, request, handler)
+                try:
+                    response = llm.guarded(_with_retries, request, handler)
+                except Exception as error:
+                    llm.note_failure(error)
+                    raise
+                llm.note_success()
                 _record(request, response)
             if progress is not None:
                 progress.slowest_call_seconds = max(

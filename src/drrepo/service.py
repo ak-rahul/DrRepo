@@ -29,7 +29,7 @@ from typing import Any
 from drrepo.agents.llm import FALLBACK_LABEL, LLMRuntime, TokenBudget, build_chat_model
 from drrepo.config import Config
 from drrepo.errors import CloneFailedError
-from drrepo.log import logger
+from drrepo.log import logger, register_secrets
 from drrepo.models import RepoRef
 from drrepo.pipeline import ProgressCallback, ReconHandoff, RunContext, Workflow
 from drrepo.recon.clone import validate_ref
@@ -75,6 +75,8 @@ class AnalysisService:
         """`llm_client` defaults to the configured provider's chat model, or None
         (deterministic, no-LLM mode) when its API key is missing."""
         self.config = config
+        # Every way a run can log (scripts included) passes here: its keys never reach a log.
+        register_secrets(config.secret_values())
         # Score history, full reports where the backend keeps them, and API jobs.
         self.store = store if store is not None else open_store(config)
         self.workflow = workflow or Workflow()
@@ -91,6 +93,9 @@ class AnalysisService:
                     self.role_clients[role] = by_model[model]
                 llm_client = by_model.get(config.model_for()) or build_chat_model(config)
         self.llm_client = llm_client
+        # Why runs have no LLM client of their own (a missing key), for `llm_status`.
+        missing = config.validate_for_llm() if build_clients and llm_client is None else []
+        self.llm_off_reason = f"{', '.join(missing)} not set" if missing else ""
         # FALLBACK_PROVIDER: one client and its own breaker, so its health is apart.
         self.fallback_config = config.fallback_config() if build_clients else None
         self.fallback_client: Any = (
@@ -282,10 +287,13 @@ class AnalysisService:
         context.keep_recon, context.reuse_recon = keep_recon, reuse_recon
         if deep_categories is not None:
             context.deep_allowed = frozenset(deep_categories)
+        context.llm_off_reason = self.llm_off_reason
         if not llm:
             context.llm = dataclasses.replace(
                 context.llm, client=None, role_clients={}, fallback=None
             )
+            context.llm_off_reason = "turned off for this run (--no-llm or quick)"
+            context.llm_requested_off = True
         if use_history:
             context.deep_investigation_tokens = self._deep_estimate(repo, config)
         daily, reserved = self._reserve_daily_tokens(config, context) if llm else (None, 0)
@@ -470,6 +478,9 @@ class AnalysisService:
             )
         elif not reserved:
             context.llm = dataclasses.replace(context.llm, client=None)
+            context.llm_off_reason = (
+                f"the daily token limit (LLM_DAILY_TOKEN_LIMIT={limit:,}) is reached"
+            )
             note = (
                 f"Daily token limit reached ({limit - left:,} of {limit:,} used in the last "
                 "24 hours): this run is deterministic. Older usage ages out of the window."

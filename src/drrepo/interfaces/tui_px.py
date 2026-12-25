@@ -355,13 +355,131 @@ def embolden(mask: Mask) -> Mask:
     )
 
 
+# The wordmark: "DrRepo" written with a broad-nib pen, so strokes swell and thin
+# with their direction like calligraphy, in italic, with ball terminals. Glyphs
+# are pen paths in units where the cap height is 10 (y down: caps from 0, the
+# x-height at 4.2, the baseline at 10, the descender to 12.2). A stroke of two
+# points is a line, of four a cubic Bezier.
+Point = tuple[float, float]
+Glyph = tuple[float, tuple[tuple[Point, ...], ...], tuple[tuple[float, float, float], ...]]
+
+WORDMARK_GLYPHS: dict[str, Glyph] = {
+    "D": (8.2, (
+        ((0.6, 0.2), (0.4, 10.0)),
+        ((-1.6, 0.9), (0.5, -0.2), (4.0, 0.0), (5.4, 0.5)),
+        ((5.4, 0.5), (8.0, 1.6), (8.0, 8.0), (3.6, 9.9)),
+        ((3.6, 9.9), (2.2, 10.3), (0.6, 10.0), (-0.8, 9.6)),
+    ), ((-0.8, 9.6, 0.4),)),
+    "r": (4.6, (
+        ((0.4, 4.3), (0.3, 10.0)),
+        ((0.4, 6.4), (0.9, 4.6), (2.2, 4.1), (3.6, 4.5)),
+    ), ((3.6, 4.6, 0.55),)),
+    "R": (7.6, (
+        ((0.6, 0.2), (0.4, 10.0)),
+        ((-1.4, 0.9), (0.5, -0.2), (3.8, 0.0), (5.2, 0.6)),
+        ((5.2, 0.6), (6.8, 1.6), (6.4, 4.6), (0.6, 5.1)),
+        ((2.6, 5.1), (4.4, 6.0), (4.2, 9.6), (7.4, 9.9)),
+    ), ((7.4, 9.9, 0.4),)),
+    "e": (5.0, (
+        ((0.4, 7.0), (4.2, 6.6)),
+        ((4.2, 6.6), (4.4, 4.6), (3.0, 4.1), (2.2, 4.1)),
+        ((2.2, 4.1), (0.6, 4.1), (0.0, 5.8), (0.1, 7.4)),
+        ((0.1, 7.4), (0.2, 9.4), (1.4, 10.1), (2.6, 10.0)),
+        ((2.6, 10.0), (3.4, 9.9), (4.0, 9.5), (4.5, 8.9)),
+    ), ()),
+    "p": (5.6, (
+        ((0.5, 4.3), (0.25, 12.2)),
+        ((0.5, 5.4), (1.4, 4.3), (2.6, 4.1), (3.4, 4.2)),
+        ((3.4, 4.2), (5.2, 4.6), (5.1, 9.2), (2.8, 9.9)),
+        ((2.8, 9.9), (1.6, 10.2), (0.9, 9.8), (0.4, 9.2)),
+    ), ()),
+    "o": (5.2, (
+        ((2.5, 4.1), (0.4, 4.1), (-0.1, 9.6), (2.4, 10.0)),
+        ((2.4, 10.0), (5.0, 10.2), (5.1, 4.1), (2.5, 4.1)),
+    ), ()),
+}  # fmt: skip
+NIB_LENGTH, NIB_ANGLE = 1.3, math.radians(30)  # the pen's broad edge
+PEN = 0.24  # the nib's own thickness, so hairlines still show
+SLANT = 0.2  # italic: x shift per unit of height
+LETTER_GAP = 1.1
+SUPERSAMPLE = 3
+
+
+def _pen_path(stroke: tuple[Point, ...], steps: int = 80) -> Iterable[Point]:
+    if len(stroke) == 2:
+        (ax, ay), (bx, by) = stroke
+        for i in range(steps // 2 + 1):
+            t = i / (steps // 2)
+            yield ax + (bx - ax) * t, ay + (by - ay) * t
+        return
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = stroke
+    for i in range(steps + 1):
+        t = i / steps
+        u = 1 - t
+        a, b, c, d = u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t
+        yield a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3
+
+
+@lru_cache(maxsize=4)
+def wordmark(cap: int, text: str = "DrRepo") -> Mask:
+    """`text` in the calligraphic wordmark with a cap height of `cap` pixels:
+    every pen point is stamped along the nib's edge on a supersampled grid, and
+    a pixel is ink when enough of its subpixels are."""
+    unit = cap / 10 * SUPERSAMPLE
+    nx, ny = math.cos(NIB_ANGLE), -math.sin(NIB_ANGLE)
+    filled: set[tuple[int, int]] = set()
+
+    def disc(radius: float) -> list[tuple[int, int]]:
+        r = max(1, round(radius * unit))
+        return [
+            (dx, dy)
+            for dy in range(-r, r + 1)
+            for dx in range(-r, r + 1)
+            if dx * dx + dy * dy <= r * r
+        ]
+
+    def stamp(x: float, y: float, shape: list[tuple[int, int]]) -> None:
+        sx, sy = round((x + (10 - y) * SLANT) * unit), round(y * unit)
+        filled.update((sx + dx, sy + dy) for dx, dy in shape)
+
+    pen, left = disc(PEN), 0.0
+    for ch in text:
+        advance, strokes, balls = WORDMARK_GLYPHS[ch]
+        for stroke in strokes:
+            for x, y in _pen_path(stroke):
+                for k in range(-6, 7):
+                    t = k / 12 * NIB_LENGTH
+                    stamp(left + x + nx * t, y + ny * t, pen)
+        for x, y, radius in balls:
+            stamp(left + x, y, disc(radius))
+        left += advance + LETTER_GAP
+    if not filled:
+        return ("",)
+    x0, y0 = min(x for x, _ in filled), min(y for _, y in filled)
+    width = (max(x for x, _ in filled) - x0) // SUPERSAMPLE + 1
+    height = (max(y for _, y in filled) - y0) // SUPERSAMPLE + 1
+    counts: dict[tuple[int, int], int] = {}
+    for x, y in filled:
+        cell = ((x - x0) // SUPERSAMPLE, (y - y0) // SUPERSAMPLE)
+        counts[cell] = counts.get(cell, 0) + 1
+    need = SUPERSAMPLE * SUPERSAMPLE * 4 // 9  # 4 of 9 subpixels
+    rows = [
+        "".join("#" if counts.get((x, y), 0) >= need else "." for x in range(width))
+        for y in range(height)
+    ]
+    while rows and "#" not in rows[-1]:
+        rows.pop()
+    return tuple(rows)
+
+
+LOGO_CAPS = {2: 14, 1: 11}  # the wordmark's cap height at each logo size
+
+
 @lru_cache(maxsize=4)
 def logo_mask(scale: int) -> Mask:
-    return (
-        embolden(scale_mask(text_mask("DRREPO", gap=2), scale))
-        if scale > 1
-        else text_mask("DRREPO")
-    )
+    """The logo: the calligraphic wordmark, or the plain 5x7 font where even
+    the small wordmark would not fit (`scale` 0)."""
+    return wordmark(LOGO_CAPS[scale]) if scale in LOGO_CAPS else text_mask("DRREPO")
 
 
 def scale_mask(mask: Mask, s: int) -> Mask:
@@ -655,14 +773,14 @@ def _logo_layout(w: int, h: int) -> tuple[int, int, int, int, bool, int]:
     """(scale, logo x, logo y, heart x, heart shown, logo width). The logo is
     centred on its own; the heart sits to its left only when it fits there, so
     it never pushes the title off centre."""
-    scale = 2 if w >= 92 and h >= 24 else 1
+    scale = 2 if w >= 92 and h >= 28 else 1 if w >= 64 and h >= 24 else 0
     mask = logo_mask(scale)
     logo_w = len(mask[0]) + 3
     logo_x = max(1, (w - logo_w) // 2)
     gap = min(HEART_GAP[1], logo_x - 1 - len(HEART_BIG[0]))
     heart = scale == 2 and gap >= HEART_GAP[0]
     heart_x = logo_x - len(HEART_BIG[0]) - gap if heart else logo_x
-    logo_y = 3 if scale == 2 else 2
+    logo_y = 2
     return scale, logo_x, logo_y, heart_x, heart, logo_w
 
 

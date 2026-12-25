@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol
 
+from drrepo import paths
 from drrepo.config import Config
 from drrepo.log import logger
 from drrepo.models import RepoRef
@@ -238,11 +239,19 @@ class SQLiteStore:
         return found
 
 
+def store_path(config: Config) -> Path:
+    """STORE_PATH, or the backend's file in the reports folder (`drrepo.paths`)."""
+    if config.store_path:
+        return Path(config.store_path)
+    default = DEFAULT_SQLITE_PATH if config.store_backend == "sqlite" else DEFAULT_HISTORY_PATH
+    return paths.reports_dir(config.data_dir) / default.name
+
+
 def open_store(config: Config) -> ReportStore:
     """The store `STORE_BACKEND` / `STORE_PATH` name (JSON history by default)."""
     if config.store_backend == "sqlite":
-        return SQLiteStore(Path(config.store_path) if config.store_path else DEFAULT_SQLITE_PATH)
-    return JsonFileStore(Path(config.store_path) if config.store_path else DEFAULT_HISTORY_PATH)
+        return SQLiteStore(store_path(config))
+    return JsonFileStore(store_path(config))
 
 
 def _mtime(path: Path) -> float:
