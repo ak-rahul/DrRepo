@@ -374,3 +374,17 @@ def test_body_lines_without_their_header_are_redacted():
     assert redact_secrets(lines[1]) == lines[1]
     digests = "\n".join(["sha256:" + "ab" * 32] * 3)
     assert redact_secrets(digests) == digests
+
+
+def test_adjacent_sri_hashes_are_not_taken_for_a_key_body():
+    from drrepo.recon.secrets import redact_secrets
+
+    _header, lines, _footer = _fake_key()
+    html = "\n".join(
+        f'<script src="{n}.js" integrity="sha384-{line}" crossorigin="anonymous"></script>'
+        for n, line in enumerate(lines[1:3])
+    )
+    assert redact_secrets(html) == html
+    # Body lines that look like one get a neutral marker, not "private key".
+    out = redact_secrets("\n".join(lines[1:3]))
+    assert "Private Key" not in out and out.count("[REDACTED Base64 Block]") == 2
