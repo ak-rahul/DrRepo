@@ -23,6 +23,7 @@ import random
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import NamedTuple
 
 Ramp = tuple[int, ...]  # dark to bright
 Pixel = tuple[int, int, int]  # x, y, colour
@@ -775,23 +776,42 @@ def ink_lead(mask: Mask, rows: int) -> int:
     return min((row.index("#") for row in mask[:rows] if "#" in row), default=0)
 
 
-def _logo_layout(w: int, h: int) -> tuple[int, int, int, int, bool, int]:
-    """(scale, logo x, logo y, heart x, heart shown, logo width). The logo is
-    centred on its own; the heart sits to its left only when it fits there, so
-    it never pushes the title off centre. The gap is measured to the first
-    letter's ink beside the heart, not to the logo's box, and `heartbeat` draws
-    one pixel in from `heart x`."""
+class LogoLayout(NamedTuple):
+    """Where the splash draws its logo: `x`, `y` and `w` are the wordmark's box
+    (outline and shadow included); `heart_x` is one pixel left of the heart,
+    since `heartbeat` draws one pixel in; `centre` is the middle of everything
+    drawn, the heart included, which the floor and its glow centre on."""
+
+    scale: int
+    x: int
+    y: int
+    w: int
+    heart_x: int
+    heart: bool
+    centre: float
+
+
+def _logo_layout(w: int, h: int) -> LogoLayout:
+    """The heart and the wordmark are centred together as one group, the gap
+    between them measured to the first letter's ink beside the heart (the
+    italic wordmark leans, so its box starts left of the letter). The gap
+    shrinks from `HEART_GAP[1]` to `HEART_GAP[0]` before the heart is dropped,
+    and the wordmark is then centred on its own."""
     scale = 2 if w >= 92 and h >= 28 else 1 if w >= 64 and h >= 24 else 0
     mask = logo_mask(scale)
     logo_w = len(mask[0]) + 3
+    y = 2
+    if scale == 2:
+        lead = ink_lead(mask, len(HEART_BIG) + 1)
+        heart_w = len(HEART_BIG[0]) + 1
+        for gap in range(HEART_GAP[1], HEART_GAP[0] - 1, -1):
+            span = heart_w + gap - lead + logo_w - 1  # first heart pixel to the logo's right edge
+            left = (w - span) // 2
+            if left >= 1 and left + span <= w - 1:
+                logo_x = left - 1 + heart_w + gap - lead
+                return LogoLayout(scale, logo_x, y, logo_w, left - 1, True, left + span / 2)
     logo_x = max(1, (w - logo_w) // 2)
-    ink_x = logo_x + ink_lead(mask, len(HEART_BIG) + 1)
-    width = len(HEART_BIG[0]) + 1
-    gap = min(HEART_GAP[1], ink_x - 1 - width)
-    heart = scale == 2 and gap >= HEART_GAP[0]
-    heart_x = ink_x - gap - width if heart else logo_x
-    logo_y = 2
-    return scale, logo_x, logo_y, heart_x, heart, logo_w
+    return LogoLayout(scale, logo_x, y, logo_w, logo_x, False, logo_x + logo_w / 2)
 
 
 SPLASH_BOOT, SPLASH_SLASH, SPLASH_HERO = 0.35, 0.85, 0.93
@@ -808,10 +828,10 @@ def _bend(y: float, mid: float, half: float) -> float:
 def _stage(frame: Frame, look: Look, head: float, hero: bool) -> None:
     """The floor, the logo up to the blade's edge at `head`, and its reflection."""
     w, h, ramp = frame.w, frame.h, look.ramp
-    scale, lx, ly, _, _, logo_w = _logo_layout(w, h)
+    scale, lx, ly, logo_w, _, _, centre = _logo_layout(w, h)
     mask = logo_mask(scale)
     floor, mid, half = ly + len(mask) + 4, ly + len(mask) // 2 + 1, len(mask) / 2 + 3
-    centre, reach = lx + logo_w / 2, max(10, logo_w * 0.75)
+    reach = max(10, logo_w * 0.75)
     for x in range(w):  # solid, stepping down the ramp as it reaches out
         out = abs(x - centre) / reach
         if out < 1:
@@ -833,9 +853,9 @@ def _still(w: int, h: int, look: Look) -> tuple[tuple[int, ...], bytes]:
     frame = Frame(w, h, look.bg, light=look.light)
     _stage(frame, look, math.inf, hero=False)
     covered = bytes(c != look.bg for c in frame.color)
-    scale, lx, ly, _, _, logo_w = _logo_layout(w, h)
+    scale, _, ly, logo_w, _, _, centre = _logo_layout(w, h)
     floor = ly + len(logo_mask(scale)) + 4
-    frame.glow(lx + logo_w / 2, floor, logo_w * 0.55, look.ramp[-4], 0.08, squash=0.18)
+    frame.glow(centre, floor, logo_w * 0.55, look.ramp[-4], 0.08, squash=0.18)
     return tuple(frame.composite()), covered
 
 
@@ -850,12 +870,11 @@ def splash(frame: Frame, t: float, look: Look) -> None:
     if w < 8 or h < 8:
         return
     ramp = look.ramp
-    scale, lx, ly, x0, show_heart, logo_w = _logo_layout(w, h)
+    scale, lx, ly, logo_w, x0, show_heart, centre = _logo_layout(w, h)
     mask = logo_mask(scale)
     sprite = shade(mask, ramp, 2, 6)
     floor = ly + len(mask) + 4
     mid, half = ly + len(mask) // 2 + 1, len(mask) / 2 + 3
-    centre = lx + logo_w / 2
 
     if t < SPLASH_BOOT * 0.55:  # a dot widening into a line
         span = max(1, round(w * out_expo(t / (SPLASH_BOOT * 0.55))))
@@ -893,7 +912,12 @@ def splash(frame: Frame, t: float, look: Look) -> None:
                    ramp=(WHITE, *ramp[::-1][:6]))  # fmt: skip
         if settle >= 0:
             frame.glow(
-                centre, mid, logo_w * 0.7, ramp[-3], 0.38 * math.exp(-settle * 2.5), squash=0.5
+                lx + logo_w / 2,
+                mid,
+                logo_w * 0.7,
+                ramp[-3],
+                0.38 * math.exp(-settle * 2.5),
+                squash=0.5,
             )
             if settle < 0.6:
                 flare(frame, lx + logo_w - 3, ly + 1, 12 * (1 - settle / 0.6), ramp)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -134,6 +134,10 @@ class RepoRef:
         text = unquote(raw.removeprefix("file://")) if raw.startswith("file://") else raw
         if re.match(r"^/[A-Za-z]:[\\/]", text):  # file:///C:/x
             text = text[1:]
+        # Checked again on the unquoted text, before any filesystem call:
+        # file:////host/share and file:///%5C%5Chost become UNC paths only here.
+        if _REMOTE_PATH_RE.match(text) or PureWindowsPath(text).drive[:2] in ("\\\\", "//"):
+            raise ValueError("Network paths are not supported: use a local folder")
         folder = Path(text).expanduser().resolve()
         if not folder.is_dir():
             raise ValueError(f"No such folder: {folder}")

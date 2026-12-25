@@ -256,6 +256,11 @@ class TokenBudget:
         with self._lock:
             return self._by_label.get(label, 0)
 
+    def used_by_prefix(self, prefix: str) -> int:
+        """Tokens recorded under every label starting with `prefix`."""
+        with self._lock:
+            return sum(n for label, n in self._by_label.items() if label.startswith(prefix))
+
     def usage(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -276,7 +281,7 @@ def _optional_import(module: str, extra: str) -> Any:
         return importlib.import_module(module)
     except ImportError as e:
         raise ConfigurationError(
-            f"MODEL_PROVIDER needs the optional '{extra}' extra: uv sync --extra {extra} "
+            f"The {extra} provider needs the optional '{extra}' extra: uv sync --extra {extra} "
             f"in the checkout, `uv run poe install` again for the global drrepo "
             f"(or pip install 'drrepo[{extra}]')"
         ) from e
@@ -408,6 +413,10 @@ class LLMRuntime:
     provider: str = ""
     # The run's record of which calls worked (shared with roles and the fallback).
     outcomes: LLMOutcomes | None = None
+    # The fallback runtime only: the most tokens fallback calls may record in this
+    # run, what its provider's own LLM_DAILY_TOKEN_LIMIT leaves (None: no limit).
+    # Always enforced, enforced budget or not: past it the provider refuses calls.
+    daily_cap: int | None = None
 
     @property
     def available(self) -> bool:
@@ -482,6 +491,7 @@ class LLMRuntime:
             fallback=fallback,
             provider=self.provider,
             outcomes=self.outcomes,
+            daily_cap=self.daily_cap,
         )
 
     def note_success(self) -> None:
@@ -507,12 +517,30 @@ class LLMRuntime:
         """What one call with this prompt may cost: the prompt plus a full reply."""
         return estimate_tokens(prompt_text) + self.max_tokens
 
+    def over_daily_cap(self, tokens: int) -> bool:
+        """Whether a call of `tokens` would take the fallback past `daily_cap`."""
+        if self.daily_cap is None or self.budget is None:
+            return False
+        return self.budget.used_by_prefix(FALLBACK_LABEL) + tokens > self.daily_cap
+
+    def can_afford(self, tokens: int) -> bool:
+        """Whether a call of `tokens` may start on this runtime (see `check_budget`)."""
+        if self.over_daily_cap(tokens):
+            return False
+        return self.budget is None or self.budget.can_afford(tokens)
+
     def check_budget(self, tokens: int) -> None:
         """Refuse a call the run's budget can't cover (only when the budget is enforced).
 
         Raises:
             BudgetExhaustedError: before any provider request, so the breaker never sees it.
         """
+        if self.over_daily_cap(tokens):
+            raise BudgetExhaustedError(
+                f"{PROVIDER_NAMES.get(self.provider, self.provider) or 'the fallback provider'}'s "
+                f"daily token limit leaves this run {self.daily_cap} tokens, "
+                f"this call needs about {tokens}"
+            )
         if self.budget is not None and not self.budget.can_afford(tokens):
             raise BudgetExhaustedError(
                 f"the run's token budget is spent ({self.budget.remaining()} of "

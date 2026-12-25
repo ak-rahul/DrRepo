@@ -334,6 +334,16 @@ def _repo(value: str) -> str:
     return RepoRef.parse(value).full_name
 
 
+def split_words(text: str) -> list[str]:
+    """Shell-style words with quotes for spaces, but a backslash is kept as typed:
+    POSIX `shlex.split` would eat the ones in a Windows path (C:\\src\\repo)."""
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""
+    lexer.commenters = ""
+    return list(lexer)
+
+
 def parse_command(text: str) -> Command:
     """The prompt's text as a command. Bare text is a repository to audit.
 
@@ -356,7 +366,7 @@ def parse_command(text: str) -> Command:
                 "a local git folder, or type /help.",
             )
     try:
-        words = shlex.split(text[1:])
+        words = split_words(text[1:])
     except ValueError as e:
         return Command("error", error=f"Could not read that command: {e}")
     if not words:

@@ -397,7 +397,7 @@ def _tool_budget_middleware(
             and llm.budget.used_by(llm.label) + next_call > token_cap
         ):
             return False
-        return llm.budget.can_afford(next_call)
+        return llm.active().can_afford(next_call)
 
     def _time_left() -> bool:
         if deadline is None or progress is None:

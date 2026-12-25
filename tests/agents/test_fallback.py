@@ -7,7 +7,7 @@ import pytest
 
 from drrepo.agents.llm import LLMRuntime, TokenBudget
 from drrepo.config import Config
-from drrepo.errors import ConfigurationError
+from drrepo.errors import BudgetExhaustedError, ConfigurationError
 from drrepo.report.store import JsonFileStore
 from drrepo.resilience import CircuitBreaker
 from drrepo.service import AnalysisService
@@ -211,3 +211,50 @@ def test_fallback_for_names_where_a_self_driven_call_retries():
     assert role.fallback_for(http_error(400, "context length")) is None
     assert role.fallback_for(None) is None
     assert LLMRuntime(client=Client()).fallback_for(quota) is None  # no fallback configured
+
+
+def test_a_fallback_without_its_extra_is_dropped_not_fatal(monkeypatch, tmp_path):
+    def fake_build(config, model=None):
+        if config.model_provider == "openrouter":
+            raise ConfigurationError("The x provider needs the optional 'x' extra")
+        return object()
+
+    monkeypatch.setattr("drrepo.service.build_chat_model", fake_build)
+    config = Config(groq_api_key="g", openrouter_api_key="o", fallback_provider="openrouter")
+    service = AnalysisService(config, store=JsonFileStore(tmp_path / "h.json"))
+    assert service.fallback_client is None and service.fallback_config is None
+    assert "FALLBACK_PROVIDER (openrouter)" in service.fallback_off_reason
+    assert service.new_context().llm.fallback is None
+
+
+def test_the_fallback_is_capped_at_its_daily_limit_even_when_the_primary_has_none(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr("drrepo.service.build_chat_model", lambda c, m=None: object())
+    config = Config(
+        model_provider="openai",
+        openai_api_key="o",
+        groq_api_key="g",
+        fallback_provider="groq",
+        store_path=str(tmp_path / "history.json"),
+    )
+    service = AnalysisService(config, store=JsonFileStore(tmp_path / "history.json"))
+    groq_limit = service.fallback_config.llm_daily_token_limit
+    service.ledger.record("groq", groq_limit - 5_000)
+    first, second = service.new_context(), service.new_context()
+    service._reserve_daily_tokens(config, first)
+    fallback = first.llm.fallback
+    assert fallback is not None and fallback.daily_cap == 5_000 == first.fallback_hold
+    assert first.llm.for_role("narrative").fallback.daily_cap == 5_000
+    assert first.llm.budget.max_tokens == config.llm_token_budget_per_run  # the primary's own
+    # A parallel run sees what the first one holds: nothing left for its fallback.
+    service._reserve_daily_tokens(config, second)
+    assert second.llm.fallback is None and second.fallback_config is None
+    # Past the cap a fallback call is refused before any request.
+    first.llm.budget.record(4_900, "fallback:narrative")
+    assert not fallback.can_afford(200) and fallback.can_afford(50)
+    with pytest.raises(BudgetExhaustedError, match="daily token limit"):
+        fallback.check_budget(200)
+    service._record_daily_usage(config, first, 0)
+    assert service._fallback_reserved == 0 and first.fallback_hold == 0
+    assert service.fallback_tokens_left() == 100

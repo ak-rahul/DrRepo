@@ -161,15 +161,20 @@ def test_splash_reveals_the_logo_behind_the_blade():
 
 
 @pytest.mark.parametrize("w", [60, 80, 92, 100, 101, 110, 120, 124, 140, 200])
-def test_splash_logo_is_centred_and_the_heart_never_moves_it(w):
-    _, logo_x, _, heart_x, heart, logo_w = px._logo_layout(w, 28)
-    assert abs((w - logo_w) - 2 * logo_x) <= 1  # the logo itself is centred
+def test_splash_heart_and_logo_are_centred_together(w):
+    _, logo_x, _, logo_w, heart_x, heart, centre = px._logo_layout(w, 28)
+    right = logo_x + logo_w
     if heart:
-        assert heart_x >= 1  # inside the frame, left of the first letter with a gap
+        left = heart_x + 1  # heartbeat draws one pixel in
+        assert left >= 1 and right <= w - 1
         ink_x = logo_x + px.ink_lead(px.logo_mask(2), len(px.HEART_BIG) + 1)
-        gap = ink_x - (heart_x + 1 + len(px.HEART_BIG[0]))  # heartbeat draws one pixel in
+        gap = ink_x - (left + len(px.HEART_BIG[0]))
         assert px.HEART_GAP[0] <= gap <= px.HEART_GAP[1]
-    assert heart is (w >= 101)  # the heart needs room on both sides
+    else:
+        left = logo_x
+    assert abs((left - 0) - (w - right)) <= 1  # equal margins on both sides
+    assert abs(centre - w / 2) <= 1
+    assert heart is (w >= 92)  # the big logo always has room for the heart
 
 
 def test_heart_beats_and_stops():

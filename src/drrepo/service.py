@@ -28,7 +28,7 @@ from typing import Any
 
 from drrepo.agents.llm import FALLBACK_LABEL, LLMRuntime, TokenBudget, build_chat_model
 from drrepo.config import Config
-from drrepo.errors import CloneFailedError
+from drrepo.errors import CloneFailedError, ConfigurationError
 from drrepo.log import logger, register_secrets
 from drrepo.models import RepoRef
 from drrepo.pipeline import ProgressCallback, ReconHandoff, RunContext, Workflow
@@ -98,9 +98,18 @@ class AnalysisService:
         self.llm_off_reason = f"{', '.join(missing)} not set" if missing else ""
         # FALLBACK_PROVIDER: one client and its own breaker, so its health is apart.
         self.fallback_config = config.fallback_config() if build_clients else None
-        self.fallback_client: Any = (
-            build_chat_model(self.fallback_config) if self.fallback_config is not None else None
-        )
+        self.fallback_client: Any = None
+        # Why FALLBACK_PROVIDER is set but unused (its extra isn't installed), for runs.
+        self.fallback_off_reason = ""
+        if self.fallback_config is not None:
+            try:
+                self.fallback_client = build_chat_model(self.fallback_config)
+            except ConfigurationError as e:  # the fallback is optional: run without it
+                self.fallback_off_reason = (
+                    f"FALLBACK_PROVIDER ({self.fallback_config.model_provider}) is not used: {e}"
+                )
+                logger.warning(self.fallback_off_reason)
+                self.fallback_config = None
         self.fallback_breaker = (
             CircuitBreaker(
                 failure_threshold=config.llm_circuit_breaker_threshold,
@@ -144,6 +153,7 @@ class AnalysisService:
         # budgets of this process's runs in progress, which the ledger can't see yet.
         self.ledger = DailyLedger(ledger_path(config))
         self._daily_reserved = 0
+        self._fallback_reserved = 0  # the same, against the fallback's own daily limit
         self._reports: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
 
@@ -157,10 +167,9 @@ class AnalysisService:
             or not fallback.enable_llm_budget_tracking
         ):
             return None
-        return max(
-            0,
-            fallback.llm_daily_token_limit - self.ledger.used(self._fallback_ledger_key(fallback)),
-        )
+        used = self.ledger.used(self._fallback_ledger_key(fallback))
+        with self._lock:
+            return max(0, fallback.llm_daily_token_limit - used - self._fallback_reserved)
 
     def _fallback_ledger_key(self, fallback: Config) -> str:
         """The ledger line the fallback's tokens count under: its provider's, or, for
@@ -299,9 +308,13 @@ class AnalysisService:
         daily, reserved = self._reserve_daily_tokens(config, context) if llm else (None, 0)
         if on_tokens is not None and context.llm.budget is not None:
             context.llm.budget.listener = on_tokens
-        if daily:
-            context.emit(daily["note"])
         try:
+            # Inside the try: `emit` raises RunCancelled once the run is
+            # cancelled, and the reservation must still be released.
+            if daily:
+                context.emit(daily["note"])
+            if self.fallback_off_reason and llm:
+                context.emit(self.fallback_off_reason)
             report = self.workflow.run(repo, context, description, ref)
         finally:
             self._record_daily_usage(config, context, reserved)
@@ -448,13 +461,17 @@ class AnalysisService:
         self, config: Config, context: RunContext
     ) -> tuple[dict[str, Any] | None, int]:
         """Fit the run's budget to what LLM_DAILY_TOKEN_LIMIT leaves and hold it until
-        the run is recorded, so parallel runs (`drrepo org`, API workers) can't
-        together overshoot the limit. With less than one summary's worth left the
-        run gets no LLM. Returns the report's `llm_usage.daily` block (None without a
-        limit) and the tokens held."""
+        the run is recorded, so parallel runs (`drrepo org`, `watch`) can't together
+        overshoot the limit. With less than one summary's worth left the run gets no
+        LLM. The fallback provider's own limit is held the same way (`_reserve_fallback`).
+        Returns the report's `llm_usage.daily` block (None without a limit) and the
+        primary's tokens held."""
         budget = context.llm.budget
+        if budget is None:
+            return None, 0
+        self._reserve_fallback(context, budget)
         limit = config.llm_daily_token_limit
-        if self.daily_tokens_left(config) is None or budget is None:
+        if self.daily_tokens_left(config) is None:
             return None, 0
         used = self.ledger.used(config.model_provider)
         with self._lock:
@@ -464,13 +481,13 @@ class AnalysisService:
                 reserved = 0
             budget.max_tokens = reserved
             self._daily_reserved += reserved
-        if not reserved and context.llm.fallback is not None:
+        fallback = context.llm.fallback
+        if not reserved and fallback is not None:
             # The limit counts the primary provider's tokens: the fallback serves the
             # run, within what its own daily limit leaves.
-            fallback_left = self.fallback_tokens_left()
             budget.max_tokens = config.llm_token_budget_per_run
-            if fallback_left is not None:
-                budget.max_tokens = min(budget.max_tokens, fallback_left)
+            if fallback.daily_cap is not None:
+                budget.max_tokens = min(budget.max_tokens, fallback.daily_cap)
             context.llm = dataclasses.replace(context.llm, client=None, role_clients={})
             note = (
                 f"Daily token limit reached ({limit - left:,} of {limit:,} used in the last "
@@ -488,6 +505,42 @@ class AnalysisService:
         else:
             note = f"Daily token limit: {left:,} of {limit:,} tokens left in the last 24 hours."
         return {"limit": limit, "used_before_run": limit - left, "note": note}, reserved
+
+    def _reserve_fallback(self, context: RunContext, budget: TokenBudget) -> None:
+        """Hold what the fallback provider's own daily limit leaves for this run (at
+        most one run's budget) and cap the run's fallback calls at it, whether the
+        fallback serves the whole run or takes over halfway. With less than one
+        summary's worth left the run gets no fallback."""
+        fallback, fallback_config = context.llm.fallback, context.fallback_config
+        if (
+            fallback is None
+            or fallback_config is None
+            or not fallback_config.llm_daily_token_limit
+            or not fallback_config.enable_llm_budget_tracking
+        ):
+            return
+        used = self.ledger.used(self._fallback_ledger_key(fallback_config))
+        with self._lock:
+            left = max(0, fallback_config.llm_daily_token_limit - used - self._fallback_reserved)
+            if left < fallback_config.estimated_tokens_per_summary:
+                hold = 0
+            else:
+                hold = min(context.config.llm_token_budget_per_run, left)
+                self._fallback_reserved += hold
+        if not hold:
+            logger.info(
+                f"Fallback provider ({fallback_config.model_provider}) not used: "
+                "its daily token limit is spent"
+            )
+            context.llm = dataclasses.replace(context.llm, fallback=None)
+            context.fallback_config = None
+            return
+        context.fallback_hold = hold
+        if context.llm.client is None:  # the fallback serves the whole run
+            budget.max_tokens = min(budget.max_tokens, hold)
+        context.llm = dataclasses.replace(
+            context.llm, fallback=dataclasses.replace(fallback, daily_cap=hold)
+        )
 
     def _record_daily_usage(self, config: Config, context: RunContext, reserved: int) -> None:
         """Add the run's tokens to the ledger, then release its hold. Never raises."""
@@ -513,6 +566,8 @@ class AnalysisService:
                 logger.warning(f"Token ledger not updated ({type(e).__name__}: {e})")
         with self._lock:
             self._daily_reserved -= reserved
+            self._fallback_reserved -= context.fallback_hold
+            context.fallback_hold = 0
 
     def _deep_estimate(self, repo: RepoRef, config: Config) -> int | None:
         """Measured cost of a deep investigation, kept within 4x of the configured

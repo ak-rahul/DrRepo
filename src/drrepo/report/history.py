@@ -106,7 +106,9 @@ def run_mode(report: dict[str, Any]) -> str:
     """How the run could move scores: "deep" (agent findings), "llm" (the bounded
     documentation judgment), or "deterministic" (no LLM call succeeded).
 
-    Score deltas compare runs of one mode only: the same commit scores
+    Read from `llm_status` (calls that succeeded), which every report has whether
+    or not budget tracking is on; `llm_usage.used_tokens` only for reports from
+    before it. Score deltas compare runs of one mode only: the same commit scores
     differently with and without the judgment or an investigation.
     """
     if any(
@@ -114,15 +116,21 @@ def run_mode(report: dict[str, Any]) -> str:
         for cs in (report.get("category_scores") or {}).values()
     ):
         return "deep"
+    status = report.get("llm_status")
+    calls = status.get("calls") if isinstance(status, dict) else None
+    if isinstance(calls, dict):
+        succeeded = calls.get("succeeded")
+        return "llm" if isinstance(succeeded, int) and succeeded > 0 else "deterministic"
     used = (report.get("llm_usage") or {}).get("used_tokens")
     return "llm" if isinstance(used, int) and used > 0 else "deterministic"
 
 
 def comparable_runs(report: dict[str, Any], runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The `runs` whose scores `report`'s can be compared with: the same mode.
-    Records from before modes were recorded have none and still count."""
+    Records from before modes were recorded are skipped: whether an LLM moved
+    their scores is unknown, and a wrong guess reads as a score drop."""
     mode = run_mode(report)
-    return [r for r in runs if r.get("mode", mode) == mode]
+    return [r for r in runs if r.get("mode") == mode]
 
 
 def deep_tokens(report: dict[str, Any]) -> list[int]:

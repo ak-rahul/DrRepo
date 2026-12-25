@@ -145,7 +145,7 @@ def test_runs_are_compared_only_with_runs_of_the_same_mode(tmp_path, report_dict
     assert [r["mode"] for r in store.runs()] == ["llm", "deterministic", "deterministic"]
 
 
-def test_a_record_from_before_modes_still_compares(tmp_path, report_dict):
+def test_a_record_from_before_modes_is_not_compared(tmp_path, report_dict):
     import json
 
     path = tmp_path / "history.json"
@@ -153,4 +153,18 @@ def test_a_record_from_before_modes_still_compares(tmp_path, report_dict):
     del record["mode"]
     path.write_text(json.dumps([record]), encoding="utf-8")
     second = attach_history(dict(report_dict), JsonFileStore(path))
-    assert second["score_history"]["overall_score_delta"] == 0
+    assert "score_history" not in second  # unknown mode: maybe LLM-judged
+    third = attach_history(dict(report_dict), JsonFileStore(path))
+    assert third["score_history"]["overall_score_delta"] == 0
+
+
+def test_mode_comes_from_llm_status_without_budget_tracking(report_dict):
+    judged = dict(report_dict, llm_status={"mode": "llm", "calls": {"succeeded": 3, "failed": 0}})
+    judged.pop("llm_usage", None)
+    assert history.run_mode(judged) == "llm"
+    failed = dict(
+        judged, llm_status={"mode": "deterministic", "calls": {"succeeded": 0, "failed": 2}}
+    )
+    assert history.run_mode(failed) == "deterministic"
+    off = dict(judged, llm_status={"mode": "off", "calls": {"succeeded": 0, "failed": 0}})
+    assert history.run_mode(off) == "deterministic"

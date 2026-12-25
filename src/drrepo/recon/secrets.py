@@ -147,6 +147,15 @@ _BODY_RUN = re.compile(
     r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{70}|[A-Za-z0-9+/]{64})(?![A-Za-z0-9+/])"
 )
 _BODY_PREFILTER = re.compile(r"[A-Za-z0-9+/]{64}")
+# A key's body line holds nothing after its run but a line break, quotes or the
+# `+`/`,` of a split literal, and before it only indentation, a line-number gutter
+# (`  12| `), a search hit's `path:12:` or an assignment. An SRI hash
+# (integrity="sha384-...") or a value inside markup is none of those.
+_BODY_AFTER = re.compile(r"""(?:\s|\\[rn]|["'+,;)])*""")
+_BODY_BEFORE_END = ("|", ":", "=", "(", "[")
+# Neutral: a headerless run may be any base64 (a blob, a test vector), so the
+# marker doesn't tell a reader (or an agent) that a private key was found.
+_BODY_MARK = "[REDACTED Base64 Block]"
 
 
 def _redact_key_block(match: re.Match[str]) -> str:
@@ -163,17 +172,26 @@ def _is_body_run(token: str) -> bool:
     )
 
 
+def _is_body_line(line: str, run: re.Match[str]) -> bool:
+    """Whether `run` is shaped like a key body line within `line` (`_BODY_AFTER`)."""
+    if not _BODY_AFTER.fullmatch(line, run.end()):
+        return False
+    before = line[: run.start()].rstrip(" \t\"'+,")
+    return before.endswith(_BODY_BEFORE_END) if before else True
+
+
 def _redact_headerless_body(text: str) -> str:
     """Body lines of a key whose header isn't in `text` (a line range or search
     hit from inside it): two or more adjacent lines that each hold one full-width
-    base64 run lose that run. One such line alone is left (a hash, a token)."""
+    base64 run, and little else (`_is_body_line`), lose that run. One such line
+    alone is left (a hash, a token)."""
     if not _BODY_PREFILTER.search(text):
         return text
     lines = text.split("\n")
     hits = []
     for line in lines:
         found = [m for m in _BODY_RUN.finditer(line) if _is_body_run(m.group(0))]
-        hits.append(found[-1] if found else None)
+        hits.append(found[-1] if found and _is_body_line(line, found[-1]) else None)
     for index, hit in enumerate(hits):
         neighbours = (
             hits[index - 1] if index else None,
@@ -181,7 +199,7 @@ def _redact_headerless_body(text: str) -> str:
         )
         if hit is not None and any(n is not None for n in neighbours):
             line = lines[index]
-            lines[index] = line[: hit.start()] + _KEY_MARK + line[hit.end() :]
+            lines[index] = line[: hit.start()] + _BODY_MARK + line[hit.end() :]
     return "\n".join(lines)
 
 

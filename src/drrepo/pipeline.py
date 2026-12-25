@@ -215,6 +215,9 @@ class RunContext:
     # FALLBACK_PROVIDER's configuration (`Config.fallback_config`): its own provider
     # limits apply to work on the fallback runtime. None without a fallback.
     fallback_config: Config | None = None
+    # Tokens `AnalysisService` holds against the fallback's own daily limit for this
+    # run (released when the run is recorded); 0 means none.
+    fallback_hold: int = 0
     # Why this run has no LLM at all ("GROQ_API_KEY not set", the daily limit), for
     # the report's `llm_status`; `llm_requested_off` when you asked for that (--no-llm).
     llm_off_reason: str = ""

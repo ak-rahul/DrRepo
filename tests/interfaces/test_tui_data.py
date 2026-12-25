@@ -85,6 +85,14 @@ def test_parse_command(text, name, args):
         assert command.args[key] == value
 
 
+def test_slash_commands_keep_backslashes_in_windows_paths(monkeypatch):
+    seen = []
+    monkeypatch.setattr(td, "_repo", lambda raw: seen.append(raw) or "local")
+    td.parse_command(r"/audit C:\Users\me\proj")
+    td.parse_command(r'/diff "C:\my dir\proj" HEAD~1')
+    assert seen == [r"C:\Users\me\proj", r"C:\my dir\proj"]
+
+
 @pytest.mark.parametrize(
     "text",
     [

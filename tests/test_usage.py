@@ -107,6 +107,21 @@ def test_parallel_runs_share_the_daily_limit_instead_of_each_seeing_all_of_it(tm
     assert service.daily_tokens_left() == 3800
 
 
+def test_a_run_cancelled_at_the_daily_note_releases_its_hold(tmp_path):
+    import threading
+
+    import pytest
+
+    from drrepo.errors import RunCancelled
+
+    service, _ = _service(tmp_path, limit=5000)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(RunCancelled):
+        service.analyze("https://github.com/octo/demo", record_history=False, cancel=cancel)
+    assert service._daily_reserved == 0 and service.daily_tokens_left() == 5000
+
+
 def test_token_meter_and_cost_estimate():
     from drrepo.usage import estimated_cost, token_meter
 

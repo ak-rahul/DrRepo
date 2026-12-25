@@ -197,7 +197,16 @@ def test_a_local_git_folder_is_a_repository(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "path", ["\\\\host\\share\\repo", "//host/share/repo", "file://host/share"]
+    "path",
+    [
+        "\\\\host\\share\\repo",
+        "//host/share/repo",
+        "file://host/share",
+        "file:////host/share",
+        "file:///\\\\host\\share",
+        "file:///%5C%5Chost%5Cshare",
+        "file:///%2F%2Fhost/share",
+    ],
 )
 def test_network_paths_are_refused_before_any_lookup(path, monkeypatch):
     from pathlib import Path
