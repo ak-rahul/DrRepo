@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 
 from drrepo import cancellation
 from drrepo.agents.llm import (
+    FALLBACK_LABEL,
     LLMRuntime,
     describe_llm_error,
     estimate_tokens,
@@ -364,6 +365,16 @@ _WRAP_UP_STEPS = 4
 _WRAP_UP_CALLS = 2
 
 
+def _share_used(llm: LLMRuntime) -> int:
+    """Tokens this investigation has spent on either provider. A retry on the
+    fallback records under `fallback:<label>`, so counting only its own label would
+    hand it a fresh share on top of what the primary already spent."""
+    if llm.budget is None:
+        return 0
+    label = llm.label.removeprefix(FALLBACK_LABEL)
+    return llm.budget.used_by(label) + llm.budget.used_by(FALLBACK_LABEL + label)
+
+
 def _tool_budget_middleware(
     max_tool_calls: int,
     progress: _Progress | None = None,
@@ -394,7 +405,7 @@ def _tool_budget_middleware(
             token_cap
             and not first
             and llm.budget.enforced
-            and llm.budget.used_by(llm.label) + next_call > token_cap
+            and _share_used(llm) + next_call > token_cap
         ):
             return False
         return llm.active().can_afford(next_call)

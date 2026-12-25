@@ -21,11 +21,12 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from drrepo import cancellation
 from drrepo.agents.llm import FALLBACK_LABEL, LLMRuntime, TokenBudget, build_chat_model
 from drrepo.config import Config
 from drrepo.errors import CloneFailedError, ConfigurationError
@@ -61,6 +62,24 @@ def analyzed_commit(report: dict[str, Any]) -> str | None:
 def dependency_cache_path(config: Config) -> Path:
     """`dependency_cache.json` beside the score history (`reports/` by default)."""
     return ledger_path(config).with_name(DEPENDENCY_CACHE_FILE)
+
+
+def _first_failure(
+    runs: list[Future[Any]], cancel: threading.Event | None, stop: threading.Event
+) -> Future[Any] | None:
+    """Wait for `runs`; the first one that failed, with `stop` set so the others end
+    at their next cancellation check, or None when all succeeded. The caller's
+    `cancel` is polled and passed on through `stop`, which every run watches."""
+    pending = set(runs)
+    while pending:
+        if cancel is not None and cancel.is_set():
+            stop.set()
+        done, pending = wait(pending, timeout=0.2, return_when=FIRST_EXCEPTION)
+        for future in done:
+            if future.exception() is not None:
+                stop.set()
+                return future
+    return None
 
 
 def _name_key(name: str) -> str:
@@ -384,7 +403,10 @@ class AnalysisService:
             "suppressions": suppressions,
             "cancel": cancel,
         }
-        fixed: dict[str, Any] = {**common, "deep": False, "llm": False}
+        # The two fixed passes stop together: on the caller's cancel, or as soon as
+        # one fails (a mistyped base must not wait for a whole head audit).
+        stop = threading.Event()
+        fixed: dict[str, Any] = {**common, "cancel": stop, "deep": False, "llm": False}
 
         # The deep pass analyzes the head pass's commit: it takes that pass's clone
         # and recon instead of cloning and scanning the same commit again.
@@ -407,9 +429,14 @@ class AnalysisService:
             # Two independent runs: each clones and scans on its own threads, and the
             # Workflow holds no per-run state, so running them together halves the wait.
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="drrepo-diff") as pool:
-                base_run = pool.submit(run, "base", base)
-                head_run = pool.submit(run, "head", head, handoff)
-                before, after = base_run.result(), head_run.result()
+                runs = [
+                    cancellation.submit(pool, run, "base", base),
+                    cancellation.submit(pool, run, "head", head, handoff),
+                ]
+                failed = _first_failure(runs, cancel, stop)
+                if failed is not None:
+                    failed.result()  # its error, not the other pass's RunCancelled
+                before, after = runs[0].result(), runs[1].result()
             diff = diff_reports(before, after)
             worse = worsened_categories(diff)
             if handoff is not None and worse:

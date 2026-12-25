@@ -20,6 +20,7 @@ construction, however it is built. Derive per-run variants with
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -80,10 +81,24 @@ def keyring_module() -> Any:
     return keyring
 
 
+@functools.cache
+def _warn_keyring_missing(message: str) -> None:
+    """Log the missing keyring extra once per process, not once per unset key."""
+    from drrepo.log import logger
+
+    logger.warning(f"{message}; keys in the OS keyring are not read")
+
+
 def _keyring_secret(name: str) -> str:
     """`name` from the OS keyring, or "" when it holds none or can't be read (a
-    locked or missing backend only loses the key, never the run)."""
-    keyring = keyring_module()
+    locked or missing backend only loses the key, never the run). Without the
+    optional extra every command would otherwise fail, including `drrepo keys
+    unset` and `drrepo config`, the ones that turn USE_KEYRING off again."""
+    try:
+        keyring = keyring_module()
+    except ConfigurationError as e:
+        _warn_keyring_missing(str(e))
+        return ""
     try:
         return (keyring.get_password(KEYRING_SERVICE, name) or "").strip()
     except Exception as e:  # keyring.errors.KeyringError, a backend's own errors

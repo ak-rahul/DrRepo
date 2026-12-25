@@ -367,6 +367,34 @@ def test_an_investigation_stops_at_its_share_of_the_budget():
     assert first.wrap_tool_call(request, handler).content == BUDGET_SPENT
 
 
+def test_a_fallback_retry_shares_the_primarys_token_cap():
+    """A retry on the fallback provider records under `fallback:<label>`; what the
+    primary already spent still counts, or the retry gets a second full share."""
+    from langchain_core.messages import ToolMessage
+
+    from drrepo.agents.investigator import BUDGET_SPENT, _Progress, _tool_budget_middleware
+    from drrepo.agents.llm import FALLBACK_LABEL, LLMRuntime, TokenBudget
+
+    budget = TokenBudget(100_000, enforced=True)
+    llm = LLMRuntime(
+        client=MagicMock(),
+        budget=budget,
+        label=FALLBACK_LABEL + "investigation:x",
+        max_tokens=1000,
+    )
+    progress = _Progress(last_call_tokens=1000)
+    middleware = _tool_budget_middleware(10, progress, llm, token_cap=10_000)
+    handler = MagicMock(return_value=ToolMessage(content="ran", tool_call_id="x"))
+    request = MagicMock(tool_call={"id": "c", "name": "read_file"})
+
+    budget.record(7000, "investigation:x")  # the primary's spend before it failed
+    assert middleware.wrap_tool_call(request, handler).content == "ran"  # first tool
+    budget.record(1000, FALLBACK_LABEL + "investigation:x")  # 8000 + 2000 next = 10000
+    assert middleware.wrap_tool_call(request, handler).content == "ran"
+    budget.record(1000, FALLBACK_LABEL + "investigation:x")  # 9000 + 2000 > 10000
+    assert middleware.wrap_tool_call(request, handler).content == BUDGET_SPENT
+
+
 def test_an_investigation_wraps_up_before_its_deadline():
     """On a small rate limit each call is mostly waiting: stop calling tools while
     the slowest call so far still fits twice, so the agent can submit in time."""

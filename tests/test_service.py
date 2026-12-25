@@ -233,6 +233,54 @@ def test_compare_refuses_to_diff_a_commit_that_was_not_cloned(tmp_path, failed_s
         service.compare("https://github.com/octo/demo", "main", "b" * 40)
 
 
+def _head_waits_for_cancel(stopped: list[bool]):
+    """A workflow whose base pass fails at once and whose head pass runs until
+    its run's cancel event is set (as a real clone and scan would)."""
+    from drrepo.errors import RunCancelled
+
+    def run(_repo, ctx, _description, ref):
+        if ref == "mian":
+            raise CloneFailedError("no such branch")
+        stopped.append(ctx.cancel.wait(10))
+        raise RunCancelled
+
+    workflow = MagicMock()
+    workflow.run.side_effect = run
+    return workflow
+
+
+def test_compare_stops_the_head_pass_when_the_base_pass_fails(tmp_path):
+    """A mistyped base must fail in seconds, not after a whole head audit."""
+    stopped: list[bool] = []
+    service = AnalysisService(
+        Config(), workflow=_head_waits_for_cancel(stopped), store=JsonFileStore(tmp_path / "h.json")
+    )
+    with pytest.raises(CloneFailedError, match="base commit could not be analyzed"):
+        service.compare("https://github.com/octo/demo", "mian", "main")
+    assert stopped == [True]
+
+
+def test_compare_passes_the_callers_cancel_to_both_passes(tmp_path):
+    import threading
+
+    from drrepo.errors import RunCancelled
+
+    cancel = threading.Event()
+    stopped: list[bool] = []
+
+    def run(_repo, ctx, _description, _ref):
+        cancel.set()  # the user cancels while both passes are running
+        stopped.append(ctx.cancel.wait(10))
+        raise RunCancelled
+
+    workflow = MagicMock()
+    workflow.run.side_effect = run
+    service = AnalysisService(Config(), workflow=workflow, store=JsonFileStore(tmp_path / "h.json"))
+    with pytest.raises(RunCancelled):
+        service.compare("https://github.com/octo/demo", "main", "b" * 40, cancel=cancel)
+    assert stopped == [True, True]
+
+
 def test_save_diff_leaves_out_the_head_report(tmp_path):
     import json
 

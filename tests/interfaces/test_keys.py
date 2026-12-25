@@ -409,14 +409,22 @@ def test_set_keyring_stores_the_key_there_and_config_reads_it(
     assert "removed GROQ_API_KEY from the OS keyring" in capsys.readouterr().out
 
 
-def test_use_keyring_without_the_extra_is_a_configuration_error(monkeypatch, env_file):
+def test_use_keyring_without_the_extra_loses_the_keys_not_the_commands(
+    monkeypatch, env_file, capsys
+):
+    """An install without the extra (the global command) must still start, or the
+    commands that turn USE_KEYRING off again fail too."""
+    from drrepo import config as config_module
     from drrepo.config import Config
-    from drrepo.errors import ConfigurationError
 
+    warnings: list[str] = []
+    monkeypatch.setattr(config_module, "_warn_keyring_missing", warnings.append)
     monkeypatch.setitem(sys.modules, "keyring", None)
     os.environ["USE_KEYRING"] = "true"
-    with pytest.raises(ConfigurationError, match="uv sync --extra keyring"):
-        Config.from_env(str(env_file))
+    assert Config.from_env(str(env_file)).groq_api_key == ""
+    assert warnings and "uv sync --extra keyring" in warnings[0]
+    assert run_keys(monkeypatch, env_file, "unset", "groq") == 0
+    assert "OS keyring not changed" in capsys.readouterr().err
 
 
 def test_a_broken_keyring_backend_loses_the_key_not_the_run(monkeypatch, env_file, capsys):
