@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv tool install "semgrep==${SEMGREP_VERSION}"
 
 # ---- runtime stage ------------------------------------------------------------
-FROM python:3.12-slim-trixie
+FROM python:3.15-slim-trixie
 
 LABEL org.opencontainers.image.title="DrRepo"       org.opencontainers.image.description="Agentic health check for public GitHub repositories"       org.opencontainers.image.source="https://github.com/ak-rahul/DrRepo"       org.opencontainers.image.licenses="MIT"
 
